@@ -1,5 +1,139 @@
 # Kumo — themed build
 
+## v3.0, part 2: one rule engine, a shared cache, deeper subdomains, real labs
+
+**One rule engine (#25).** The exposure list (145 paths), the CVE templates and
+the recent-CVE fingerprints are rules now, next to the playbook: 657 rules, one
+runner, one set of false-positive guards. Only the Next.js middleware bypass and
+Spring4Shell stay as code. The migration was checked by scanning the same labs
+with the old and the new engine: nothing the old layers found is lost, and 12
+real findings the old code dropped now appear (Struts OGNL, Confluence OGNL,
+TRACE, Host header injection and others were silently removed whenever any
+playbook rule fired on the same path; plugin readmes were never confirmed).
+
+**Shared HTTP cache (#24).** During a scan, GET answers from the target are
+shared by every module, and identical requests in flight wait for the first
+one. About 100 fewer requests per scan on a small site, and the homepage is
+fetched a handful of times instead of once per module.
+
+**Panels reuse the port scan (#19).** The control panel module takes the open
+ports from the port scan of the same run and only connects to the panel ports
+it did not cover.
+
+**Subdomains of subdomains.** The busiest zones (dev., staging., zones with deep
+names or a wildcard certificate) are opened with zone-only certificate logs and
+a short wordlist, two levels deep. `--deep-zones N`, 8 by default.
+
+**More certificate logs than crt.sh.** Cert Spotter, Shodan's CT mirror and
+crt.name are asked in parallel next to crt.sh, once per scan. Their wildcard
+certificates feed the zone picker, a zone is asked again only on an index whose
+apex answer was cut short, and the subdomain card shows how many names each
+source was the only one to know. `KUMO_CT_SOURCES` picks them,
+`CERTSPOTTER_API_KEY` raises the Cert Spotter limit.
+
+**Subdomain sweep off by default.** The live subdomain sweep (`surface`) scans
+other hosts than the one you typed, so a plain scan no longer runs it. Turn it on
+with `--sweep`, `-m surface`, `s` on the interactive home screen, or its pill in
+the dashboard. `--list-modules` marks it as off by default.
+
+**More tools.** KAMSTRIKE, HardenAudit Windows and HardenAudit Linux now sit next
+to Kage and the Kumo Recon extension, in the dashboard side panel, on the CLI
+home screen and in the README.
+
+**NemesIIS moved to the vulnerability scanner.** The `2shell` module is now just
+the 2Shell family (20 entries). NemesIIS (CVE-2026-142748, reads the exact ASP.NET
+build from the default error page) and iis2bleed (CVE-2026-145705) are code
+checks in the vulnerability scanner, next to the Next.js middleware bypass and
+Spring4Shell.
+
+**Bug hunt: inputs, concurrency, dashboard.**
+- Targets with a hyphen or a digit in a middle label (`www.my-shop.com`,
+  `api.b2b.example.com`, `www.xn--...`) were refused as invalid. Fixed. URLs with
+  `?query`, `#frag`, `user@`, a trailing dot or unicode names are now cleaned
+  instead of refused.
+- The scan API answered 500 to a non-object body, a non-string proxy or scan id,
+  and accepted a `nan`, `inf` or negative rate, an empty module list and unknown
+  modules. All are now a clear 400. Proxies with a login (`http://user:pass@host`)
+  and IPv6 proxies are accepted in the API and the dashboard. The CLI refuses a
+  bad `--rate` or `--timeout`.
+- Proxy, rate and timeout were shared by every scan running at once: two
+  dashboard tabs shared one proxy, and one tab's proxy stayed on for the other.
+  Each target now keeps its own options and its own pacing.
+- A second scan of the same domain wiped the first one's ports hand-off, so the
+  first scan's panel module waited 5 minutes for nothing. It also wiped the first
+  scan's shared results. Both fixed.
+- Extra CT sources: a rate-limit message from crt.name became fake names
+  (`rate.example.com`). A string `dns_names` from Cert Spotter became one name per
+  letter. An answer without a page id was taken as complete. An uppercase target
+  produced garbage names. All fixed. A bad number in any `KUMO_*` setting no
+  longer crashes the module; it falls back to the default.
+- Dashboard: an invalid domain or zero modules showed a green "Scan complete,
+  0/33" box offering a report. It now shows an error and stays idle, and a scan
+  the server refuses goes back to idle. The subdomain card now lists every source
+  with its count and how many names only it found. The side panel no longer says
+  "Generating dorks…" forever when dorks were not picked. Text in cards no
+  longer breaks mid-word. On phones the page no longer scrolls sideways: SCAN,
+  FAST, HTTP, the theme picker and the export buttons all fit on screen.
+
+**Real labs.** WordPress 6.9.3 and 7.2, a misconfigured PHP box, Vite, Flask in
+debug mode, Next.js 15.2.2 and 15.5.7 and a decoy blog, all real software run
+locally. Fixed from that run: a site answering unknown paths with a tiny page
+hid every small leaked file (`.env`, `.git/config`, `backup.sql`); false AEM,
+ClickHouse and "WordPress 2" findings; the target's own address counted as an
+"internal URL"; and a new Werkzeug debugger console check.
+
+
+## v3.0: the 2Shell module, dashboard polish, and the roadmap
+
+### 2Shell family (module 33, `2shell`)
+
+One module for the "2Shell" wave that React2Shell started in December 2025:
+20 entries, from ToolShell and React2Shell (2025) to the 2026 names. NemesIIS
+(CVE-2026-142748) and iis2bleed run in the vulnerability scanner instead. Each entry is tested the
+strongest way the outside allows and the card says which:
+
+- **probe**: React2Shell, one benign RSC request. Checked against a real
+  Next.js 15.2.2 (vulnerable) and 15.5.7 (patched).
+- **version**: PHP2Shell, NGINX2Shell (+ OpenResty, HTTP/2 aware), vBulletin2Shell, the
+  five WordPress core entries, Plex2Shell (`/identity` on 32400), Able2Shell and
+  4EverAble2Shell (N-central build + Legacy API WSDL), 4HTTP2Shell (Cacti
+  version + guest access), Ruby2Shell (WEBrick, Mastodon API), ToolShell
+  (SharePoint build header).
+- **fingerprint**, reported as *verify*, never as vulnerable: Node2Shell,
+  Java2Shell, KindaRails2Shell.
+- **not remote**: PLC2Shell, USB2Shell, listed so the coverage table is honest.
+
+The 2Shell rules left the vulnerability scanner (now 418 checks) so nothing is
+counted twice. The subdomain sweep still runs them. The CMS module uses the
+same WordPress logic, and the dashboard merges the shared findings into one row.
+
+### Dashboard
+
+Same layout as before: header, module pills, streaming cards, right panel.
+Small upgrades only. Buttons lift on hover and press on click, SCAN gets a
+light sweep, STOP pops in, the HTTP panel slides down, cards fade up one after
+another and get a soft spotlight that follows the pointer, pills bounce when a
+module finishes, summary chips pop in. All of it turns off with
+prefers-reduced-motion. The HTTP panel gains proxy and rate fields. The summary
+bar and the completion modal now count critical and high findings from every
+module (the same finding reported twice is counted once), not just four.
+Renderers were re-audited with poisoned data across all 33 modules; a handful
+of unescaped values (header grade, badge statuses, severities) are now escaped.
+
+### Roadmap items shipped
+
+PR #4 (custom User-Agent and headers) merged in, with CRLF rejected. CISA KEV +
+EPSS on every CVE. Takeover module with can-i-take-over-xyz fingerprints.
+Origin IP finder. Live subdomain sweep. Censys Platform API v3. Wordfence
+Intelligence v3. Magento deep checks. Control panels through the CDN with KEV
+versions. DNSSEC, SPF lookup count, AXFR. TLS 1.0 / 1.1 probing. Weak-header
+grading. Wayback categories with live re-check. Source maps and Firebase RTDB in
+JS secrets. Bucket names taken from the site itself. 403 bypasses with a budget.
+Parallel modules, proxy / rate / timeout scoped to the target, multi-target
+lists, scope exclusions, history and `--diff`, CSV / JSONL / Markdown reports.
+The web UI now listens on 127.0.0.1 by default.
+
+
 ## Fingerprints stop reading prose as evidence
 
 The whatweb module already knew far more platforms than the new CMS module —

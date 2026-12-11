@@ -1,0 +1,10 @@
+# Core: every module works with these
+flask>=3.0
+requests>=2.31
+urllib3>=2.0
+dnspython>=2.4
+
+# Optional, each used by a single module and skipped cleanly when absent
+# brotli          # decode brotli-compressed responses (http_inspect)
+# zstandard       # decode zstd-compressed responses (http_inspect)
+# playwright      # real-browser screenshots (screenshot); then: playwright install chromium

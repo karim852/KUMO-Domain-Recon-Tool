@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Kumo v2.0 — Web Interface
+Kumo v3.0 — Web Interface
 Embedded web server with a hacker-aesthetic dashboard.
 """
 
 import json
+import math
 import threading
 import time
 from datetime import datetime
@@ -15,7 +16,13 @@ except ImportError:
     print("[!] Flask required for web mode: pip install flask")
     exit(1)
 
-from engine import clean_domain, ALL_MODULES, FAST_SKIP, run_scan
+import re
+from engine import (clean_domain, ALL_MODULES, FAST_SKIP, DEFAULT_OFF, default_modules, run_scan, UA_PRESETS,
+                    parse_headers, set_http_profile, clear_http_profile,
+                    set_network_options, clear_network_options, enrich_result,
+                    scan_ports, _intel_ports, _once_reset,
+                    http_cache_begin, http_cache_end, shared_expect, shared_put, shared_reset,
+                    build_report, write_report, flatten_findings)
 
 app = Flask(__name__)
 
@@ -54,7 +61,12 @@ MODULE_TIMEOUTS = {
     # CMS deep scan probes one platform's own paths; panels is mostly waiting
     # on ports that may not answer at all
     'cms': 540, 'panels': 540,
-    # vulnerability scanner — 419 path checks
+    # takeover and the surface sweep share the subdomain inventory, so they
+    # wait for it first; origin is a few dozen requests
+    'takeover': 1500, 'surface': 1800, 'origin': 900,
+    # 2Shell family: a handful of version reads and side-port probes
+    '2shell': 600,
+    # vulnerability scanner: rule playbook + path checks
     'nuclei': 1800,
 }
 DEFAULT_TIMEOUT = 540    # anything unlisted
@@ -91,7 +103,7 @@ HTML_TEMPLATE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Kumo — OSINT Recon · Kumo v2.0</title>
+<title>Kumo — OSINT Recon · Kumo v3.0</title>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;700&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
 <style>
 /* ════════════════════════════════════════════════════════════
@@ -334,7 +346,7 @@ body{background:
 .kv{display:flex;gap:8px;padding:4px 0;align-items:baseline;border-bottom:1px solid rgba(33,41,61,.5)}
 .kv:last-child{border-bottom:none}
 .kv-k{color:var(--text2);font-size:11px;width:140px;flex-shrink:0;font-family:'JetBrains Mono',monospace}
-.kv-v{color:var(--text);font-size:12px;word-break:break-all;flex:1}
+.kv-v{color:var(--text);font-size:12px;overflow-wrap:anywhere;min-width:0;flex:1}
 
 /* table */
 .tbl{width:100%;border-collapse:collapse;font-size:11px;margin-top:6px}
@@ -411,6 +423,21 @@ body{background:
 .btn-stop.on{display:flex}
 .btn-stop .stop-ico{width:9px;height:9px;background:#fff;border-radius:2px;display:inline-block}
 .scanning .btn-scan,.scanning .btn-fast{display:none}
+
+.btn-http{background:transparent;border-color:var(--border2);color:var(--text2)}
+.btn-http:hover,.btn-http.on{border-color:var(--cyan);color:var(--cyan);background:var(--cyan-dim)}
+.btn-http.set{border-color:var(--cyan);color:var(--cyan)}
+.scanning .btn-http{display:none}
+.http-panel{background:var(--bg2);border-bottom:1px solid var(--border);padding:12px 24px;display:none;gap:16px;flex-wrap:wrap;align-items:flex-start}
+.http-panel.on{display:flex}
+.http-field{display:flex;flex-direction:column;gap:6px;flex:1;min-width:260px}
+.http-field label{font-size:9px;color:var(--text3);font-family:'JetBrains Mono',monospace;letter-spacing:1px}
+.http-field select,.http-field input,.http-field textarea{background:var(--bg3);border:1px solid var(--border2);border-radius:var(--input-r);color:var(--text);font-family:'JetBrains Mono',monospace;font-size:12px;padding:8px 10px;outline:none}
+.http-field select:focus,.http-field input:focus,.http-field textarea:focus{border-color:rgb(var(--glow-rgb))}
+.http-field textarea{min-height:64px;resize:vertical}
+.http-field input[hidden]{display:none}
+.http-note{font-size:10px;color:var(--text3);font-family:'JetBrains Mono',monospace}
+.http-note.err{color:var(--red)}
 
 /* live elapsed timer chip in header */
 .hdr-timer{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text2);display:none;align-items:center;gap:6px}
@@ -548,9 +575,91 @@ body{background:
 .td-carbon{background:radial-gradient(circle at 32% 28%,#8291a0,#050607 78%)}
 
 @media (max-width:720px){.theme-lbl{display:none}}
+/* phones: nothing may push the page wider than the screen */
+@media (max-width:640px){
+  html,body{overflow-x:hidden}
+  .hdr{flex-wrap:wrap;padding:10px 14px;gap:8px}
+  .hdr>div:first-child{gap:10px !important;min-width:0;flex:1 1 100% !important}
+  .hdr-timer,.hdr-right{margin-left:0 !important}
+  .hdr-right{flex:1 1 100%;min-width:0;overflow-wrap:anywhere}
+  .hdr>div:first-child>div{min-width:0;padding-left:10px}
+  .hdr>div:first-child>div>div:last-child{flex-wrap:wrap}
+  .kumo-logo{font-size:5px !important;line-height:1.25 !important}
+  .theme-pick{margin-left:0}
+  .search-bar{flex-wrap:wrap;padding:12px 14px;gap:8px}
+  .search-hint{display:none}
+  .search-wrap{flex:1 1 100%;min-width:0}
+  .search-bar .btn{flex:1 1 0;justify-content:center;padding:0 10px;height:42px;min-width:0}
+  .status{flex-wrap:wrap;padding:8px 14px;row-gap:6px}
+  .status .s-txt{flex:1 1 calc(100% - 30px);min-width:0;overflow-wrap:anywhere}
+  .http-panel{padding:12px 14px}
+  .http-panel>*{min-width:0;flex:1 1 100%}
+}
 @media (prefers-reduced-motion:reduce){
   .card,.card.running::after,.theme-dot{animation:none!important;transition:none!important}
   .card:hover{transform:none}
+}
+
+/* ── v3 polish: buttons, pills, cards, small motion. Layout unchanged. ── */
+.b-kev{background:color-mix(in srgb,var(--red) 16%,transparent);color:var(--red);border:1px solid color-mix(in srgb,var(--red) 45%,transparent)}
+.b-epss{background:var(--purple-dim);color:var(--purple);border:1px solid color-mix(in srgb,var(--purple) 35%,transparent)}
+.b-dim{background:var(--bg3);color:var(--text3);border:1px solid var(--border)}
+.chips-row{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0}
+.http-field.small{flex:0 1 220px;min-width:180px}
+
+/* buttons: lift on hover, press on click, a light sweep on SCAN, clear focus ring */
+.btn{position:relative;overflow:hidden;transition:transform .15s cubic-bezier(.2,.8,.2,1),background .15s,border-color .15s,color .15s,box-shadow .2s}
+.btn:not(:disabled):hover{transform:translateY(-1px)}
+.btn:not(:disabled):active{transform:translateY(0) scale(.97);transition-duration:.05s}
+.btn:focus-visible,.pill:focus-visible,.pill-ctrl:focus-visible,.s-export:focus-visible{outline:2px solid rgb(var(--glow-rgb));outline-offset:2px}
+.btn-scan:not(:disabled):hover{box-shadow:0 6px 22px -6px rgba(var(--glow-rgb),.75)}
+.btn-scan::after{content:"";position:absolute;top:0;bottom:0;left:-60%;width:40%;pointer-events:none;
+  background:linear-gradient(100deg,transparent,rgba(255,255,255,.45),transparent);transform:skewX(-20deg);opacity:0}
+.btn-scan:not(:disabled):hover::after{animation:btnSweep .8s ease forwards}
+@keyframes btnSweep{0%{left:-60%;opacity:1}100%{left:130%;opacity:0}}
+.btn-fast:not(:disabled):hover{box-shadow:0 6px 20px -8px var(--yellow)}
+.btn-stop.on{animation:stopIn .25s cubic-bezier(.2,.9,.3,1.3) both}
+@keyframes stopIn{from{opacity:0;transform:scale(.85)}to{opacity:1;transform:none}}
+.btn-stop .stop-ico{animation:stopBlink 1.2s ease-in-out infinite}
+@keyframes stopBlink{50%{opacity:.45}}
+.http-panel.on{animation:panelDown .22s cubic-bezier(.2,.8,.2,1) both}
+@keyframes panelDown{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+
+/* module pills */
+.pill{transition:transform .12s,background .12s,border-color .12s,color .12s,box-shadow .2s}
+.pill:hover{transform:translateY(-1px)}
+.pill:active{transform:scale(.94)}
+.pill.done{animation:pillDone .45s cubic-bezier(.2,.9,.3,1.4)}
+@keyframes pillDone{0%{transform:scale(.9)}60%{transform:scale(1.08)}100%{transform:none}}
+.pill-ctrl{transition:transform .12s,color .12s,border-color .12s}
+.pill-ctrl:active{transform:scale(.94)}
+
+/* cards: staggered fade-up, pointer spotlight on hover */
+.card{animation:cardIn .45s cubic-bezier(.2,.8,.2,1) both;animation-delay:calc(var(--i,0) * 35ms)}
+@keyframes cardIn{from{opacity:0;transform:translateY(12px) scale(.985)}to{opacity:1;transform:none}}
+.spot-layer{position:absolute;inset:0;pointer-events:none;border-radius:inherit;opacity:0;transition:opacity .3s;z-index:1;
+  background:radial-gradient(420px circle at var(--mx,50%) var(--my,50%),rgba(var(--glow-rgb),.08),transparent 42%)}
+.spot-layer::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;
+  background:radial-gradient(260px circle at var(--mx,50%) var(--my,50%),rgba(var(--glow-rgb),.55),transparent 45%);
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;
+  mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);mask-composite:exclude}
+.card:hover .spot-layer{opacity:1}
+.card .c-head,.card .c-body{position:relative;z-index:2}
+.c-body.open{animation:bodyOpen .25s ease both}
+@keyframes bodyOpen{from{opacity:0}to{opacity:1}}
+
+/* summary chips pop in one after another */
+.sum-chip{animation:chipIn .35s cubic-bezier(.2,.9,.3,1.3) both}
+.sum-chip:nth-child(2){animation-delay:.04s}.sum-chip:nth-child(3){animation-delay:.08s}.sum-chip:nth-child(4){animation-delay:.12s}
+.sum-chip:nth-child(5){animation-delay:.16s}.sum-chip:nth-child(6){animation-delay:.2s}.sum-chip:nth-child(n+7){animation-delay:.24s}
+@keyframes chipIn{from{opacity:0;transform:translateY(6px) scale(.95)}to{opacity:1;transform:none}}
+.cmp-btn{transition:transform .12s,filter .15s}
+.cmp-btn:hover{transform:translateY(-1px);filter:brightness(1.08)}
+.cmp-btn:active{transform:scale(.97)}
+
+@media (prefers-reduced-motion:reduce){
+  .btn,.pill,.card,.sum-chip,.http-panel.on,.btn-stop.on,.c-body.open{animation:none!important;transition:none!important}
+  .btn-scan::after,.btn-stop .stop-ico{animation:none!important}
 }
 </style>
 <script>
@@ -576,7 +685,7 @@ body{background:
     <div style="display:flex;flex-direction:column;gap:4px;border-left:1px solid var(--border);padding-left:18px">
       <div style="font-size:11px;color:var(--text2);font-family:var(--font-mono)">蜘蛛 · web recon · osint · breach intel</div>
       <div style="display:flex;gap:6px">
-        <span class="logo-ver">v2.0</span>
+        <span class="logo-ver">v3.0</span>
         <span class="logo-ver" id="hdrModCount" style="background:transparent;border-color:var(--border)">modules</span>
         <span class="logo-ver" style="background:transparent;border-color:var(--border)">no key needed</span>
       </div>
@@ -600,7 +709,32 @@ body{background:
   </div>
   <button class="btn btn-scan" id="scanBtn" onclick="startScan(false)"><span id="scanBtnTxt">SCAN</span></button>
   <button class="btn btn-fast" id="fastBtn" onclick="startScan(true)">⚡ FAST</button>
+  <button class="btn btn-http" id="httpBtn" onclick="toggleHttpPanel()" aria-expanded="false" aria-controls="httpPanel">⚙ HTTP</button>
   <button class="btn btn-stop" id="stopBtn" onclick="stopScan()"><span class="stop-ico"></span> STOP</button>
+</div>
+
+<div class="http-panel" id="httpPanel">
+  <div class="http-field">
+    <label for="uaSelect">USER-AGENT</label>
+    <select id="uaSelect" onchange="onHttpChange()"></select>
+    <input id="uaCustom" type="text" placeholder="Custom User-Agent string" autocomplete="off" spellcheck="false" oninput="onHttpChange()" hidden>
+    <span class="http-note" id="uaPreview"></span>
+  </div>
+  <div class="http-field">
+    <label for="hdrInput">CUSTOM HEADERS</label>
+    <textarea id="hdrInput" placeholder="Cookie: session=abc123&#10;Authorization: Bearer eyJ...&#10;X-Bug-Bounty: researcher" spellcheck="false" oninput="onHttpChange()"></textarea>
+    <span class="http-note" id="hdrNote">One "Name: value" per line. Sent only to the target and its subdomains.</span>
+  </div>
+  <div class="http-field small">
+    <label for="proxyInput">PROXY</label>
+    <input id="proxyInput" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off" spellcheck="false" oninput="onHttpChange()">
+    <span class="http-note" id="proxyNote">Burp, ZAP or socks5h://. Target traffic only.</span>
+  </div>
+  <div class="http-field small">
+    <label for="rateInput">RATE (REQ/S)</label>
+    <input id="rateInput" type="number" min="0" step="0.5" placeholder="unlimited" oninput="onHttpChange()">
+    <span class="http-note">Per host, in-scope requests only.</span>
+  </div>
 </div>
 
 <div class="pill-bar" id="pillBar">
@@ -667,6 +801,21 @@ body{background:
         <div style="font-weight:700;font-size:11.5px;color:var(--yellow)">🌑 Kage 影 <span style="color:var(--text3);font-weight:400">· DFIR toolkit</span></div>
         <div style="font-size:10.5px;color:var(--text2);margin-top:3px">Is your machine actually clean? Triage a Windows host and find out.</div>
       </a>
+      <a href="https://github.com/karim852/KAMSTRIKE" target="_blank" rel="noopener"
+         style="display:block;text-decoration:none;border:1px solid rgba(248,81,73,.35);border-left:3px solid var(--red);border-radius:6px;padding:9px 10px;margin-top:7px;background:rgba(248,81,73,.05)">
+        <div style="font-weight:700;font-size:11.5px;color:var(--red)">📷 KAMSTRIKE <span style="color:var(--text3);font-weight:400">· IP camera / CCTV framework</span></div>
+        <div style="font-size:10.5px;color:var(--text2);margin-top:3px">Scan and test IP cameras, NVRs and DVRs you are allowed to audit.</div>
+      </a>
+      <a href="https://github.com/karim852/HardenAudit-Windows" target="_blank" rel="noopener"
+         style="display:block;text-decoration:none;border:1px solid rgba(88,166,255,.35);border-left:3px solid var(--cyan);border-radius:6px;padding:9px 10px;margin-top:7px;background:rgba(88,166,255,.05)">
+        <div style="font-weight:700;font-size:11.5px;color:var(--cyan)">🛡 HardenAudit <span style="color:var(--text3);font-weight:400">· Windows</span></div>
+        <div style="font-size:10.5px;color:var(--text2);margin-top:3px">Check a Windows host against hardening baselines and get a report.</div>
+      </a>
+      <a href="https://github.com/karim852/HardenAudit-Linux" target="_blank" rel="noopener"
+         style="display:block;text-decoration:none;border:1px solid rgba(61,220,132,.35);border-left:3px solid var(--green);border-radius:6px;padding:9px 10px;margin-top:7px;background:rgba(61,220,132,.05)">
+        <div style="font-weight:700;font-size:11.5px;color:var(--green)">🐧 HardenAudit <span style="color:var(--text3);font-weight:400">· Linux</span></div>
+        <div style="font-size:10.5px;color:var(--text2);margin-top:3px">The same hardening audit for Linux servers.</div>
+      </a>
     </div>
 
     <div>
@@ -685,6 +834,7 @@ body{background:
 
 <script>
 const MODULES = __MODULES_JSON__;
+const DEFAULT_OFF = new Set(__DEFAULT_OFF_JSON__);   // off until picked: the live subdomain sweep
 const PILL_LABELS = {
   'js_secrets':    'js secrets',
   'content_intel': 'content intel',
@@ -697,6 +847,12 @@ const PILL_LABELS = {
   'breachintel':   'breach intel',
   'wafw00f':       'waf',
   'subdomains':    'subdomains',
+  'cms':           'cms deep scan',
+  'panels':        'control panels',
+  'takeover':      'takeover',
+  'surface':       'subdomain sweep',
+  'origin':        'origin ip',
+  '2shell':        '2shell',
 };
 
 // ── Logical scan order ──
@@ -704,9 +860,9 @@ const SCAN_ORDER = [
   'screenshot',
   'dns','geo','whois',
   'ssl','headers','wafw00f','ports',
-  'whatweb','robots','endpoints',
-  'nuclei','shodan','censys',
-  'subdomains','brute','wayback',
+  'whatweb','robots','endpoints','cms','panels',
+  'nuclei','2shell','shodan','censys',
+  'subdomains','brute','takeover','surface','origin','wayback',
   'breachintel','email_harvest',
   'js_secrets','content_intel','http_inspect','api_fuzzer',
   'favicon','cloud_buckets',
@@ -717,11 +873,12 @@ const ICONS = {
   screenshot:'🏢',email_harvest:'📧',dns:'📡',whois:'🌐',ssl:'🔒',subdomains:'🗺️',
   headers:'🛡️',ports:'🚪',whatweb:'🕵️',wafw00f:'🧱',
   nuclei:'🔓',shodan:'🔭',censys:'🔬',breachintel:'💀',endpoints:'🔓',
-  geo:'📍',robots:'🤖',wayback:'📚',brute:'🔨',dorks:'🔍',osint:'🔗'
+  geo:'📍',robots:'🤖',wayback:'📚',brute:'🔨',dorks:'🔍',osint:'🔗',
+  cms:'🧩',panels:'🎛️',takeover:'🏴',surface:'🕸️',origin:'🎯','2shell':'🐚'
 };
-const SLOW = new Set(['wayback','brute','subdomains','screenshot','email_harvest','nuclei','cloud_buckets']);
+const SLOW = new Set(['wayback','brute','subdomains','screenshot','email_harvest','nuclei','cloud_buckets','takeover','surface']);
 
-let activeModules = new Set(Object.keys(MODULES));
+let activeModules = new Set(Object.keys(MODULES).filter(m => !DEFAULT_OFF.has(m)));
 let scanning = false, completedCount = 0, totalCount = 0, errorCount = 0;
 let currentDomain = '';
 let scanAbort = null;      // AbortController for the active fetch
@@ -751,7 +908,8 @@ const summaryBar= document.getElementById('summaryBar');
 [...SCAN_ORDER, ...Object.keys(MODULES).filter(m=>!SCAN_ORDER.includes(m))].forEach(id => {
   if (!MODULES[id]) return;
   const p = document.createElement('div');
-  p.className = 'pill on'; p.textContent = PILL_LABELS[id]||id; p.dataset.id = id; p.title = MODULES[id];
+  p.className = activeModules.has(id) ? 'pill on' : 'pill'; p.textContent = PILL_LABELS[id]||id; p.dataset.id = id;
+  p.title = MODULES[id] + (DEFAULT_OFF.has(id) ? ' (off by default: click to scan every live subdomain)' : '');
   p.onclick = () => {
     if (scanning) return;
     activeModules.has(id) ? (activeModules.delete(id), p.classList.remove('on')) : (activeModules.add(id), p.classList.add('on'));
@@ -783,11 +941,62 @@ function escH(s){ return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').
 function fmtBytes(n){ if(n===''||n===undefined||n===null) return '—'; n=Number(n); if(isNaN(n)) return '—'; if(n<1024) return n+' B'; if(n<1048576) return (n/1024).toFixed(1)+' KB'; return (n/1048576).toFixed(2)+' MB'; }
 function kv(k,v){ return `<div class="kv"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`; }
 
+const SEV_RANK={critical:0,high:1,medium:2,low:3,info:4};
+function intelChips(f){
+  let h='';
+  if(f.kev) h+=` <span class="badge b-kev" title="CISA Known Exploited Vulnerabilities">KEV${f.kev_ransomware?' · ransomware':''}</span>`;
+  if(typeof f.epss==='number') h+=` <span class="badge b-epss" title="FIRST EPSS: probability of exploitation in 30 days">EPSS ${(f.epss*100).toFixed(1)}%</span>`;
+  return h;
+}
+function findingRows(list){
+  const sc={critical:'var(--red)',high:'var(--orange)',medium:'var(--yellow)',low:'var(--green)',info:'var(--cyan)'};
+  let h='<table class="tbl"><tbody>';
+  (list||[]).slice().sort((a,b)=>(SEV_RANK[a.severity]??5)-(SEV_RANK[b.severity]??5)).forEach(f=>{
+    h+=`<tr><td style="color:${sc[f.severity]||'var(--text)'};font-weight:700;font-size:9px;width:64px">${escH((f.severity||'').toUpperCase())}</td><td style="font-size:11px">${escH(f.name||'')}${f.cve?` <a href="https://nvd.nist.gov/vuln/detail/${escH(f.cve)}" target="_blank" rel="noopener" class="badge b-fail" style="font-size:8px">${escH(f.cve)}</a>`:''}${intelChips(f)}${f.detail?`<div style="font-size:9.5px;color:var(--text2);margin-top:2px">${escH(f.detail)}</div>`:''}</td></tr>`;});
+  return h+'</tbody></table>';
+}
+/* Sections added under existing cards for data the backend now returns. */
+function v3Extras(id, data){
+  if(!data||data.error) return '';
+  let h='';
+  if(id==='dns'){
+    const spf=(data.email_security||{}).spf||{};
+    if(spf.lookups!==undefined||data.dnssec){h+='<div class="sec">Records health</div>';
+      if(spf.lookups!==undefined) h+=kv('SPF lookups',`<span class="${spf.lookups>10?'c-red':'c-green'}">${spf.lookups} / 10</span>`);
+      if(data.dnssec) h+=kv('DNSSEC',`<span class="${data.dnssec.state==='signed'?'c-green':'c-yellow'}">${escH(data.dnssec.state)}</span>`);
+      (data.zone_transfer||[]).forEach(z=>h+=kv('AXFR '+escH(z.ns),z.allowed?`<span class="c-red">ALLOWED · ${z.records} records</span>`:'<span class="c-green">refused</span>'));}
+    if((data.findings||[]).length) h+=findingRows(data.findings);
+  }
+  if(id==='js_secrets'){
+    (data.firebase||[]).forEach(f=>h+=`<div class="alert ${f.state==='open'?'a-red':'a-green'}" style="margin-top:6px;font-size:11px">Firebase <b>${escH(f.host)}</b>: ${escH(f.state)}${f.keys&&f.keys.length?` · keys: ${escH(f.keys.slice(0,8).join(', '))}`:''}</div>`);
+    if((data.source_maps||[]).length){h+='<div class="sec">Source maps</div>';data.source_maps.forEach(m=>h+=`<div class="mono" style="font-size:10px;padding:2px 0"><a href="${escH(m.url)}" target="_blank" rel="noopener" class="c-cyan">${escH(m.url.split('/').pop())}</a> <span class="c-dim">${m.files} files${m.has_source?' · original source included':''}</span></div>`);}
+    if(data.note) h+=`<div class="c-dim" style="font-size:10px;margin-top:6px">${escH(data.note)}</div>`;
+  }
+  if(id==='cms'&&data.latest_version){h+=kv('Latest release',`<span class="mono">${escH(data.latest_version)}</span>`);}
+  if(id==='panels'&&(data.service_hosts||[]).length){h+='<div class="sec">cPanel service hosts</div>';data.service_hosts.forEach(s=>h+=kv(escH(s.host),`<span class="mono">${escH(s.ip)}</span> ${s.origin_exposed?'<span class="badge b-warn">bypasses CDN</span>':s.behind_cdn?'<span class="badge b-info">behind CDN</span>':''}`));}
+  if(id==='cloud_buckets'&&(data.referenced||[]).length){h+='<div class="sec">Buckets the site uses</div><div class="chips-row">'+data.referenced.slice(0,20).map(r=>`<span class="tag">${escH(r.provider)} · ${escH(r.bucket)}</span>`).join('')+'</div>';}
+  if(id==='subdomains'&&(data.deep_zones||[]).length){h+='<div class="sec">Zones opened (subdomains of subdomains)</div><table class="tbl"><thead><tr><th>Zone</th><th>Why</th><th>Found</th><th>New</th></tr></thead><tbody>'+data.deep_zones.map(z=>`<tr><td class="mono" style="font-size:10.5px">${escH(z.zone)}${z.level>1?' <span class="badge b-dim">level '+escH(z.level)+'</span>':''}${z.wildcard?' <span class="badge b-warn">wildcard</span>':''}</td><td style="font-size:10px;color:var(--text3)">${escH((z.reasons||[]).join(', '))}</td><td>${escH(z.found)}</td><td>${z.new?'<b class="c-green">+'+escH(z.new)+'</b>':'0'}</td></tr>`).join('')+'</tbody></table>';}
+  if(id==='subdomains'&&data.wildcard_detected){h=`<div class="alert a-yellow" style="font-size:11px;margin-bottom:6px">Wildcard DNS: names resolving to ${escH((data.wildcard_ips||[]).slice(0,4).join(', '))} are flagged and left out of the counts.</div>`+h;}
+  return h;
+}
+
 function getBadges(id, data) {
   if (data.error) return `<span class="badge b-fail">ERROR</span>`;
   const b = [];
-  if (id==='headers'&&data.grade){const gc={A:'b-pass',B:'b-info',C:'b-warn',D:'b-warn',F:'b-fail'}[data.grade]||'b-fail';b.push(`<span class="badge ${gc}">${data.grade} · ${Math.round(data.score||0)}%</span>`);}
+  if (id==='headers'&&data.grade){const gc={A:'b-pass',B:'b-info',C:'b-warn',D:'b-warn',F:'b-fail'}[data.grade]||'b-fail';b.push(`<span class="badge ${gc}">${escH(data.grade)} · ${Math.round(data.score||0)}%</span>`);}
   if (id==='ports'&&data.open?.length) b.push(`<span class="badge b-info">${data.open.length} open</span>`);
+  if (id==='takeover'||id==='surface'||id==='origin'||id==='2shell'){
+    const c=data.severity_counts||{};const n=(data.findings||[]).length;
+    if(c.critical) b.push(`<span class="badge b-fail">${c.critical} critical</span>`);
+    else if(c.high) b.push(`<span class="badge b-fail">${c.high} high</span>`);
+    else if(c.medium) b.push(`<span class="badge b-warn">${c.medium} medium</span>`);
+    else if(n) b.push(`<span class="badge b-info">${n}</span>`);
+    else b.push('<span class="badge b-pass">clear</span>');
+  }
+  if (data.cve_intel){
+    const kev=Object.values(data.cve_intel).filter(x=>x.kev).length;
+    if(kev) b.push(`<span class="badge b-kev" title="On the CISA Known Exploited Vulnerabilities catalog">${kev} KEV</span>`);
+  }
   if (id==='panels'){
     const n=(data.panels||[]).length;
     if(n) b.push(`<span class="badge b-fail">${n} panel${n>1?'s':''}</span>`);
@@ -805,7 +1014,7 @@ function getBadges(id, data) {
       b.push('<span class="badge b-warn">no deep checks</span>');
     } else b.push('<span class="badge b-info">no CMS</span>');
   }
-  if (id==='subdomains'){b.push(`<span class="badge b-info">${data.total||0} found</span>`);if(data.alive_count)b.push(`<span class="badge b-pass">${data.alive_count} alive</span>`);if(data.ct_total)b.push(`<span class="badge b-purple">${data.ct_total} CT</span>`);}
+  if (id==='subdomains'){b.push(`<span class="badge b-info">${data.total||0} found</span>`);if(data.alive_count)b.push(`<span class="badge b-pass">${data.alive_count} alive</span>`);if(data.ct_total)b.push(`<span class="badge b-purple">${data.ct_total} CT</span>`);if(data.deep_new)b.push(`<span class="badge b-pass">+${data.deep_new} deep</span>`);}
   if (id==='brute'&&data.found?.length) b.push(`<span class="badge b-info">${data.found.length} found</span>`);
   if (id==='ssl'&&data.days_left!==undefined) b.push(`<span class="badge ${data.days_left<30?'b-fail':data.days_left<90?'b-warn':'b-pass'}">${data.days_left<0?'EXPIRED':data.days_left+'d left'}</span>`);
   if (id==='shodan'){const s=data.summary||{};if(s.total_cves)b.push(`<span class="badge b-fail">${s.total_cves} CVEs</span>`);if(s.total_ports)b.push(`<span class="badge b-info">${s.total_ports} ports</span>`);}
@@ -962,16 +1171,26 @@ function renderContent(id, data) {
     if(data.days_left!==null){const d=data.days_left,col=d<0?'c-red':d<30?'c-red':d<90?'c-yellow':'c-green';h+=kv('Validity',`<span class="${col}">${d<0?`EXPIRED ${Math.abs(d)}d ago`:d+'d remaining'}</span>`);}
     h+=kv('Protocol',`<span class="${data.protocol==='TLSv1.3'?'c-green':'c-yellow'}">${escH(data.protocol)}</span>`);
     h+=kv('Cipher',`<span class="mono c-dim" style="font-size:10px">${escH(data.cipher)} (${data.cipher_bits}-bit)</span>`);
+    if(data.protocols&&Object.keys(data.protocols).length){
+      h+='<div class="sec">Protocols offered one by one</div><div class="chips-row">';
+      Object.entries(data.protocols).forEach(([v,st])=>{const bad=st==='accepted'&&(v==='TLSv1'||v==='TLSv1.1');h+=`<span class="badge ${bad?'b-fail':st==='accepted'?'b-pass':st==='untested'?'b-info':'b-dim'}">${escH(v.replace('TLSv','TLS '))} · ${escH(st)}</span>`;});
+      h+='</div>';
+    }
+    if(data.issues?.length){h+='<div class="sec" style="color:var(--yellow)">Issues</div>';data.issues.forEach(i=>h+=`<div class="alert ${i.severity==='high'?'a-red':'a-yellow'}" style="margin-bottom:4px;font-size:11px">${escH(i.issue)}</div>`);}
     if(data.sans?.length){h+='<div class="sec">Subject Alt Names</div>';h+=data.sans.slice(0,12).map(s=>`<span class="tag">${escH(s)}</span>`).join('')+(data.sans.length>12?`<span class="tag">+${data.sans.length-12} more</span>`:'');}
     return h;
   }
   case 'headers':{
     const gc={A:'grade-a',B:'grade-b',C:'grade-c',D:'grade-d',F:'grade-f'}[data.grade]||'grade-f';
-    let h=`<div style="margin-bottom:10px"><span class="mono ${gc}" style="font-size:18px;font-weight:700">${data.grade}</span> <span class="c-dim" style="font-size:11px">· ${Math.round(data.score||0)}% · HTTP ${data.status_code} · ${escH(data.server||'')}</span></div>`;
+    let h=`<div style="margin-bottom:10px"><span class="mono ${gc}" style="font-size:18px;font-weight:700">${escH(data.grade)}</span> <span class="c-dim" style="font-size:11px">· ${Math.round(data.score||0)}% · HTTP ${escH(data.status_code)} · ${escH(data.server||'')}</span></div>`;
     h+='<table class="tbl"><thead><tr><th>Header</th><th>Value</th><th></th></tr></thead><tbody>';
-    (data.headers||[]).forEach(hdr=>{h+=`<tr><td class="mono" style="font-size:10px;color:${hdr.present?'var(--text)':'var(--text3)'}">${escH(hdr.header)}</td><td style="font-size:10px;color:var(--text2)">${hdr.present?escH((hdr.value||'').slice(0,50)):escH(hdr.description)}</td><td><span class="badge ${hdr.present?'b-pass':'b-fail'}">${hdr.present?'PASS':'FAIL'}</span></td></tr>`;});
+    (data.headers||[]).forEach(hdr=>{
+      const st=hdr.status||(hdr.present?'pass':'missing');
+      const bc={pass:'b-pass',weak:'b-warn',missing:'b-fail',info:'b-info'}[st]||'b-info';
+      const note=hdr.issue?`<div class="c-yellow" style="font-size:9.5px;margin-top:2px">${escH(hdr.issue)}</div>`:'';
+      h+=`<tr><td class="mono" style="font-size:10px;color:${hdr.present?'var(--text)':'var(--text3)'}">${escH(hdr.header)}${hdr.scored===false?' <span class="c-dimmer" style="font-size:9px">(not scored)</span>':''}</td><td style="font-size:10px;color:var(--text2)">${hdr.present?escH((hdr.value||'').slice(0,60)):escH(hdr.description)}${note}</td><td><span class="badge ${bc}">${escH(String(st).toUpperCase())}</span></td></tr>`;});
     h+='</tbody></table>';
-    if(data.disclosure?.length){h+='<div class="sec" style="color:var(--yellow)">Info Disclosure</div>';data.disclosure.forEach(d=>h+=kv(d.header,`<span class="c-yellow">${escH(d.value)}</span>`));}
+    if(data.disclosure?.length){h+='<div class="sec" style="color:var(--yellow)">Info Disclosure</div>';data.disclosure.forEach(d=>h+=kv(escH(d.header),`<span class="c-yellow">${escH(d.value)}</span>`));}
     return h;
   }
   case 'wafw00f':{
@@ -981,7 +1200,7 @@ function renderContent(id, data) {
     const det=data.detected||[];
     if(!det.length) return h+`<div class="alert a-green" style="margin-top:8px">✓ Probably no WAF/CDN detected<div style="font-size:10px;margin-top:4px;opacity:.75">Based on header, cookie and active probe analysis.</div></div>`;
     h+=`<div class="sec">Detected (${det.length})</div>`;
-    det.forEach(d=>{h+=`<div style="border:1px solid var(--border2);border-radius:6px;padding:9px;margin-bottom:7px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:4px"><span class="mono" style="color:var(--text);font-weight:700">${escH(d.waf)}</span><span class="badge ${{high:'b-fail',medium:'b-warn',low:'b-info'}[d.confidence]||'b-info'}">${d.confidence.toUpperCase()}</span><span class="c-dimmer" style="font-size:10px">score ${d.score}</span></div><div class="c-dimmer" style="font-size:10px">${(d.evidence||[]).map(e=>escH(e)).join(' · ')}</div></div>`;});
+    det.forEach(d=>{h+=`<div style="border:1px solid var(--border2);border-radius:6px;padding:9px;margin-bottom:7px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:4px"><span class="mono" style="color:var(--text);font-weight:700">${escH(d.waf)}</span><span class="badge ${{high:'b-fail',medium:'b-warn',low:'b-info'}[d.confidence]||'b-info'}">${escH(String(d.confidence||'').toUpperCase())}</span><span class="c-dimmer" style="font-size:10px">score ${escH(d.score)}</span></div><div class="c-dimmer" style="font-size:10px">${(d.evidence||[]).map(e=>escH(e)).join(' · ')}</div></div>`;});
     return h;
   }
   case 'ports':{
@@ -997,7 +1216,7 @@ function renderContent(id, data) {
       h+=`<tr>
         <td class="mono c-cyan">${p.port} ${src}</td>
         <td>${escH(p.service)}${ver}${banner}</td>
-        <td style="color:${sc[p.risk]||'var(--text)'};font-weight:700;font-size:10px">${p.risk.toUpperCase()}</td>
+        <td style="color:${sc[p.risk]||'var(--text)'};font-weight:700;font-size:10px">${escH(String(p.risk||'').toUpperCase())}</td>
       </tr>`;
     });
     h+='</tbody></table>';
@@ -1039,7 +1258,7 @@ function renderContent(id, data) {
     const findings=data.findings||[];
     if(!findings.length) return h+'<div class="alert a-green">✓ No sensitive endpoints found</div>';
     h+='<table class="tbl"><thead><tr><th>Severity</th><th>Endpoint</th><th>Status</th><th>Size</th></tr></thead><tbody>';
-    findings.forEach(f=>{h+=`<tr><td style="color:${sc[f.severity]||'var(--text)'};font-weight:700;font-size:9px">${(f.severity||'').toUpperCase()}</td><td><div style="font-size:11px">${escH(f.name)}</div><div class="mono c-dim" style="font-size:9px">${escH(f.path)}</div></td><td>${(f.status===301||f.status===302)?`<span class="c-dim" style="font-size:10px">[${f.status}]</span>`:`<a href="${escH(f.url)}" target="_blank" class="c-cyan" style="font-size:10px">[${f.status}]</a>`}</td><td class="mono c-dim" style="font-size:9px;white-space:nowrap">${fmtBytes(f.size)}</td></tr>`;});
+    findings.forEach(f=>{h+=`<tr><td style="color:${sc[f.severity]||'var(--text)'};font-weight:700;font-size:9px">${escH((f.severity||'').toUpperCase())}</td><td><div style="font-size:11px">${escH(f.name)}</div><div class="mono c-dim" style="font-size:9px">${escH(f.path)}</div></td><td>${(f.status===301||f.status===302)?`<span class="c-dim" style="font-size:10px">[${f.status}]</span>`:`<a href="${escH(f.url)}" target="_blank" class="c-cyan" style="font-size:10px">[${f.status}]</a>`}</td><td class="mono c-dim" style="font-size:9px;white-space:nowrap">${fmtBytes(f.size)}</td></tr>`;});
     h+='</tbody></table>';
     return h;
   }
@@ -1057,18 +1276,18 @@ function renderContent(id, data) {
     if(!findings.length) return h+'<div class="alert a-green">✓ No findings</div>';
     h+='<table class="tbl"><thead><tr><th>Sev</th><th>Finding</th><th>URL</th><th>Size</th></tr></thead><tbody>';
     findings.forEach(f=>{
-      const cveLink=f.cve?`<a href="https://nvd.nist.gov/vuln/detail/${escH(f.cve)}" target="_blank" class="badge b-fail" style="font-size:8px;margin-left:4px">${escH(f.cve)}</a>`:'';
+      const cveLink=(f.cve?`<a href="https://nvd.nist.gov/vuln/detail/${escH(f.cve)}" target="_blank" class="badge b-fail" style="font-size:8px;margin-left:4px">${escH(f.cve)}</a>`:'')+intelChips(f);
       const srcBadge=f.source==='exploit_template'?'<span class="badge b-warn" style="font-size:8px">EXPLOIT</span>':f.source==='version_detection'?'<span class="badge b-purple" style="font-size:8px">VERSION</span>':f.source==='recent_cve'?'<span class="badge b-fail" style="font-size:8px">RECENT CVE</span>':f.source==='wp_plugin_cve'?'<span class="badge b-info" style="font-size:8px">WP PLUGIN</span>':'';
       h+=`<tr>
-        <td style="color:${sc[f.severity]||'var(--text)'};font-weight:700;font-size:9px">${(f.severity||'').toUpperCase()}</td>
+        <td style="color:${sc[f.severity]||'var(--text)'};font-weight:700;font-size:9px">${escH((f.severity||'').toUpperCase())}</td>
         <td style="font-size:11px">
           ${escH(f.name||f.path||'')} ${cveLink} ${srcBadge}
           ${f.description?`<div style="font-size:9px;color:var(--text2);margin-top:2px">${escH(f.description)}</div>`:''}
         </td>
         <td class="mono" style="font-size:9px;color:var(--cyan)">
           ${(f.status===301||f.status===302)
-            ? `<span class="c-dim">${escH((f.url||'').slice(0,40))}</span> <span style="font-size:9px">[${f.status}]</span>`
-            : `<a href="${escH(f.url||f.matched_at||'#')}" target="_blank" style="color:var(--cyan)">${escH((f.url||'').slice(0,40))}</a> ${f.status?`[${f.status}]`:''}`}
+            ? `<span class="c-dim">${escH((f.url||'').slice(0,40))}</span> <span style="font-size:9px">[${escH(f.status)}]</span>`
+            : `<a href="${escH(f.url||f.matched_at||'#')}" target="_blank" style="color:var(--cyan)">${escH((f.url||'').slice(0,40))}</a> ${f.status?`[${escH(f.status)}]`:''}`}
         </td>
         <td class="mono c-dim" style="font-size:9px;white-space:nowrap">${fmtBytes(f.size)}</td>
       </tr>`;
@@ -1092,7 +1311,7 @@ function renderContent(id, data) {
       if(cves.length){h+=`<div class="sec">CVEs (${cves.length})</div><table class="tbl"><thead><tr><th>CVE</th><th>CVSS</th><th>Description</th></tr></thead><tbody>`;const list=typeof cves[0]==='object'?cves:cves.map(id=>({id,cvss:null,summary:''}));list.slice(0,12).forEach(cv=>{
   const cvss=cv.cvss||'';
   const col=parseFloat(cvss)>=9?'var(--red)':parseFloat(cvss)>=7?'var(--orange)':parseFloat(cvss)>=4?'var(--yellow)':'var(--text2)';
-  const sev=cv.severity?`<span style='color:${col};font-size:9px;font-weight:700;margin-left:4px'>${cv.severity.toUpperCase()}</span>`:'';
+  const sev=cv.severity?`<span style='color:${col};font-size:9px;font-weight:700;margin-left:4px'>${escH(String(cv.severity).toUpperCase())}</span>`:'';
   const kev=cv.kev?'<span class="badge b-fail" style="font-size:8px;margin-left:3px">KEV</span>':'';
   const epss=cv.epss?`<span style='color:var(--text3);font-size:8px;margin-left:4px'>EPSS:${cv.epss}</span>`:'';
   h+=`<tr>
@@ -1117,6 +1336,10 @@ function renderContent(id, data) {
 
   case 'subdomains':{
     let h='';
+    if(data.sources_used?.length){
+      const cnt=data.source_counts||{}, uniq=data.source_unique||{};
+      h+=kv('Sources',`<span style="font-size:10.5px">${data.sources_used.map(src=>`<span class="tag" title="${escH(src)}: ${cnt[src]||0} names, ${uniq[src]||0} found by no other source">${escH(src)} <b>${cnt[src]||0}</b>${uniq[src]?` <span class="c-green">+${uniq[src]} only here</span>`:''}</span>`).join(' ')}</span>`);
+    }
     if(data.sources_failed?.length) h+=kv('Failed',`<span class="c-yellow">${escH(data.sources_failed.join(', '))}</span>`);
     h+=kv('Total Found',`<span class="c-cyan">${data.total||0}</span>`);
     h+=kv('Alive',`<span class="c-green">${data.alive_count||0}</span>`);
@@ -1145,7 +1368,10 @@ function renderContent(id, data) {
     if(data.snapshot) h+=kv('Latest',`<span class="c-green">${escH(data.snapshot.timestamp)}</span>`);
     h+=kv('Range',escH(data.range||'N/A'));
     h+=kv('URLs',`<span class="c-cyan">${data.total||0}</span>`);
-    if(data.interesting?.length){h+='<div class="sec" style="color:var(--yellow)">Interesting Archived Paths</div>';data.interesting.forEach(u=>h+=`<div class="c-yellow" style="font-size:11px;padding:2px 0;word-break:break-all">⚠ ${escH(u)}</div>`);}
+    if(data.live?.length){h+='<div class="sec" style="color:var(--red)">Still live today</div>';data.live.forEach(x=>h+=`<div class="alert a-red" style="margin-bottom:5px;font-size:11px"><span class="badge ${x.severity==='critical'?'b-fail':'b-warn'}">${escH((x.severity||'').toUpperCase())}</span> <a href="${escH(x.url)}" target="_blank" rel="noopener" style="color:inherit;word-break:break-all">${escH(x.url)}</a><div class="c-dim" style="font-size:9.5px;margin-top:2px">archived ${escH(x.archived||'?')} · 200 · ${fmtBytes(x.size)}</div></div>`);}
+    const cc=data.category_counts||{};
+    if(Object.keys(cc).length){h+='<div class="sec">By risk</div><div class="chips-row">'+Object.entries(cc).map(([k,v])=>`<span class="tag">${escH(k)} <b>${v}</b></span>`).join('')+'</div>';}
+    if(data.interesting?.length){h+='<div class="sec" style="color:var(--yellow)">Interesting Archived Paths</div>';data.interesting.slice(0,25).forEach(u=>h+=`<div class="c-yellow" style="font-size:11px;padding:2px 0;word-break:break-all">⚠ ${escH(u)}</div>`);}
     return h;
   }
   case 'breachintel':{
@@ -1408,7 +1634,7 @@ function renderContent(id, data) {
     h+=`<div class="stat-row" style="margin-bottom:10px"><div class="stat-box"><div class="stat-n c-cyan">${emailList.length}</div><div class="stat-l">Emails Found</div></div></div>`;
     if(data.sources_used?.length) h+=kv('Scraped from',`<span class="c-dim" style="font-size:10px">${escH(data.sources_used.join(' · '))}</span>`);
     if(data.source_counts&&Object.keys(data.source_counts).length){
-      h+=kv('Per source',`<span class="c-dim" style="font-size:10px">${escH(Object.entries(data.source_counts).sort().map(([k,v])=>k+'='+v).join(' · '))}</span>`);
+      h+=kv('Per source',`<span class="c-dim" style="font-size:10px">${escH(Object.entries(data.source_counts).sort().map(([k,v])=>k+'='+v+((data.source_unique||{})[k]?' ('+data.source_unique[k]+' only here)':'')).join(' · '))}</span>`);
     }
     if(!emailList.length) return h+'<div class="c-dim" style="margin-top:10px">No emails found</div>';
     h+='<div class="sec">📧 Discovered Emails</div>';
@@ -1513,7 +1739,7 @@ function renderContent(id, data) {
     secrets.forEach(s=>{
       h+=`<div style="margin-bottom:10px;padding:10px 12px;background:var(--bg3);border:1px solid var(--border);border-left:3px solid ${sc[s.severity]||'var(--border)'};border-radius:5px">
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
-          <span style="font-size:9px;font-weight:700;color:${sc[s.severity]}">${(s.severity||'').toUpperCase()}</span>
+          <span style="font-size:9px;font-weight:700;color:${sc[s.severity]}">${escH((s.severity||'').toUpperCase())}</span>
           <span style="font-size:11px;color:var(--text);font-weight:600">${escH(s.type)}</span>
           <span class="mono" style="font-size:9px;color:var(--text2);margin-left:auto">${escH(s.file)}</span>
         </div>
@@ -1671,6 +1897,48 @@ function renderContent(id, data) {
     return h;
   }
 
+  case 'takeover':{
+    const res=data.results||[];
+    let h=`<div class="c-dim" style="font-size:11px;margin-bottom:8px">${data.checked||0} names checked against ${data.fingerprints||0} service fingerprints (can-i-take-over-xyz + Kumo CNAME map)</div>`;
+    if(!res.length) return h+'<div class="alert a-green">✓ No dangling CNAMEs or unclaimed services</div>';
+    const vc={vulnerable:'b-fail',unregistered:'b-fail',dangling:'b-warn','edge case':'b-info'};
+    h+='<table class="tbl"><thead><tr><th>Verdict</th><th>Name</th><th>CNAME</th><th>Evidence</th></tr></thead><tbody>';
+    res.forEach(r=>{h+=`<tr><td><span class="badge ${vc[r.verdict]||'b-info'}">${escH((r.verdict||'').toUpperCase())}</span></td><td class="mono" style="font-size:10.5px">${escH(r.subdomain)}${r.service?`<div class="c-dim" style="font-size:9.5px">${escH(r.service)}</div>`:''}</td><td class="mono c-dim" style="font-size:10px;word-break:break-all">${escH(r.cname||'')}</td><td style="font-size:10.5px;color:var(--text2)">${escH(r.evidence||'')}</td></tr>`;});
+    return h+'</tbody></table>';
+  }
+  case 'surface':{
+    let h=`<div class="c-dim" style="font-size:11px;margin-bottom:8px">${escH(data.note||'')}</div>`;
+    const hosts=data.hosts||[];
+    if(!hosts.length) return h;
+    h+='<table class="tbl"><thead><tr><th>Host</th><th>HTTP</th><th>Title</th><th>Findings</th></tr></thead><tbody>';
+    hosts.forEach(x=>{const ht=x.http||{};const n=(x.findings||[]).length;const worst=(x.findings||[]).map(f=>f.severity).sort((a,b)=>SEV_RANK[a]-SEV_RANK[b])[0];
+      h+=`<tr><td class="mono" style="font-size:10.5px"><a href="${escH(ht.url||('https://'+x.host))}" target="_blank" rel="noopener" class="c-cyan">${escH(x.host)}</a>${x.cms?`<div class="c-dim" style="font-size:9.5px">${escH(x.cms)}</div>`:''}</td><td class="mono" style="font-size:10px">${escH(ht.status||'')}</td><td style="font-size:10.5px;color:var(--text2)">${escH((ht.title||'').slice(0,60))}</td><td>${n?`<span class="badge ${worst==='critical'||worst==='high'?'b-fail':'b-warn'}">${n}</span>`:'<span class="c-dimmer">0</span>'}</td></tr>`;});
+    h+='</tbody></table>';
+    if((data.findings||[]).length){h+='<div class="sec">Findings on subdomains</div>'+findingRows(data.findings);}
+    return h;
+  }
+  case 'origin':{
+    if(data.note) return `<div class="alert a-green">${escH(data.note)}</div>`;
+    let h=kv('Behind',`<span class="c-cyan">${escH(data.cdn||'')}</span>`)+kv('Front IP',`<span class="mono">${escH(data.front_ip||'')}</span>`);
+    const c=data.candidates||[];
+    if(!c.length) return h+'<div class="c-dim" style="margin-top:8px">No candidate addresses outside the CDN were found.</div>';
+    const vc={confirmed:'b-fail',likely:'b-warn',edge:'b-info',no:'b-dim'};
+    h+='<table class="tbl" style="margin-top:8px"><thead><tr><th>IP</th><th>Verdict</th><th>Seen in</th><th>Detail</th></tr></thead><tbody>';
+    c.forEach(x=>{h+=`<tr><td class="mono" style="font-size:10.5px">${escH(x.ip)}</td><td><span class="badge ${vc[x.verdict]||'b-dim'}">${escH(x.verdict.toUpperCase())}</span></td><td style="font-size:10px;color:var(--text2)">${escH((x.sources||[]).slice(0,3).join(', '))}</td><td style="font-size:10px;color:var(--text3)">${escH(x.detail||'')}</td></tr>`;});
+    return h+'</tbody></table>';
+  }
+  case '2shell':{
+    const cv=data.coverage||[];
+    const rank={vulnerable:0,verify:1,not_vulnerable:2,not_detected:3,not_remote:4};
+    const lab={vulnerable:['VULNERABLE','b-fail'],verify:['VERIFY','b-warn'],not_vulnerable:['PATCHED','b-pass'],not_detected:['NOT SEEN','b-dim'],not_remote:['LOCAL ONLY','b-dim']};
+    let h=`<div class="c-dim" style="font-size:11px;margin-bottom:6px">${escH(data.note||'')}</div>`;
+    if((data.stack||[]).length) h+=kv('Stack seen','<div class="chips-row">'+data.stack.map(s=>`<span class="tag">${escH(s)}</span>`).join('')+'</div>');
+    if((data.findings||[]).length) h+='<div class="sec">Findings</div>'+findingRows(data.findings);
+    h+='<div class="sec">Coverage</div><table class="tbl"><thead><tr><th>Status</th><th>Name</th><th>Product</th><th>Check</th><th>Detail</th></tr></thead><tbody>';
+    cv.slice().sort((a,b)=>(rank[a.status]??5)-(rank[b.status]??5)).forEach(c=>{const [t,cl]=lab[c.status]||[c.status,'b-dim'];
+      h+=`<tr><td><span class="badge ${cl}">${escH(t)}</span></td><td style="font-weight:700;font-size:11px">${escH(c.name)}${c.kev?' <span class="badge b-kev" title="CISA KEV since '+escH(c.kev)+'">KEV</span>':''}<div class="c-dim mono" style="font-size:9px">${escH((c.cves||[]).slice(0,2).join(' · '))}${(c.cves||[]).length>2?' +'+((c.cves.length-2)):''}</div></td><td style="font-size:10.5px;color:var(--text2)">${escH(c.product)}</td><td class="c-dim" style="font-size:10px">${escH(c.check)}</td><td style="font-size:10px;color:var(--text3)">${escH(c.detail||'')}</td></tr>`;});
+    return h+'</tbody></table>';
+  }
   case 'panels':{
     const ps=data.panels||[];
     let h='';
@@ -1719,7 +1987,7 @@ function renderContent(id, data) {
           + `No deep checks for ${nd.length>1?'these platforms':'this platform'} yet`
           + `</div>`
           + `<div class="c-dim" style="font-size:10px;margin-top:4px">`
-          + `Deep checks cover WordPress, Joomla and Drupal.</div>`;
+          + `Deep checks cover WordPress, Joomla, Drupal, PrestaShop and Magento.</div>`;
       }
       return '<div class="c-dim">No CMS identified'
         + (data.note? ' — ' + escH(data.note) : '')
@@ -1811,7 +2079,7 @@ function renderContent(id, data) {
       h+=`<div class="sec" style="color:var(--purple)">📘 API Specs & Docs (${specs.length})</div>`;
       h+='<table class="tbl"><thead><tr><th>SEV</th><th>Path</th><th>What</th><th>Status</th><th>Size</th></tr></thead><tbody>';
       specs.forEach(s=>{h+=`<tr>
-        <td style="color:${sc[s.severity]||'var(--text)'};font-weight:700;font-size:9px">${(s.severity||'').toUpperCase()}</td>
+        <td style="color:${sc[s.severity]||'var(--text)'};font-weight:700;font-size:9px">${escH((s.severity||'').toUpperCase())}</td>
         <td class="mono" style="font-size:10px;color:var(--cyan)">${escH(s.path)}</td>
         <td style="font-size:10px">${escH(s.name)}</td>
         <td><span class="badge" style="background:var(--bg3);border:1px solid var(--border);font-size:9px">[${s.status}]</span></td>
@@ -1824,7 +2092,7 @@ function renderContent(id, data) {
       h+=`<div class="sec" style="color:var(--green)">🔗 Routes Discovered in JavaScript (${disc.length})</div>`;
       h+='<table class="tbl"><thead><tr><th>SEV</th><th>Endpoint</th><th>Status</th><th>Size</th></tr></thead><tbody>';
       disc.forEach(d=>{h+=`<tr>
-        <td style="color:${sc[d.severity]||'var(--text)'};font-weight:700;font-size:9px">${(d.severity||'').toUpperCase()}</td>
+        <td style="color:${sc[d.severity]||'var(--text)'};font-weight:700;font-size:9px">${escH((d.severity||'').toUpperCase())}</td>
         <td class="mono" style="font-size:10px;color:var(--cyan);overflow-wrap:anywhere">${escH(d.path)}</td>
         <td><span class="badge" style="background:var(--bg3);border:1px solid var(--border);font-size:9px">[${d.status}]</span></td>
         <td class="mono c-dim" style="font-size:9px;white-space:nowrap">${fmtBytes(d.size)}</td>
@@ -1838,7 +2106,7 @@ function renderContent(id, data) {
       h+='<table class="tbl"><thead><tr><th>SEV</th><th>Endpoint</th><th>Name</th><th>Status</th><th>Size</th></tr></thead><tbody>';
       eps.forEach(e=>{
         h+=`<tr>
-          <td style="color:${sc[e.severity]||'var(--text)'};font-weight:700;font-size:9px">${(e.severity||'').toUpperCase()}</td>
+          <td style="color:${sc[e.severity]||'var(--text)'};font-weight:700;font-size:9px">${escH((e.severity||'').toUpperCase())}</td>
           <td class="mono" style="font-size:10px;color:var(--cyan)">${escH(e.path)}</td>
           <td style="font-size:10px">${escH(e.name)}</td>
           <td><span class="badge" style="background:var(--bg3);border:1px solid var(--border);font-size:9px">[${e.status}]</span></td>
@@ -1915,7 +2183,8 @@ function createCard(id, desc) {
   const card = document.createElement('div');
   card.className = 'card running';
   card.id = 'card-'+id;
-  card.innerHTML = `
+  card.style.setProperty('--i', Math.min(scanGrid.querySelectorAll('.card').length, 12));
+  card.innerHTML = `<div class="spot-layer"></div>
     <div class="c-head" onclick="toggleCard('${id}')">
       <span class="c-icon">${ICONS[id]||'📋'}</span>
       <span class="c-title">${escH(desc)}</span>
@@ -1940,7 +2209,7 @@ function fillCard(id, data) {
   // finished while one card span permanently. A render failure is now visible
   // in the card itself, and the card always leaves the running state.
   try {
-    if (body) body.innerHTML = renderContent(id, data);
+    if (body) body.innerHTML = renderContent(id, data) + v3Extras(id, data);
     if (badges) badges.innerHTML = getBadges(id, data);
   } catch (e) {
     console.error('render failed for module', id, e);
@@ -1965,12 +2234,126 @@ function applyCardSeverity(id, badges) {
   else if (/b-pass/.test(b))  card.classList.add('sev-ok');
 }
 
+// ── HTTP options ──
+const UA_PRESETS = __UA_PRESETS_JSON__;
+const HTTP_HDR_NOTE = 'One "Name: value" per line. Sent only to the target and its subdomains.';
+
+function initHttpPanel(){
+  const sel = document.getElementById('uaSelect');
+  const opts = [['', 'Default (Chrome)'], ...Object.keys(UA_PRESETS).map(k => [k, k]), ['random', 'random (rotate per request)'], ['custom', 'custom…']];
+  sel.innerHTML = opts.map(([v, t]) => `<option value="${escH(v)}">${escH(t)}</option>`).join('');
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('kumo-http') || '{}') || {}; } catch(e) {}
+  if (saved.ua && [...sel.options].some(o => o.value === saved.ua)) sel.value = saved.ua;
+  document.getElementById('uaCustom').value = saved.uaCustom || '';
+  document.getElementById('hdrInput').value = saved.headers || '';
+  document.getElementById('proxyInput').value = saved.proxy || '';
+  document.getElementById('rateInput').value = saved.rate || '';
+  onHttpChange(true);
+}
+
+function toggleHttpPanel(){
+  const panel = document.getElementById('httpPanel');
+  const btn = document.getElementById('httpBtn');
+  const on = panel.classList.toggle('on');
+  btn.classList.toggle('on', on);
+  btn.setAttribute('aria-expanded', on ? 'true' : 'false');
+}
+
+function parseHeaderLines(text){
+  const headers = {};
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const i = line.indexOf(':');
+    if (i < 1) throw new Error(`Invalid header: ${line}`);
+    const name = line.slice(0, i).trim();
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) throw new Error(`Invalid header name: ${name}`);
+    headers[name] = line.slice(i + 1).trim();
+  }
+  return headers;
+}
+
+const PROXY_RE = /^(https?|socks5h?):\/\/([^\s:@\/]+(:[^\s@\/]*)?@)?([\w.\-]+|\[[0-9a-fA-F:.]+\])(:\d{1,5})?\/?$/;
+function getHttpOptions(){
+  const sel = document.getElementById('uaSelect').value;
+  const ua = sel === 'custom' ? document.getElementById('uaCustom').value.trim() : sel;
+  const proxy = document.getElementById('proxyInput').value.trim();
+  if (proxy && !PROXY_RE.test(proxy)) throw new Error('Proxy must look like http://host:port or socks5h://host:port');
+  const rateTxt = document.getElementById('rateInput').value.trim();
+  const rate = rateTxt === '' ? null : Number(rateTxt);
+  if (rate !== null && (!isFinite(rate) || rate < 0)) throw new Error('Rate must be a positive number');
+  return {user_agent: ua || null, headers: parseHeaderLines(document.getElementById('hdrInput').value),
+          proxy: proxy || null, rate: rate || null};
+}
+
+function onHttpChange(skipSave){
+  const sel = document.getElementById('uaSelect').value;
+  const custom = document.getElementById('uaCustom');
+  custom.hidden = sel !== 'custom';
+  const preview = document.getElementById('uaPreview');
+  preview.textContent = sel === 'custom' ? '' : sel === 'random' ? 'A different browser User-Agent is picked for every request.' : (UA_PRESETS[sel || 'chrome'] || '');
+  const note = document.getElementById('hdrNote');
+  let count = 0;
+  try {
+    count = Object.keys(parseHeaderLines(document.getElementById('hdrInput').value)).length;
+    note.textContent = HTTP_HDR_NOTE; note.classList.remove('err');
+  } catch(e) {
+    note.textContent = e.message; note.classList.add('err');
+  }
+  const proxyEl = document.getElementById('proxyInput'), proxyNote = document.getElementById('proxyNote');
+  const pv = proxyEl.value.trim();
+  const proxyOk = !pv || PROXY_RE.test(pv);
+  proxyNote.textContent = proxyOk ? 'Burp, ZAP or socks5h://. Target traffic only.' : 'Use http://host:port, https:// or socks5h://';
+  proxyNote.classList.toggle('err', !proxyOk);
+  const rv = document.getElementById('rateInput').value.trim();
+  const active = (sel && !(sel === 'custom' && !custom.value.trim())) || count > 0 || !!pv || !!rv;
+  document.getElementById('httpBtn').classList.toggle('set', active);
+  if (skipSave === true) return;
+  try {
+    localStorage.setItem('kumo-http', JSON.stringify({ua: sel, uaCustom: custom.value, headers: document.getElementById('hdrInput').value,
+                                                     proxy: pv, rate: rv}));
+  } catch(e) {}
+}
+
 // ── Scan ──
 function newScanId(){ return (crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(16).slice(2)); }
 
+// Same rules as clean_domain() on the server, so the UI never starts a scan the API will refuse.
+function cleanDomain(raw) {
+  let d = String(raw || '').trim().toLowerCase();
+  d = d.replace(/^[a-z][a-z0-9+.\-]*:\/\//, '').split(/[\/?#\\]/)[0];
+  d = d.slice(d.lastIndexOf('@') + 1).split(':')[0].trim().replace(/\.+$/, '');
+  if (!d) return null;
+  if (/[^\x00-\x7f]/.test(d)) { try { d = new URL('http://' + d).hostname; } catch(e) { return null; } }
+  if (d.length > 253) return null;
+  return /^(?:(?!-)[a-z0-9-]{1,63}(?<!-)\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/.test(d) ? d : null;
+}
+
 async function startScan(fast) {
-  const domain = document.getElementById('domInput').value.trim();
-  if (!domain || scanning) return;
+  const rawDomain = document.getElementById('domInput').value.trim();
+  if (!rawDomain || scanning) return;
+  const domain = cleanDomain(rawDomain);
+  if (!domain) {
+    toast('err', 'Invalid domain', 'Use a hostname like example.com (a URL is fine too)');
+    document.getElementById('domInput').focus();
+    return;
+  }
+  if (domain !== rawDomain) document.getElementById('domInput').value = domain;
+  const pickedMods = [...activeModules].filter(m => MODULES[m] && (!fast || !SLOW.has(m)));
+  if (!pickedMods.length) {
+    toast('err', 'No modules selected', fast ? 'Every selected module is a slow one: pick more or run a full scan' : 'Turn on at least one module');
+    return;
+  }
+  let httpOpts;
+  try { httpOpts = getHttpOptions(); }
+  catch(e) {
+    const panel = document.getElementById('httpPanel');
+    if (!panel.classList.contains('on')) toggleHttpPanel();
+    onHttpChange(true);
+    toast('err', 'Check the HTTP options', e.message);
+    return;
+  }
   scanning = true; currentDomain = domain;
   window._scanResults = {};
   completedCount = 0; errorCount = 0;
@@ -1991,11 +2374,11 @@ async function startScan(fast) {
   document.getElementById('welcome')?.remove();
   scanGrid.innerHTML = '';
   summaryBar.classList.remove('on'); summaryBar.innerHTML = '';
-  document.getElementById('dorksPanel').innerHTML = '<div style="color:var(--text3);font-size:11px;text-align:center;padding:20px 0">Generating dorks…</div>';
-  document.getElementById('osintPanel').innerHTML = '<div style="color:var(--text3);font-size:11px;text-align:center;padding:20px 0">Generating links…</div>';
-
   const mods = [...SCAN_ORDER.filter(m => activeModules.has(m)), ...Object.keys(MODULES).filter(m => activeModules.has(m) && !SCAN_ORDER.includes(m))];
   const toRun = fast ? mods.filter(m => !SLOW.has(m)) : mods;
+  const sideMsg = t => `<div style="color:var(--text3);font-size:11px;text-align:center;padding:20px 0">${t}</div>`;
+  document.getElementById('dorksPanel').innerHTML = sideMsg(toRun.includes('dorks') ? 'Generating dorks…' : 'Dorks module not in this scan');
+  document.getElementById('osintPanel').innerHTML = sideMsg(toRun.includes('osint') ? 'Generating links…' : 'OSINT module not in this scan');
   totalCount = toRun.length;
   toRun.forEach(m => runningSet.add(m));
 
@@ -2017,13 +2400,21 @@ async function startScan(fast) {
   if(toRun.includes('dorks')) setPill('dorks','running');
   if(toRun.includes('osint')) setPill('osint','running');
 
+  let gotAny = false;
   try {
     const resp = await fetch('/api/scan', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({domain, modules: toRun, fast, scan_id: myId}),
+      body: JSON.stringify({domain, modules: toRun, fast, scan_id: myId, user_agent: httpOpts.user_agent, headers: httpOpts.headers,
+                            proxy: httpOpts.proxy, rate: httpOpts.rate}),
       signal: scanAbort.signal
     });
+    if (!resp.ok) {
+      let msg = 'HTTP ' + resp.status;
+      try { msg = (await resp.json()).error || msg; } catch(e) {}
+      throw new Error(msg);
+    }
+    gotAny = true;
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -2076,6 +2467,11 @@ async function startScan(fast) {
     }
   } catch(e) {
     if (e.name === 'AbortError' || scanId !== myId) return;   // user stopped — handled elsewhere
+    if (!gotAny) {                       // refused or unreachable: nothing ran, so nothing is "complete"
+      resetScanUI();
+      toast('err','Scan did not start', e.message === 'Failed to fetch' ? 'Kumo server is not reachable' : e.message);
+      return;
+    }
     sTxt.innerHTML = `<span style="color:var(--red)">Scan failed: ${escH(e.message)}</span>`;
     toast('err','Scan failed', e.message);
   }
@@ -2171,8 +2567,7 @@ function showCompletionModal(domain, duration, timedOut) {
   const R = window._scanResults || {};
   // severity tally across findings-bearing modules
   const t = {critical:0, high:0, medium:0, low:0};
-  const bump = arr => (arr||[]).forEach(f => { const s=(f.severity||'').toLowerCase(); if(s in t) t[s]++; });
-  bump(R.nuclei?.findings); bump(R.endpoints?.findings); bump(R.api_fuzzer?.endpoints); bump(R.js_secrets?.secrets);
+  collectFindings(R).forEach(f => { if (f.severity in t) t[f.severity]++; });
   const totalFindings = t.critical+t.high+t.medium+t.low;
 
   document.getElementById('cmpSub').innerHTML =
@@ -2211,11 +2606,10 @@ function stopTimer() { if (scanTimer) { clearInterval(scanTimer); scanTimer = nu
 function buildSummary() {
   const r = window._scanResults || {};
   const chips = [];
-  const add = (cls, ico, val, lbl) => chips.push(`<div class="sum-chip ${cls}"><span class="sc-ico">${ico}</span><b>${val}</b> ${lbl}</div>`);
+  const add = (cls, ico, val, lbl) => chips.push(`<div class="sum-chip ${cls}"><span class="sc-ico">${ico}</span><b>${escH(val)}</b> ${lbl}</div>`);
   add('', '📦', `${completedCount}/${totalCount}`, 'modules');
   let crit = 0, high = 0;
-  const nc = r.nuclei?.severity_counts || {}; crit += nc.critical||0; high += nc.high||0;
-  const ec = r.endpoints?.severity_counts || {}; crit += ec.critical||0; high += ec.high||0;
+  collectFindings(r).forEach(f => { if (f.severity === 'critical') crit++; else if (f.severity === 'high') high++; });
   const cves = r.shodan?.summary?.total_cves || 0;
   if (crit) add('crit', '☠', crit, 'critical');
   if (high) add('warn', '▲', high, 'high');
@@ -2510,7 +2904,7 @@ function generateReport() {
   const html =
 '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
 '<title>Kumo Report — ' + esc(domain) + '</title><style>' + CSS + '</style></head><body><div class="wrap">' +
-'<div class="hero"><h1>KUMO</h1><div class="sub">蜘蛛 · web recon · osint · breach intel · v2.0</div>' +
+'<div class="hero"><h1>KUMO</h1><div class="sub">蜘蛛 · web recon · osint · breach intel · v3.0</div>' +
 '<div class="tgt">' + esc(domain) + '</div><div class="meta">Report generated ' + esc(now.toLocaleString()) + (dur?(' · ' + esc(dur)):'') + '</div></div>' +
 '<div class="warn">⚠ For authorized security testing only. Findings are indicators that require manual verification — false positives are possible.</div>' +
 nav +
@@ -2526,7 +2920,7 @@ section('findings','Vulnerabilities, Endpoints &amp; API Findings',
    : '<div class="empty">✓ No vulnerabilities or exposed endpoints detected</div>')) +
 ciSection +
 moduleSections +
-'<footer>Generated by <b>Kumo v2.0</b> — Domain OSINT &amp; Reconnaissance Framework · ' + esc(now.toISOString()) + '<br>This report is provided as-is for authorized security assessment. Verify all findings manually before acting on them.</footer>' +
+'<footer>Generated by <b>Kumo v3.0</b> — Domain OSINT &amp; Reconnaissance Framework · ' + esc(now.toISOString()) + '<br>This report is provided as-is for authorized security assessment. Verify all findings manually before acting on them.</footer>' +
 '</div></body></html>';
 
   const blob = new Blob([html], {type:'text/html'});
@@ -2559,6 +2953,7 @@ function updateCounts(){
 }
 
 document.getElementById('domInput').addEventListener('keydown', e => { if(e.key==='Enter') startScan(false); });
+initHttpPanel();
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if (document.getElementById('cmpOverlay').classList.contains('on')) { closeCompletionModal(); return; }
@@ -2596,6 +2991,46 @@ document.addEventListener('keydown', e => {
   const cur = document.documentElement.getAttribute('data-v') || 'void';
   setTheme(THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length], true);
 });
+
+/* ── findings across every module (deduped), used by the summary and the completion modal ── */
+const FINDING_SOURCES = {
+  '2shell': d => d.findings, nuclei: d => d.findings, endpoints: d => d.findings,
+  api_fuzzer: d => d.endpoints, js_secrets: d => d.secrets,
+  content_intel: d => (d.categories || {}).sensitive, cms: d => d.findings,
+  panels: d => d.findings || d.panels, takeover: d => d.findings, surface: d => d.findings,
+  origin: d => d.findings, wayback: d => d.findings, dns: d => d.findings,
+  cloud_buckets: d => d.findings || d.exposed,
+};
+function collectFindings(R) {
+  const out = [], seen = new Set();
+  for (const [mod, get] of Object.entries(FINDING_SOURCES)) {
+    const d = (R || {})[mod];
+    if (!d || d.error) continue;
+    let arr = null;
+    try { arr = get(d); } catch (e) {}
+    if (!Array.isArray(arr)) continue;
+    arr.forEach(f => {
+      if (!f || typeof f !== 'object') return;
+      const sev = String(f.severity || '').toLowerCase();
+      if (!['critical','high','medium','low','info'].includes(sev)) return;
+      const name = String(f.name || f.title || f.type || f.path || f.url || '');
+      const key = ((f.cve || '') + '|' + name).toLowerCase().replace(/\s+/g, ' ').trim();
+      if (seen.has(key)) return;        // the CMS and 2shell modules both see WordPress
+      seen.add(key);
+      out.push({module: mod, severity: sev, name, cve: f.cve || '', kev: !!f.kev});
+    });
+  }
+  return out;
+}
+
+/* spotlight: follow the pointer on cards */
+document.addEventListener('pointermove', e => {
+  const el = e.target && e.target.closest && e.target.closest('.card');
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  el.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+  el.style.setProperty('--my', (e.clientY - r.top) + 'px');
+}, {passive: true});
 </script>
 </body>
 </html>
@@ -2614,31 +3049,85 @@ def index():
     modules_json = json.dumps({k: desc for k, (desc, _) in ALL_MODULES.items()})
     # Use simple string replacement instead of Jinja2 to avoid
     # conflicts with CSS/JS {{ }} and {% %} syntax
-    html = HTML_TEMPLATE.replace('__MODULES_JSON__', modules_json)
+    html = HTML_TEMPLATE.replace('__MODULES_JSON__', modules_json).replace('__DEFAULT_OFF_JSON__', json.dumps(sorted(DEFAULT_OFF)))
+    html = html.replace('__UA_PRESETS_JSON__', json.dumps(UA_PRESETS).replace('</', '<\\/'))
     return html
+
+
+PROXY_URL_RE = re.compile(r'^(https?|socks5h?)://([^\s:@/]+(:[^\s@/]*)?@)?([\w.\-]+|\[[0-9a-fA-F:.]+\])(:\d{1,5})?/?$')
 
 
 @app.route('/api/scan', methods=['POST'])
 def api_scan():
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Send a JSON object"}), 400
     domain = clean_domain(data.get('domain', ''))
     if not domain:
         return jsonify({"error": "Invalid domain"}), 400
 
-    modules = data.get('modules', list(ALL_MODULES.keys()))
+    modules = data.get('modules', default_modules())
+    if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules):
+        return jsonify({"error": "modules must be a list of module names"}), 400
+    modules = [m for m in modules if m in ALL_MODULES]
+    if not modules:
+        return jsonify({"error": "No known module selected"}), 400
     fast = data.get('fast', False)
+    fast = fast if isinstance(fast, bool) else str(fast).strip().lower() in ("1", "true", "yes", "on")
+    user_agent = data.get('user_agent') or None
+    try:
+        custom_headers = parse_headers(data.get('headers'))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    if user_agent is not None and (not isinstance(user_agent, str) or '\r' in user_agent or '\n' in user_agent):
+        return jsonify({"error": "Invalid User-Agent"}), 400
+
+    proxy = data.get('proxy') or ''
+    if not isinstance(proxy, str):
+        return jsonify({"error": "Invalid proxy URL"}), 400
+    proxy = proxy.strip() or None
+    if proxy and not PROXY_URL_RE.match(proxy):
+        return jsonify({"error": "Invalid proxy URL"}), 400
+    try:
+        rate = float(data.get('rate')) if data.get('rate') not in (None, '') else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid rate"}), 400
+    if rate is not None and not (math.isfinite(rate) and rate > 0):
+        return jsonify({"error": "Rate must be a number above 0"}), 400
 
     scan_id = data.get('scan_id') or ''
+    if not isinstance(scan_id, str) or len(scan_id) > 100:
+        return jsonify({"error": "Invalid scan id"}), 400
     stop_event = _register_scan(scan_id) if scan_id else threading.Event()
+    _once_reset(domain)
+    shared_reset(domain)
+
+    import concurrent.futures
+    futures = []
 
     def generate():
-        import concurrent.futures
+        profile_token = set_http_profile(domain, user_agent=user_agent, headers=custom_headers)
+        net_token = set_network_options(domain, proxy=proxy, rate=rate)
+        cache_token = http_cache_begin(domain)
+        try:
+            yield from _stream()
+        finally:
+            def _release():
+                concurrent.futures.wait(futures)
+                http_cache_end(cache_token)
+                clear_http_profile(domain, profile_token)
+                clear_network_options(net_token)
+            threading.Thread(target=_release, daemon=True).start()
+
+    def _stream():
         import queue as queue_mod
 
         start = time.time()
         to_run = {k: v for k, v in ALL_MODULES.items() if k in modules}
         if fast:
             to_run = {k: v for k, v in to_run.items() if k not in FAST_SKIP}
+        if "ports" in to_run and "panels" in to_run:
+            shared_expect("ports", domain)      # the panel scan reuses it
 
         total = len(to_run)
         # Track which modules are still outstanding so we NEVER declare the
@@ -2648,22 +3137,49 @@ def api_scan():
         # Queue for streaming results back as they complete
         result_queue = queue_mod.Queue()
 
+        intel = {}
+
         def run_module(key, desc, func):
             # Bail early if the user already hit stop before this thread started.
             if stop_event.is_set():
+                if key == "ports":
+                    shared_put("ports", domain, None)
                 return
             try:
-                result = func(domain)
+                if key == "ports":
+                    # Shodan and Censys ports feed the port scan when they run too
+                    extra = set()
+                    for k2, fut in intel.items():
+                        try:
+                            extra |= _intel_ports(fut.result(timeout=300), k2)
+                        except Exception:
+                            pass
+                    result = scan_ports(domain, extra_ports=extra or None)
+                else:
+                    result = func(domain)
             except Exception as e:
                 result = {"error": str(e)}
+            if key == "ports":
+                shared_put("ports", domain, result)
+            try:
+                result = enrich_result(result)
+            except Exception:
+                pass
             if not stop_event.is_set():
                 result_queue.put((key, desc, result))
+            return result
 
-        # Fire all modules in parallel
+        # Fire all modules in parallel (Shodan and Censys first, the port scan waits for them)
         executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=min(total, 12) if total else 1)
+        for key in [k for k in to_run if k in ("shodan", "censys")]:
+            desc, func = to_run[key]
+            intel[key] = executor.submit(run_module, key, desc, func)
+            futures.append(intel[key])
         for key, (desc, func) in to_run.items():
-            executor.submit(run_module, key, desc, func)
+            if key in intel:
+                continue
+            futures.append(executor.submit(run_module, key, desc, func))
 
         # Signal start for all modules immediately
         for key, (desc, _) in to_run.items():
@@ -2731,8 +3247,11 @@ def api_scan():
 
 @app.route('/api/stop', methods=['POST'])
 def api_stop():
-    data = request.json or {}
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
     scan_id = data.get('scan_id', '')
+    if not isinstance(scan_id, str):
+        return jsonify({"stopped": False}), 400
     stopped = _stop_scan(scan_id)
     return jsonify({"stopped": stopped})
 
@@ -2742,9 +3261,12 @@ def api_modules():
     return jsonify({k: desc for k, (desc, _) in ALL_MODULES.items()})
 
 
-def start_web(host='0.0.0.0', port=8888):
-    """Start the web server."""
+def start_web(host='127.0.0.1', port=8888):
+    """Start the web server (local only unless a wider host is asked for)."""
     print(f"\n  ☠️  Kumo Web UI running at http://127.0.0.1:{port}")
+    if host not in ('127.0.0.1', 'localhost', '::1'):
+        print(f"     ⚠  Listening on {host}: anyone who can reach this machine can start scans")
+        print(f"        from it. There is no login. Use --host 127.0.0.1 to keep it local.")
     print(f"     Press Ctrl+C to stop\n")
     app.run(host=host, port=port, debug=False, threaded=True)
 

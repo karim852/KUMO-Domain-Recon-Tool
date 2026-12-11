@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Kumo v2.0 — Domain OSINT & Reconnaissance Framework
+Kumo v3.0 — Domain OSINT & Reconnaissance Framework
 Usage:
     python3 kumo.py example.com              CLI full scan
     python3 kumo.py example.com --fast        CLI fast scan
@@ -21,7 +21,10 @@ import threading
 import itertools
 from datetime import datetime, timezone
 
-from engine import clean_domain, ALL_MODULES, FAST_SKIP, run_scan
+from engine import (clean_domain, ALL_MODULES, FAST_SKIP, DEFAULT_OFF, default_modules, run_scan,
+                    UA_PRESETS, resolve_user_agent, parse_headers,
+                    build_report, write_report, save_history, load_previous, diff_reports)
+import engine as _engine
 
 # ═══════════════════════════════════════════════════════════════
 # COLORS
@@ -173,16 +176,21 @@ SHORT_NAMES = {
     "api_fuzzer":    "API Endpoint Fuzzer",
     "cms":           "CMS Deep Scan",
     "panels":        "Control Panels",
+    "takeover":      "Subdomain Takeover",
+    "surface":       "Live Subdomain Sweep",
+    "origin":        "Origin IP Finder",
+    "2shell":        "2Shell",
 }
 
 CATEGORY_LAYOUT = [
     ("Network & Infrastructure",
-     ["dns", "geo", "whois", "ssl", "ports", "subdomains", "brute", "favicon"]),
+     ["dns", "geo", "whois", "ssl", "ports", "subdomains", "brute", "takeover",
+      "surface", "origin", "favicon"]),
     ("Web Application Analysis",
      ["screenshot", "whatweb", "robots", "wayback", "content_intel",
       "http_inspect", "api_fuzzer", "js_secrets", "endpoints"]),
     ("Security & Threat Intelligence",
-     ["headers", "wafw00f", "nuclei", "shodan", "censys", "breachintel",
+     ["headers", "wafw00f", "nuclei", "2shell", "shodan", "censys", "breachintel",
       "email_harvest", "cloud_buckets", "dorks", "osint"]),
 ]
 
@@ -247,7 +255,7 @@ def banner(compact=False):
     print(row())
 
     theme_label = THEMES.get(C.theme, {}).get("label", C.theme)
-    meta = (f"{C.GR}Version:{C.RS} {C.W}2.0{C.RS}   "
+    meta = (f"{C.GR}Version:{C.RS} {C.W}3.0{C.RS}   "
             f"{C.GR}Modules:{C.RS} {C.ACC}{C.BD}{len(ALL_MODULES)}{C.RS}   "
             f"{C.GR}Theme:{C.RS} {C.ACC}{theme_label}{C.RS}   "
             f"{C.GR}API key:{C.RS} {C.G}not required{C.RS}   "
@@ -315,22 +323,32 @@ def home_screen():
     web_panel()
     module_menu()
     print(f"  {C.DM}Pick modules by number (e.g. {C.RS}{C.GR}1 4 12{C.DM}), "
-          f"{C.RS}{C.GR}a{C.DM} for all, {C.RS}{C.GR}f{C.DM} for fast, "
+          f"{C.RS}{C.GR}a{C.DM} for all, {C.RS}{C.GR}s{C.DM} for all + subdomain sweep, "
+          f"{C.RS}{C.GR}f{C.DM} for fast, "
           f"{C.RS}{C.GR}w{C.DM} for the web interface, "
           f"{C.RS}{C.GR}q{C.DM} to quit.{C.RS}\n")
     ecosystem()
 
 
 def ecosystem():
-    """The two sibling tools. Kage keeps its own yellow so it reads as a
-    separate thing rather than part of Kumo."""
+    """The sibling tools. Each keeps its own colour so it reads as a separate
+    thing rather than part of Kumo."""
     print(f"  {C.ACC}🕸 Kumo Recon{C.RS} {C.DM}· browser extension{C.RS}")
     print(f"    {C.DM}Recon any site you are on. One click, no install.{C.RS}")
     print(f"    {C.GR}github.com/karim852/kumo-recon-browser-extension{C.RS}")
     print(f"  {C.Y}🌑 Kage 影{C.RS} {C.DM}· DFIR toolkit{C.RS}")
     print(f"    {C.DM}Is your machine actually clean? Triage a Windows host "
           f"and find out.{C.RS}")
-    print(f"    {C.GR}github.com/karim852/Kage-DFIR-toolkit{C.RS}\n")
+    print(f"    {C.GR}github.com/karim852/Kage-DFIR-toolkit{C.RS}")
+    print(f"  {C.R}📷 KAMSTRIKE{C.RS} {C.DM}· IP camera / CCTV offensive framework{C.RS}")
+    print(f"    {C.DM}Scan and test IP cameras, NVRs and DVRs you are allowed to audit.{C.RS}")
+    print(f"    {C.GR}github.com/karim852/KAMSTRIKE{C.RS}")
+    print(f"  {C.B}🛡 HardenAudit Windows{C.RS} {C.DM}· hardening audit{C.RS}")
+    print(f"    {C.DM}Check a Windows host against hardening baselines and get a report.{C.RS}")
+    print(f"    {C.GR}github.com/karim852/HardenAudit-Windows{C.RS}")
+    print(f"  {C.G}🐧 HardenAudit Linux{C.RS} {C.DM}· hardening audit{C.RS}")
+    print(f"    {C.DM}The same hardening audit for Linux servers.{C.RS}")
+    print(f"    {C.GR}github.com/karim852/HardenAudit-Linux{C.RS}\n")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -499,9 +517,11 @@ def interactive_select():
         if raw in ("w", "web"):
             return ("web", None)
         if raw in ("a", "all"):
-            return ("scan", list(ALL_MODULES.keys()))
+            return ("scan", default_modules())
+        if raw in ("s", "sweep"):
+            return ("scan", default_modules() + sorted(DEFAULT_OFF))
         if raw in ("f", "fast"):
-            return ("scan", [k for k in ALL_MODULES if k not in FAST_SKIP])
+            return ("scan", default_modules(fast=True))
         if raw in ("?", "h", "help"):
             home_screen()
             continue
@@ -518,7 +538,7 @@ def interactive_select():
         if bad:
             print(f"  {C.R}✗{C.RS} {C.GR}not a module number: "
                   f"{C.W}{' '.join(bad)}{C.RS}  {C.DM}(1–{len(idx)}, "
-                  f"or a/f/w/q){C.RS}")
+                  f"or a/s/f/w/q){C.RS}")
             continue
         if picked:
             names = ", ".join(SHORT_NAMES.get(k, k) for k in picked)
@@ -776,9 +796,13 @@ def render_headers(data):
     info("Grade", f"{data.get('grade')} ({data.get('score',0):.0f}%)")
     print()
     for h in data.get("headers", []):
-        sym = f"{C.G}✓ PASS{C.RS}" if h["present"] else f"{C.R}✗ FAIL{C.RS}"
+        st = h.get("status") or ("pass" if h["present"] else "missing")
+        sym = {"pass": f"{C.G}✓ PASS{C.RS}", "weak": f"{C.Y}~ WEAK{C.RS}",
+               "missing": f"{C.R}✗ MISS{C.RS}", "info": f"{C.DM}· INFO{C.RS}"}.get(st, st)
         print(f"    {sym}  {C.W}{h['header']}{C.RS}")
-        if h["present"]:
+        if h.get("issue"):
+            dimprint(h["issue"][:90], 11)
+        elif h["present"]:
             dimprint(str(h["value"])[:70], 11)
         else:
             dimprint(h["description"], 11)
@@ -877,7 +901,7 @@ def render_brute(data):
 
 
 def render_subdomains(data):
-    section("SUBDOMAIN SCANNER (5 SOURCES)", "🌐")
+    section("SUBDOMAIN SCANNER (8 SOURCES)", "🌐")
     sources_used = data.get("sources_used", [])
     sources_failed = data.get("sources_failed", [])
     ok(f"Sources used: {', '.join(sources_used) if sources_used else 'none'}")
@@ -885,7 +909,10 @@ def render_subdomains(data):
         warn(f"Sources failed: {', '.join(sources_failed)}")
     counts = data.get("source_counts") or {}
     if counts:
-        dimprint("Per source: " + " · ".join(f"{k}={v}" for k, v in sorted(counts.items())), 6)
+        uniq = data.get("source_unique") or {}
+        dimprint("Per source: " + " · ".join(
+            f"{k}={v}" + (f" ({uniq[k]} only here)" if uniq.get(k) else "")
+            for k, v in sorted(counts.items())), 6)
     ok(f"{data.get('total', 0)} unique subdomains discovered")
     ok(f"{data.get('alive_count', 0)} alive")
     sensitive = data.get("sensitive", [])
@@ -1551,7 +1578,7 @@ def render_cms(data):
             # a platform was identified; "no CMS" would be the wrong summary
             info("Platform", ", ".join(nd))
             warn(f"No deep checks for {'these platforms' if len(nd) > 1 else 'this platform'} yet")
-            dimprint("deep checks cover WordPress, Joomla and Drupal", 6)
+            dimprint("deep checks cover WordPress, Joomla, Drupal, PrestaShop and Magento", 6)
         else:
             warn(data.get("note") or "No CMS identified")
         return
@@ -1629,22 +1656,168 @@ def render_panels(data):
                  + ", ".join(str(p) for p in data["unexplained_ports"]), 6)
 
 
+def _render_findings(findings, limit=30):
+    sevc = {"critical": C.R, "high": C.Y, "medium": C.Y, "low": C.G, "info": C.DM}
+    for f in (findings or [])[:limit]:
+        s = (f.get("severity") or "info").lower()
+        tag = f" {C.R}KEV{C.RS}" if f.get("kev") else ""
+        print(f"    {sevc.get(s, C.W)}{s.upper():<8}{C.RS} {C.W}{f.get('name', '')}{C.RS}{tag}")
+        if f.get("detail"):
+            dimprint(str(f["detail"])[:150], 13)
+    if len(findings or []) > limit:
+        dimprint(f"+{len(findings) - limit} more", 13)
+
+
+def _extra_subdomains(data):
+    zones = data.get("deep_zones") or []
+    if zones:
+        print(f"\n    {C.W}Zones opened{C.RS} {C.DM}(subdomains of subdomains, +{data.get('deep_new', 0)} new){C.RS}")
+        for z in zones:
+            tag = f" level {z['level']}" if z.get("level", 1) > 1 else ""
+            wc = " wildcard" if z.get("wildcard") else ""
+            info(z["zone"], f"{z['found']} found, {z['new']} new  ({', '.join(z.get('reasons', []))}{tag}{wc})", 6)
+
+
+def _extra_wayback(data):
+    if data.get("category_counts"):
+        print(f"\n    {C.W}By risk:{C.RS}")
+        for k, v in data["category_counts"].items():
+            info(k, v, 6)
+    if data.get("findings"):
+        print()
+        _render_findings(data["findings"])
+
+
+def _extra_ssl(data):
+    p = data.get("protocols") or {}
+    if p:
+        print(f"\n    {C.W}Protocols offered one by one:{C.RS}")
+        for ver, st in p.items():
+            col = C.R if st == "accepted" and ver in ("TLSv1", "TLSv1.1") else (C.G if st == "accepted" else C.DM)
+            print(f"      {col}{st:<9}{C.RS} {ver}")
+
+
+def _extra_dns(data):
+    spf = (data.get("email_security") or {}).get("spf") or {}
+    if spf.get("lookups") is not None:
+        info("SPF lookups", f"{spf['lookups']} / 10", 4)
+    if data.get("dnssec"):
+        info("DNSSEC", data["dnssec"].get("state"), 4)
+    if data.get("findings"):
+        print()
+        _render_findings(data["findings"])
+
+
+def _extra_js(data):
+    for m in data.get("source_maps") or []:
+        info("source map", f"{m['url'][-60:]} ({m['files']} files{', source included' if m.get('has_source') else ''})", 4)
+    for fb in data.get("firebase") or []:
+        col = C.R if fb["state"] == "open" else C.GR
+        print(f"    {col}Firebase {fb['state']}{C.RS} {C.W}{fb['host']}{C.RS}")
+    if data.get("note"):
+        dimprint(data["note"], 4)
+
+
+def _extra_cms(data):
+    if data.get("latest_version"):
+        info("Latest release", data["latest_version"], 4)
+
+
+def _with(fn, extra):
+    def run(data):
+        fn(data)
+        if isinstance(data, dict) and not data.get("error"):
+            extra(data)
+    return run
+
+
+def render_takeover(data):
+    section("SUBDOMAIN TAKEOVER", "🏴")
+    if data.get("error"):
+        fail(data["error"]); return
+    info("Checked", f"{data.get('checked', 0)} names against {data.get('fingerprints', 0)} service fingerprints")
+    if not data.get("findings"):
+        ok("No dangling CNAMEs or unclaimed services found"); return
+    _render_findings(data["findings"])
+
+
+def render_surface(data):
+    section("LIVE SUBDOMAIN SWEEP", "🕸")
+    if data.get("error"):
+        fail(data["error"]); return
+    dimprint(data.get("note", ""), 4)
+    for h in data.get("hosts", []):
+        ht = h.get("http") or {}
+        print(f"    {C.CY}{h['host']}{C.RS} {C.DM}{ht.get('status', '')} {str(ht.get('title', ''))[:50]}{C.RS}"
+              + (f" {C.M}{h['cms']}{C.RS}" if h.get("cms") else ""))
+    if data.get("findings"):
+        print()
+        _render_findings(data["findings"])
+
+
+def render_origin(data):
+    section("ORIGIN IP FINDER", "🎯")
+    if data.get("error"):
+        fail(data["error"]); return
+    if data.get("note"):
+        dimprint(data["note"], 4); return
+    info("Behind", data.get("cdn"))
+    info("Candidates", len(data.get("candidates", [])))
+    for c in data.get("candidates", [])[:15]:
+        col = {"confirmed": C.R, "likely": C.Y, "edge": C.DM}.get(c["verdict"], C.GR)
+        print(f"    {col}{c['verdict']:<10}{C.RS} {C.W}{c['ip']:<16}{C.RS} {C.DM}{', '.join(c['sources'][:2])}{C.RS}")
+    if data.get("findings"):
+        print()
+        _render_findings(data["findings"])
+
+
+_2S_STATUS = {
+    "vulnerable": ("VULN", "R"), "verify": ("VERIFY", "Y"), "not_vulnerable": ("OK", "G"),
+    "not_detected": ("--", "DM"), "not_remote": ("LOCAL", "DM"),
+}
+
+
+def render_2shell(data):
+    section("2SHELL FAMILY (2025-2026)", "🐚")
+    if data.get("error"):
+        fail(data["error"]); return
+    if data.get("stack"):
+        info("Stack seen", ", ".join(data["stack"]))
+    dimprint(data.get("note", ""), 4)
+    print()
+    rank = {"vulnerable": 0, "verify": 1, "not_vulnerable": 2, "not_detected": 3, "not_remote": 4}
+    for c in sorted(data.get("coverage", []), key=lambda c: rank.get(c["status"], 5)):
+        label, col = _2S_STATUS.get(c["status"], (c["status"], "W"))
+        col = getattr(C, col, C.W)
+        kev = f" {C.R}KEV{C.RS}" if c.get("kev") else ""
+        print(f"    {col}{label:<7}{C.RS} {C.W}{c['name']:<24}{C.RS} {C.DM}{c['product'][:34]:<34}{C.RS}{kev}")
+        if c["status"] in ("vulnerable", "verify") and c.get("detail"):
+            dimprint(str(c["detail"])[:110], 12)
+    if data.get("findings"):
+        print()
+        _render_findings(data["findings"])
+
+
 RENDERERS = {
-    "dns": render_dns, "whois": render_whois, "ssl": render_ssl,
+    "dns": _with(render_dns, _extra_dns), "whois": render_whois, "ssl": _with(render_ssl, _extra_ssl),
     "crtsh": render_crtsh, "headers": render_headers, "ports": render_ports,
     "tech": render_tech, "geo": render_geo, "robots": render_robots,
-    "wayback": render_wayback, "brute": render_brute, "dorks": render_dorks,
+    "wayback": _with(render_wayback, _extra_wayback), "brute": render_brute, "dorks": render_dorks,
     "osint": render_osint,
-    "subdomains": render_subdomains,
+    "subdomains": _with(render_subdomains, _extra_subdomains),
     "whatweb": render_whatweb,
     "nuclei": render_nuclei,
     "endpoints": render_endpoints,
     "content_intel": render_content_intel,
     "http_inspect": render_http_inspect,
-    "js_secrets": render_js_secrets,
+    "js_secrets": _with(render_js_secrets, _extra_js),
     "api_fuzzer": render_api_fuzzer,
-    "cms": render_cms,
+    "cms": _with(render_cms, _extra_cms),
     "panels": render_panels,
+    "takeover": render_takeover,
+    "surface": render_surface,
+    "origin": render_origin,
+    "2shell": render_2shell,
     "shodan": render_shodan,
     "censys": render_censys,
     "wafw00f": render_wafw00f,
@@ -1671,6 +1844,8 @@ def print_summary(results, domain, elapsed, to_run):
     add_sev((R.get("api_fuzzer") or {}).get("endpoints"))
     add_sev((R.get("content_intel") or {}).get("categories", {}).get("sensitive"))
     add_sev((R.get("js_secrets") or {}).get("secrets"))
+    for _k in ("cms", "panels", "takeover", "surface", "origin", "2shell", "wayback", "dns", "cloud_buckets"):
+        add_sev((R.get(_k) or {}).get("findings") or (R.get(_k) or {}).get("exposed"))
 
     total_findings = sum(sev.values())
 
@@ -1800,7 +1975,7 @@ def main():
     mod_list = "\n".join(f"  {k:<14} {desc}" for k, (desc, _) in ALL_MODULES.items())
 
     parser = argparse.ArgumentParser(
-        description="Kumo v2.0 — Domain OSINT & Reconnaissance Framework",
+        description="Kumo v3.0 — Domain OSINT & Reconnaissance Framework",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent(f"""\
 Examples:
@@ -1812,6 +1987,13 @@ Examples:
   %(prog)s --web -p 9000                     Web UI on custom port
   %(prog)s example.com -o report.json        Save JSON report
   %(prog)s example.com --no-color            Pipe-friendly
+  %(prog)s example.com -A firefox            Use a preset browser User-Agent
+  %(prog)s example.com -A "MyAgent/1.0"      Use a custom User-Agent
+  %(prog)s example.com -H "Cookie: sid=abc" -H "X-Bug-Bounty: me"
+  %(prog)s -l scope.txt --exclude out-of-scope.txt -o findings.csv
+  %(prog)s example.com --diff                Show what changed since the last scan
+  %(prog)s example.com --proxy http://127.0.0.1:8080 --rate 10
+  %(prog)s example.com -o report.md          Markdown report (.json .jsonl .csv .md)
 
 Modules ({len(ALL_MODULES)}):
 {mod_list}""")
@@ -1820,18 +2002,61 @@ Modules ({len(ALL_MODULES)}):
     parser.add_argument("domain", nargs="?", help="Target domain (e.g. example.com)")
     parser.add_argument("-m", "--modules", nargs="+", choices=list(ALL_MODULES.keys()),
                         help="Modules to run (default: all)")
-    parser.add_argument("-o", "--output", help="Save JSON report")
+    parser.add_argument("-o", "--output",
+                        help="Save the report; format from the extension: .json .jsonl .csv .md")
+    parser.add_argument("-l", "--list", metavar="FILE",
+                        help="File with one target domain per line (# comments allowed)")
+    parser.add_argument("--exclude", metavar="FILE_OR_HOSTS",
+                        help="Out-of-scope hosts: a file, or a comma list. Their subdomains are skipped too")
+    parser.add_argument("--diff", nargs="?", const="last", metavar="REPORT",
+                        help="Compare with the last saved scan of the target (or a report file)")
+    parser.add_argument("--no-history", action="store_true",
+                        help="Do not save this scan under ~/.kumo/scans")
+    parser.add_argument("--proxy", metavar="URL",
+                        help="Send traffic to the target through this proxy (e.g. Burp)")
+    def _pos_float(v):
+        try:
+            f = float(v)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a number: {v}")
+        if not (f == f and f != float("inf") and f > 0):
+            raise argparse.ArgumentTypeError("must be a number above 0")
+        return f
+
+    parser.add_argument("--rate", type=_pos_float, metavar="N",
+                        help="Max requests per second to the target")
+    parser.add_argument("--timeout", type=_pos_float, metavar="SEC",
+                        help="Per-request timeout for the target")
+    parser.add_argument("--workers", type=int, metavar="N",
+                        help="Modules run in parallel (default 12)")
+    parser.add_argument("--sweep", action="store_true",
+                        help="Also run the live subdomain sweep (off by default: it scans every live subdomain)")
+    parser.add_argument("--surface-max", type=int, metavar="N",
+                        help="How many live subdomains the surface sweep scans (default 12)")
+    parser.add_argument("--deep-zones", type=int, metavar="N",
+                        help="Subdomain zones to look inside for deeper names, 0 to turn off (default 8)")
+    parser.add_argument("--update-takeover", action="store_true",
+                        help="Refresh the subdomain-takeover fingerprints from can-i-take-over-xyz")
     parser.add_argument("--no-color", action="store_true", help="Disable colors")
     parser.add_argument("--fast", action="store_true", help="Skip slow modules")
     parser.add_argument("--web", action="store_true", help="Launch web UI instead of CLI")
     parser.add_argument("-p", "--port", type=int, default=8888, help="Web UI port (default: 8888)")
-    parser.add_argument("--host", default="0.0.0.0", help="Web UI host (default: 0.0.0.0)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Web UI host (default: 127.0.0.1; use 0.0.0.0 to expose it on your network)")
     parser.add_argument("--list-modules", action="store_true", help="List all modules")
     parser.add_argument("--theme", choices=list(THEMES.keys()),
                         default=os.environ.get("KUMO_THEME", DEFAULT_THEME),
                         help=f"Colour theme (default: {DEFAULT_THEME})")
     parser.add_argument("--no-spider", action="store_true",
                         help="Disable the crawl animation")
+    parser.add_argument("-A", "--user-agent", metavar="UA",
+                        help="User-Agent preset name, 'random', or a custom string")
+    parser.add_argument("-H", "--header", action="append", default=[], metavar="'Name: value'",
+                        help="Extra HTTP header sent to the target (repeatable)")
+    parser.add_argument("--headers-file", metavar="FILE",
+                        help="File with one 'Name: value' header per line")
+    parser.add_argument("--list-agents", action="store_true",
+                        help="List User-Agent presets")
 
     args = parser.parse_args()
 
@@ -1851,6 +2076,46 @@ Modules ({len(ALL_MODULES)}):
             sys.exit(1)
         return
 
+    if args.update_takeover:
+        update_takeover_fingerprints()
+        sys.exit(0)
+    if args.exclude:
+        try:
+            _engine.SCOPE_EXCLUDE.update(_parse_exclude(args.exclude))
+        except OSError as e:
+            print(f"{C.R}[✗] Could not read exclude list: {e}{C.RS}")
+            sys.exit(1)
+    if args.surface_max:
+        os.environ["KUMO_SURFACE_MAX"] = str(args.surface_max)
+    if args.deep_zones is not None:
+        os.environ["KUMO_DEEP_ZONES"] = str(args.deep_zones)
+
+    if args.list_agents:
+        for k, v in UA_PRESETS.items():
+            print(f"  {C.ACC}{k:<14}{C.RS}{C.GR}{v}{C.RS}")
+        print(f"  {C.ACC}{'random':<14}{C.RS}{C.GR}a different browser preset per request{C.RS}")
+        sys.exit(0)
+
+    header_lines = list(args.header)
+    if args.headers_file:
+        try:
+            with open(args.headers_file) as f:
+                header_lines = [l for l in f.read().splitlines()
+                                if l.strip() and not l.lstrip().startswith("#")] + header_lines
+        except OSError as e:
+            print(f"{C.R}[✗] Could not read headers file: {e}{C.RS}")
+            sys.exit(1)
+    try:
+        custom_headers = parse_headers(header_lines)
+    except ValueError as e:
+        print(f"{C.R}[✗] {e}{C.RS}")
+        sys.exit(1)
+    try:
+        user_agent = resolve_user_agent(args.user_agent)
+    except ValueError as e:
+        print(f"{C.R}[✗] {e}{C.RS}")
+        sys.exit(1)
+
     # ──── List modules ────
     if args.list_modules:
         banner()
@@ -1859,12 +2124,13 @@ Modules ({len(ALL_MODULES)}):
         print(f"  {C.DM}Run one with{C.RS} {C.GR}kumo <domain> -m <name>{C.RS}"
               f"{C.DM} — names below.{C.RS}\n")
         for k, (desc, _) in ALL_MODULES.items():
-            print(f"  {C.ACC}{k:<15}{C.RS}{C.GR}{desc}{C.RS}")
+            off = f"  {C.Y}(off by default, --sweep){C.RS}" if k in DEFAULT_OFF else ""
+            print(f"  {C.ACC}{k:<15}{C.RS}{C.GR}{desc}{C.RS}{off}")
         print()
         sys.exit(0)
 
     # ──── No target: interactive home screen ────
-    if not args.domain:
+    if not args.domain and not args.list:
         if not sys.stdin.isatty():
             banner()
             parser.print_help()
@@ -1890,27 +2156,102 @@ Modules ({len(ALL_MODULES)}):
         args.domain = domain
         args.modules = picked
 
-    domain = clean_domain(args.domain)
-    if not domain:
-        print(f"{C.R}[✗] Invalid domain: {args.domain}{C.RS}")
+    targets = [args.domain] if args.domain else []
+    if args.list:
+        try:
+            with open(args.list) as f:
+                targets += [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+        except OSError as e:
+            print(f"{C.R}[✗] Could not read target list: {e}{C.RS}")
+            sys.exit(1)
+    domains = []
+    for t in targets:
+        d = clean_domain(t)
+        if not d:
+            print(f"{C.R}[✗] Invalid domain: {t}{C.RS}")
+            continue
+        if d not in domains and not _engine._excluded(d):
+            domains.append(d)
+    if not domains:
         sys.exit(1)
 
     banner()
     print_tip()
+    if len(domains) > 1:
+        _box("TARGETS", [(str(i + 1), d) for i, d in enumerate(domains[:20])]
+             + ([("…", f"{len(domains) - 20} more")] if len(domains) > 20 else []))
+    for i, domain in enumerate(domains):
+        out = args.output
+        if out and len(domains) > 1:
+            stem, ext = os.path.splitext(out)
+            out = f"{stem}-{domain}{ext or '.json'}"
+        scan_target(domain, args, user_agent, custom_headers, out)
 
-    if args.modules:
-        to_run = args.modules
-    elif args.fast:
-        to_run = [k for k in ALL_MODULES if k not in FAST_SKIP]
+
+def _parse_exclude(value):
+    """--exclude: a file of hosts, or a comma-separated list."""
+    hosts = []
+    if os.path.isfile(value):
+        with open(value) as f:
+            hosts = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
     else:
-        to_run = list(ALL_MODULES.keys())
+        hosts = [h.strip() for h in value.split(",") if h.strip()]
+    return {h.lower().lstrip("*.").rstrip(".") for h in hosts}
 
+
+def update_takeover_fingerprints():
+    """Download the current can-i-take-over-xyz fingerprints into data/."""
+    import urllib.request
+    url = "https://raw.githubusercontent.com/EdOverflow/can-i-take-over-xyz/master/fingerprints.json"
+    dest = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "takeover_fingerprints.json")
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        if not isinstance(data, list) or not data or "service" not in data[0]:
+            raise ValueError("unexpected format")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w") as f:
+            json.dump(data, f, indent=2)
+        vuln = sum(1 for e in data if e.get("vulnerable"))
+        ok(f"{len(data)} services saved ({vuln} marked vulnerable) to {C.BD}{dest}{C.RS}")
+    except Exception as e:
+        fail(f"Could not update fingerprints: {e}")
+        sys.exit(1)
+
+
+def print_diff(d):
+    section(f"CHANGES SINCE {str(d.get('since', ''))[:19]}", "Δ")
+    rows = [("new subdomains", d["new_subdomains"]), ("gone subdomains", d["gone_subdomains"]),
+            ("new open ports", d["new_ports"]), ("closed ports", d["closed_ports"])]
+    for label, items in rows:
+        if items:
+            info(label, ", ".join(str(x) for x in items[:15]) + (f" (+{len(items) - 15})" if len(items) > 15 else ""))
+    for f in d["new_findings"][:40]:
+        print(f"    {C.R}+{C.RS} {C.W}[{f['severity']}]{C.RS} {C.GR}{f['module']}{C.RS} {f['name']}")
+    for f in d["fixed_findings"][:20]:
+        print(f"    {C.G}-{C.RS} {C.DM}{f['module']} {f['name']}{C.RS}")
+    if not any(v for k, v in d.items() if k != "since"):
+        dimprint("nothing changed", 4)
+
+
+def scan_target(domain, args, user_agent, custom_headers, out_path):
+    if args.modules:
+        to_run = list(args.modules)
+    else:
+        to_run = default_modules(fast=args.fast)
+    if getattr(args, "sweep", False) and "surface" not in to_run:
+        to_run.append("surface")
+
+    net = [(k, v) for k, v in (("Proxy", args.proxy), ("Rate", f"{args.rate}/s" if args.rate else None),
+                               ("Timeout", f"{args.timeout}s" if args.timeout else None)) if v]
     _box("SCAN CONFIG", [
         ("Target", domain),
         ("Date", datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
         ("Modules", f"{len(to_run)} / {len(ALL_MODULES)}"),
         ("Mode", "fast" if args.fast else ("custom" if args.modules else "full")),
-    ])
+        ("Sweep", "on" if "surface" in to_run else "off (--sweep to scan live subdomains)"),
+    ] + ([("UA", "random preset" if user_agent == "random" else user_agent)] if user_agent else [])
+      + ([("Headers", ", ".join(custom_headers))] if custom_headers else []) + net)
 
     start = time.time()
     all_results = {}
@@ -1949,7 +2290,9 @@ Modules ({len(ALL_MODULES)}):
         crawl.update(counter["n"], [SHORT_NAMES.get(k, k) for k in remaining])
 
     try:
-        run_scan(domain, modules=to_run, fast=args.fast, callback=callback)
+        run_scan(domain, modules=to_run, fast=args.fast, callback=callback,
+                 user_agent=user_agent, headers=custom_headers,
+                 proxy=args.proxy, rate=args.rate, timeout=args.timeout, workers=args.workers)
     finally:
         el = time.time() - start
         crawl.stop(f"\n  {C.G}✓{C.RS} {C.W}web spun{C.RS} {C.DM}·{C.RS} "
@@ -1960,17 +2303,29 @@ Modules ({len(ALL_MODULES)}):
 
     print_summary(all_results, domain, elapsed, to_run)
 
-    if args.output:
+    report = build_report(domain, all_results, to_run, elapsed)
+    saved = None
+    if not args.no_history:
         try:
-            report = {
-                "tool": "Kumo v2.0", "target": domain,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "modules": to_run, "duration": f"{elapsed:.1f}s",
-                "results": all_results,
-            }
-            with open(args.output, "w") as f:
-                json.dump(report, f, indent=2, default=str)
-            ok(f"Report saved to {C.BD}{args.output}{C.RS}")
+            saved = save_history(report)
+        except Exception:
+            saved = None
+    if args.diff:
+        try:
+            prev = load_previous(domain, args.diff, exclude=saved)
+            if prev:
+                d = diff_reports(prev, report)
+                report["diff"] = d
+                print_diff(d)
+            else:
+                dimprint("no earlier scan of this target to compare with", 4)
+        except Exception as e:
+            fail(f"Could not diff: {e}")
+
+    if out_path:
+        try:
+            write_report(out_path, report)
+            ok(f"Report saved to {C.BD}{out_path}{C.RS}")
         except Exception as e:
             fail(f"Could not save: {e}")
 

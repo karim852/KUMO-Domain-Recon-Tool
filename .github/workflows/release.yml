@@ -1,0 +1,72 @@
+# Publish a GitHub release when a version tag is pushed:
+#   git tag v3.0 && git push origin v3.0
+# The release gets a source ZIP (tracked files only, same layout as the repo),
+# its SHA-256, and notes taken from WHATS_NEW.md: every "## " section whose
+# heading names the tag (e.g. "v3.0"), or the newest section if none does.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (e.g. v3.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install and smoke test
+        run: |
+          pip install -r requirements.txt
+          python -c "import engine, web, kumo; print(len(engine.ALL_MODULES), 'modules,', len(engine._all_vuln_rules()), 'rules')"
+          python kumo.py --list-modules > /dev/null
+
+      - name: Build the release ZIP
+        id: build
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          NAME="KUMO-Domain-Recon-Tool-${TAG}"
+          git archive --format=zip --prefix="${NAME}/" -o "${NAME}.zip" HEAD
+          sha256sum "${NAME}.zip" > "${NAME}.zip.sha256"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes from WHATS_NEW.md
+        env:
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          python - <<'PY'
+          import os, re
+          tag = os.environ["TAG"]
+          text = open("WHATS_NEW.md", encoding="utf-8").read()
+          parts = re.split(r"(?m)^(?=## )", text)
+          sections = [p for p in parts if p.startswith("## ")]
+          picked = [p for p in sections if re.search(rf"\b{re.escape(tag)}\b", p.splitlines()[0])]
+          body = "".join(picked or sections[:1]).strip() or f"Kumo {tag}"
+          open("RELEASE_NOTES.md", "w", encoding="utf-8").write(body + "\n")
+          print(body[:400])
+          PY
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.build.outputs.tag }}
+          name: Kumo ${{ steps.build.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            ${{ steps.build.outputs.name }}.zip
+            ${{ steps.build.outputs.name }}.zip.sha256

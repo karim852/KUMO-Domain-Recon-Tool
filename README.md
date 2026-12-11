@@ -4,8 +4,8 @@
 
 <p align="center">
 <img src="https://img.shields.io/badge/Python-3.8+-3b82f6?style=flat-square&logo=python&logoColor=white">
-<img src="https://img.shields.io/badge/Modules-29-22c55e?style=flat-square">
-<img src="https://img.shields.io/badge/Vuln_checks-419-ef4444?style=flat-square">
+<img src="https://img.shields.io/badge/Modules-33-22c55e?style=flat-square">
+<img src="https://img.shields.io/badge/Vuln_checks-657_+_2Shell-ef4444?style=flat-square">
 <img src="https://img.shields.io/badge/Themes-4-a855f7?style=flat-square">
 <img src="https://img.shields.io/badge/API_Key-Not_required-22c55e?style=flat-square">
 <img src="https://img.shields.io/badge/Interface-CLI_+_Web-0ea5e9?style=flat-square">
@@ -19,18 +19,21 @@
 Give Kumo a domain and it maps everything reachable about it in one pass:
 **DNS and email security**, **certificates and subdomains** from CT logs,
 **open ports**, **technology fingerprints**, **leaked credentials** and
-infostealer infections, **cloud buckets**, and **419 vulnerability checks**
-against known exposures. Twenty-nine modules run in parallel, each one
-streaming its own card the moment it lands — in the terminal or in the browser.
+infostealer infections, **cloud buckets**, **subdomain takeovers**, the
+**2Shell family**, and **657 vulnerability checks** (NemesIIS included) against known
+exposures. Thirty-three modules run in parallel, each one streaming its own card
+the moment it lands — in the terminal or in the browser. Every finding that
+carries a CVE is enriched with **CISA KEV** and **FIRST EPSS**.
 
 No API key is required for any of it.
 
 ```bash
-pip install flask requests dnspython urllib3
+pip install -r requirements.txt
 
 python3 kumo.py                    # home screen — pick modules by number
 python3 kumo.py --web              # web dashboard → http://127.0.0.1:8888
-python3 kumo.py example.com        # straight to a full scan
+python3 kumo.py example.com        # straight to a full scan (subdomain sweep off)
+python3 kumo.py example.com --sweep   # full scan + every live subdomain
 ```
 
 <p align="center">
@@ -76,7 +79,7 @@ python3 kumo.py example.com        # straight to a full scan
 ```bash
 git clone https://github.com/karim852/KUMO-Domain-Recon-Tool
 cd KUMO-Domain-Recon-Tool
-pip install flask requests dnspython urllib3
+pip install -r requirements.txt
 ```
 
 Optional extras, each used by a single module and skipped cleanly when absent:
@@ -168,8 +171,13 @@ green for clean.
 | Streaming | cards arrive as modules finish, no waiting for the slowest |
 | Severity glow | card colour is derived from the badges it renders |
 | Module pills | click to enable or disable before scanning |
+| Summary | critical and high counts from every module, the same finding counted once |
+| HTTP options | User-Agent, custom headers, proxy (Burp, ZAP, socks5h) and request rate, remembered in the browser |
 | Export | JSON, or a standalone HTML report |
 | Themes | four, switchable live, remembered across reloads |
+
+The dashboard listens on `127.0.0.1` by default. Use `--host 0.0.0.0` only on a
+network you trust: anyone who can reach it can start scans from your machine.
 
 ---
 
@@ -204,9 +212,20 @@ its colours through the same token set.
 
 ## 🔓 Vulnerability scanner
 
-**419 checks**, no external tool and no template directory to sync. The engine
+**657 checks**, no external tool and no template directory to sync. The engine
 mirrors nuclei's matcher model — `status`, `word`, `regex`, `size` and a small
 `dsl`, combined with `matchers_condition`.
+
+Every check is a rule in one engine: the playbook, the 145-path exposure list,
+the CVE templates and the recent-CVE fingerprints used to be four separate
+layers with their own fetch code and their own guards. They now share one set
+of false-positive guards (catch-all pages, soft 404s, the site's own branded
+page, path echoes, "the homepage again"), and the count is the real number of
+rules. Four checks stay as code because they need several dependent
+requests: the Next.js middleware bypass, Spring4Shell, and the December 2026 IIS
+pair: **NemesIIS** (CVE-2026-142748, pre-auth RCE in classic ASP.NET on IIS, CISA
+KEV on 2026-12-09; reads the exact ASP.NET build from the default error page of a
+missing `.aspx`) and **iis2bleed** (CVE-2026-145705, HTTP.sys, reported as verify).
 
 <p align="center">
   <img src="docs/vuln-card.jpg" alt="Kumo vulnerability scanner card" width="82%">
@@ -216,7 +235,7 @@ mirrors nuclei's matcher model — `status`, `word`, `regex`, `size` and a small
 
 ## 🧩 Modules
 
-**29 modules**, every one running in parallel. Click a module to see what it returns on a real scan.
+**33 modules**, every one running in parallel. Click a module to see what it returns on a real scan.
 
 Run them by number from the home screen, or by name: `python3 kumo.py corp.demo -m dns ssl nuclei`
 
@@ -270,7 +289,9 @@ Scans 70+ common ports and grabs service banners for each open one. **False-posi
 <details>
 <summary><b>🗺️ Subdomain Discovery — 4 passive sources + CT logs</b> &nbsp;·&nbsp; <code>subdomains</code></summary>
 
-Queries **crt.sh**, **HackerTarget**, **RapidDNS**, and **AlienVault OTX** simultaneously, cross-references with Certificate Transparency logs, resolves every result, checks if it's alive, and flags anything that looks sensitive.
+Queries four certificate log indexes (**crt.sh**, **Cert Spotter**, **Shodan's CT mirror** and **crt.name**), then **HackerTarget**, **RapidDNS**, **AlienVault OTX** and **Shodan InternetDB**, resolves every result, filters wildcard DNS, checks what each live name serves, and flags anything that looks sensitive.
+
+**Subdomains of subdomains.** Kumo then opens the busiest zones (`dev.`, `staging.`, `eu.`, any label with deep names under it, and any zone with a wildcard certificate such as `*.dev.example.com`) and looks inside each one: certificate logs for that zone alone when a CT index timed out or cut its answer short on the apex, and a short wordlist with the zone's own wildcard check. Zones found inside are opened in turn, two levels deep by default. `--deep-zones N` sets how many zones (8 by default, 0 turns it off).
 
 <p align="center"><img src="docs/mod-subdomains.jpg" alt="subdomains module" width="90%"></p>
 
@@ -402,7 +423,7 @@ Fingerprints the WAF or CDN sitting in front of the target using 40+ signatures 
 </details>
 
 <details>
-<summary><b>🔓 Vulnerability Scanner — 419 built-in checks</b> &nbsp;·&nbsp; <code>nuclei</code></summary>
+<summary><b>🔓 Vulnerability Scanner — 657 built-in checks</b> &nbsp;·&nbsp; <code>nuclei</code></summary>
 
 <p align="center"><img src="docs/mod-nuclei.jpg" alt="nuclei module" width="90%"></p>
 
@@ -419,6 +440,67 @@ Checks include: **Log4Shell · Spring4Shell · Drupalgeddon2 · Confluence OGNL 
   RECENT CVE  CrushFTP Auth Bypass                 CVE-2025-31161
   ... 15 more (Fortinet · Palo Alto · Oracle EBS · Craft CMS · Vite · Langflow · Wazuh)
 ```
+
+Rules that share a request share one response, so the 657 rules cost about 600
+requests. For critical and high exposures answered with a 403, the
+scanner tries a small budget of URL-only bypasses (path tricks, trailing
+characters, rewrite headers) and only reports one that returns the real content.
+
+</details>
+
+<details>
+<summary><b>🐚 2Shell Family (2025-2026) — 20 entries</b> &nbsp;·&nbsp; <code>2shell</code></summary>
+
+One module for the "2Shell" wave that React2Shell started in December 2025.
+NemesIIS and iis2bleed are not 2Shell names, so they run in the vulnerability
+scanner. Each entry is tested the strongest way the outside allows, and
+the card says which way:
+
+| How | Entries |
+|---|---|
+| **Probe** (one benign request, nothing executed) | React2Shell |
+| **Version** (read from the server's own header, meta tag or public API) | PHP2Shell, NGINX2Shell (+ OpenResty, HTTP/2 aware), vBulletin2Shell, WP2Shell, XSS2Shell, Upload2Shell, Comment2Shell, Click2Shell, Plex2Shell, Able2Shell, 4EverAble2Shell (+ Legacy API check), 4HTTP2Shell (+ guest access check), Ruby2Shell (WEBrick, Mastodon), ToolShell |
+| **Fingerprint** (product seen, version hidden: reported as *verify*) | Node2Shell / HTTP2Shell, Java2Shell, KindaRails2Shell |
+| **Not remote** (listed so the coverage is honest) | PLC2Shell, USB2Shell |
+
+The card shows a coverage table for all 20 entries: vulnerable, verify, patched,
+not seen, or local only. Version findings say when a distribution backport can
+keep the old number. These checks moved out of the vulnerability scanner so the
+same flaw is never counted twice; the subdomain sweep still runs them.
+
+</details>
+
+<details>
+<summary><b>🏴 Subdomain Takeover</b> &nbsp;·&nbsp; <code>takeover</code></summary>
+
+Checks every discovered name for dangling CNAMEs and unclaimed services against
+the [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz)
+fingerprints (refresh with `--update-takeover`), plus NS delegations to domains
+that are no longer registered. A service is only reported when its own
+"unclaimed" page answers, not on a CNAME match alone.
+
+</details>
+
+<details>
+<summary><b>🕸️ Live Subdomain Sweep</b> &nbsp;·&nbsp; <code>surface</code></summary>
+
+Runs the critical and high rules, the 2Shell checks and the CMS scan on the most
+interesting live subdomains (admin, dev, staging, api, vpn first). `--surface-max`
+or `KUMO_SURFACE_MAX` sets how many, 12 by default.
+
+**Off by default.** It is the longest and loudest module, because it scans other
+hosts than the one you typed. Turn it on with `--sweep`, `-m surface`, `s` on the
+interactive home screen, or its **subdomain sweep** pill in the dashboard.
+
+</details>
+
+<details>
+<summary><b>🎯 Origin IP Finder</b> &nbsp;·&nbsp; <code>origin</code></summary>
+
+Behind Cloudflare, Fastly, Akamai and friends, collects candidate origin
+addresses from DNS history, mail and service subdomains and certificates, then
+asks each one for the site directly. An address is only *confirmed* when it
+serves the same site without the CDN's own headers.
 
 </details>
 
@@ -488,7 +570,7 @@ Pre-generates 26 investigation links for the target across the most useful OSINT
 </details>
 
 <details>
-<summary><b>🧱 CMS Deep Scan — WordPress / Joomla / Drupal</b> &nbsp;·&nbsp; <code>cms</code></summary>
+<summary><b>🧱 CMS Deep Scan — WordPress / Joomla / Drupal / PrestaShop / Magento</b> &nbsp;·&nbsp; <code>cms</code></summary>
 
 Identifies the CMS first, then runs only that platform's checks, so a Drupal site is never probed for WordPress paths.
 
@@ -496,7 +578,9 @@ Detection uses 18 weighted signals — asset paths, generator meta, headers — 
 
 Once identified, it reads the version (tagged as inference, since a backported patch doesn't change the advertised number) and probes that CMS's own sensitive paths: **34 in total** — config backups, reachable installers, debug logs, exposed database files. On WordPress it also enumerates users via the REST API, plus plugins and themes with versions from their readmes.
 
-Fingerprinting covers **20 platforms** including Magento, Shopify, Ghost, Typo3 and PrestaShop. Deep checks exist for three of them, so anything else is reported as identified with no deep checks available, rather than returning an empty card that would read as a clean result.
+On WordPress the version is also checked against the 2026 core releases (WP2Shell, XSS2Shell, Upload2Shell, Comment2Shell, Click2Shell), and with a free `WORDFENCE_API_KEY` every plugin and theme version is matched against the Wordfence Intelligence feed.
+
+Fingerprinting covers **20 platforms** including Magento, Shopify, Ghost, Typo3 and PrestaShop. Deep checks exist for five of them, so anything else is reported as identified with no deep checks available, rather than returning an empty card that would read as a clean result.
 
 </details>
 
@@ -521,7 +605,9 @@ Everything above works with no key at all. These only unlock richer data:
 | Variable | Unlocks |
 |---|---|
 | `SHODAN_API_KEY` | full Shodan host data — banners, services, history |
-| `CENSYS_API_ID` + `CENSYS_API_SECRET` | full Censys host & certificate search |
+| `CENSYS_PAT` + `CENSYS_ORG_ID` | Censys Platform API (v3) host and certificate data |
+| `CENSYS_API_ID` + `CENSYS_API_SECRET` | legacy Censys Search API, used only if no PAT is set |
+| `WORDFENCE_API_KEY` | WordPress plugin and theme vulnerabilities (Wordfence Intelligence v3, free key) |
 | `HIBP_API_KEY` | per-email HaveIBeenPwned lookup |
 | `CHIASMODON_API_KEY` | Chiasmodon pro tier — more results |
 | `RANSOMWARE_LIVE_API_KEY` | Ransomware.live pro feed |
@@ -531,13 +617,29 @@ export SHODAN_API_KEY="your_key_here"
 # read at run time — never written to disk
 ```
 
+Tuning, all optional:
+
+| Variable | Effect |
+|---|---|
+| `KUMO_WORKERS` | modules run in parallel (12) |
+| `KUMO_SURFACE_MAX` | subdomains in the live sweep (12) |
+| `KUMO_PROBE_MAX` | subdomains probed over HTTP (80) |
+| `KUMO_BYPASS_MAX` | 403 bypass attempts per scan (15) |
+| `KUMO_DEEP_ZONES` / `KUMO_DEEP_LEVELS` | subdomain zones opened (8) / how deep (2) |
+| `KUMO_CT_SOURCES` | extra CT indexes: `certspotter,shodan-ctl,crt.name` (default all, `none` turns them off) |
+| `CERTSPOTTER_API_KEY` / `KUMO_CERTSPOTTER_PAGES` | optional Cert Spotter key (higher limit) / pages read per query (3) |
+| `KUMO_PANEL_WAIT` | seconds the panel scan waits for the port scan to share its result (300) |
+| `KUMO_WAYBACK_LIMIT` / `KUMO_WAYBACK_RECHECK` | archived URLs read (5000) / re-checked live (40) |
+| `KUMO_NO_ENRICH` | turn off the CISA KEV and EPSS lookups |
+
 ---
 
 ## 📟 CLI reference
 
 ```
 python3 kumo.py                               home screen — pick modules by number
-python3 kumo.py example.com                   full scan
+python3 kumo.py example.com                   full scan (32 modules, sweep off)
+python3 kumo.py example.com --sweep           full scan + live subdomain sweep
 python3 kumo.py example.com --fast            skip the slow modules
 python3 kumo.py example.com -m dns ssl ports  specific modules only
 python3 kumo.py example.com -o report.json    export to JSON
@@ -547,16 +649,45 @@ python3 kumo.py --list-modules                every module, grouped
 python3 kumo.py --theme carbon example.com    void · glass · web · carbon
 python3 kumo.py example.com --no-spider       disable the crawl animation
 python3 kumo.py example.com --no-color        pipe-friendly output
+python3 kumo.py example.com -A firefox         preset User-Agent
+python3 kumo.py example.com -A "MyAgent/1.0"   custom User-Agent
+python3 kumo.py example.com -A random          rotate browser User-Agents
+python3 kumo.py example.com -H "Cookie: sid=1" -H "X-Bug-Bounty: me"
+python3 kumo.py example.com --headers-file h.txt
+python3 kumo.py --list-agents                  User-Agent presets
+python3 kumo.py -l scope.txt --exclude oos.txt  many targets, out-of-scope hosts skipped
+python3 kumo.py example.com --diff             what changed since the last scan
+python3 kumo.py example.com --proxy http://127.0.0.1:8080 --rate 10
+python3 kumo.py example.com -o findings.csv    .json · .jsonl · .csv · .md
+python3 kumo.py example.com -m 2shell          the 2Shell family only
+python3 kumo.py --update-takeover              refresh takeover fingerprints
 ```
+
+Every scan is saved under `~/.kumo/scans/<domain>/` (skip with `--no-history`),
+which is what `--diff` compares against.
 
 | Flag | Default |
 |---|---|
 | `--theme` | `void`, or `$KUMO_THEME` |
 | `-p` / `--port` | `8888` |
-| `--host` | `0.0.0.0` |
+| `--host` | `127.0.0.1` |
+| `--workers` | `12` |
+| `--sweep` | off (the live subdomain sweep only runs when asked for) |
+| `--proxy` / `--rate` / `--timeout` | none (applied to the target and its subdomains only) |
+| `-A` / `--user-agent` | Chrome 125 on Windows |
+| `-H` / `--header` | none, repeatable |
+
+Custom headers and the User-Agent apply to every request sent to the target
+and its subdomains, including the WhatWeb and wafw00f binaries and the
+screenshot browser. Third-party APIs (crt.sh, Shodan, Censys, etc.) never
+receive them. Headers a module sets for a specific probe (an `Origin` for
+CORS, a `Host` for header injection) take precedence over custom ones.
+
+In the dashboard, the **⚙ HTTP** button next to SCAN opens the same options.
+They are remembered in the browser between sessions.
 
 Fast mode skips: `wayback` · `brute` · `subdomains` · `screenshot` ·
-`email_harvest` · `nuclei` · `cloud_buckets`
+`email_harvest` · `nuclei` · `cloud_buckets` · `takeover` · `surface`
 
 ---
 
@@ -574,12 +705,22 @@ is not inventing them.
 | A correctly installed WordPress (real 6.7.10) | nothing above low |
 | A storefront on a platform with no deep checks | the platform, not a blank card |
 
-Each of the 419 rules is run against a vulnerable fixture **and** against
+Each of the 657 rules is run against a vulnerable fixture **and** against
 eleven of those decoys, and fails if it either misses its target or fires on
 something harmless. Version rules are additionally checked against the
 *patched* release, which is the case that actually matters. Dashboard cards are
 executed in Node against real data, an error and an empty object, because
 `node --check` parses syntax but cannot catch an undefined variable.
+
+Kumo is also run against **real software** on local labs, at vulnerable and
+patched versions: WordPress 6.9.3 (with the leftovers admins really leave: a
+`wp-config.php.bak`, a debug log, a plugin readme) against a clean WordPress
+7.2, a PHP box with a real `.env`, `.git`, SQL dump and `.htpasswd`, a Vite dev
+server, a Flask app in debug mode, Next.js 15.2.2 against 15.5.7, and a static
+blog that only *talks* about those products. The first run found four false
+positives and one blind spot that fixtures had missed (a site answering unknown
+paths with a tiny page hid every small leaked file). All are fixed and the labs
+are now part of the suite.
 
 Most of these controls exist because a real false positive got through once.
 The suite and its lab fixtures are maintained privately rather than shipped
@@ -595,10 +736,18 @@ deserve the star far more than this repo does:
 | Source | Used for |
 |---|---|
 | [crt.sh](https://crt.sh) | certificate transparency logs, subdomain discovery |
+| [Cert Spotter](https://sslmate.com/ct_search_api/) | certificate transparency, subdomain discovery (free hourly budget, key optional) |
+| [Shodan CT log](https://ctl.shodan.io) | Shodan's certificate transparency mirror, hostnames per domain |
+| [crt.name](https://crt.name) | free subdomain index from CT logs (100 searches per IP per day) |
 | [Shodan InternetDB](https://internetdb.shodan.io) | open ports, CVEs, host tags — free, keyless |
 | [Hudson Rock](https://hudsonrock.com) | infostealer infection intelligence |
 | [ProjectDiscovery](https://github.com/projectdiscovery/nuclei-templates) | the templates behind most vulnerability rules |
 | [Wayback Machine](https://web.archive.org) | archived URLs and historical surface |
+| [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) | subdomain takeover fingerprints (CC BY 4.0, shipped in `data/`) |
+| [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) and [FIRST EPSS](https://www.first.org/epss/) | exploited-in-the-wild flags and exploit probability on every CVE |
+| [Searchlight Cyber](https://slcyber.io) | the safe React2Shell check |
+| [Wordfence Intelligence](https://www.wordfence.com/threat-intel/) | WordPress plugin and theme vulnerabilities |
+| [React Bits](https://reactbits.dev) | the idea behind the card spotlight hover, rewritten in plain CSS/JS |
 
 Respect each source's own terms of use and rate limits.
 
@@ -611,6 +760,9 @@ Respect each source's own terms of use and rate limits.
 | ☁️ | **Kumo** 蜘蛛 | domain OSINT & reconnaissance |
 | 🕸 | [**Kumo Recon** — browser extension](https://github.com/karim852/kumo-recon-browser-extension) | recon any site you are on, one click, no install |
 | 🌑 | [**Kage** 影](https://github.com/karim852/Kage-DFIR-toolkit) | is your machine actually clean? Windows host triage |
+| 📷 | [**KAMSTRIKE**](https://github.com/karim852/KAMSTRIKE) | IP camera, CCTV, NVR and DVR scanning and testing |
+| 🛡 | [**HardenAudit Windows**](https://github.com/karim852/HardenAudit-Windows) | Windows hardening audit with a report |
+| 🐧 | [**HardenAudit Linux**](https://github.com/karim852/HardenAudit-Linux) | Linux hardening audit with a report |
 
 ---
 

@@ -16,3 +16,6 @@ fplab.py
 cmslab.py
 panellab.py
 docs/FALSE-POSITIVES.md
+
+# local cache written by --update-takeover
+data/

