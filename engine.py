@@ -4,7 +4,7 @@ Kumo — Core Recon Engine
 All scanning modules, separated from CLI/Web presentation.
 """
 
-VERSION = "3.1"
+VERSION = "3.1.1"
 
 import os
 import socket

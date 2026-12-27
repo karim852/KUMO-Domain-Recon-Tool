@@ -3383,7 +3383,8 @@ function collectFindings(R) {
       if (!f || typeof f !== 'object') return;
       const sev = String(f.severity || '').toLowerCase();
       if (!['critical','high','medium','low','info'].includes(sev)) return;
-      const name = String(f.name || f.title || f.type || f.path || f.url || '');
+      // JS analysis findings are named by their kind: without it they had no title and counted as one
+      const name = String(f.name || f.title || f.type || f.path || f.url || f.kind || '');
       const key = ((f.cve || '') + '|' + name).toLowerCase().replace(/\s+/g, ' ').trim();
       if (seen.has(key)) return;        // the CMS and 2shell modules both see WordPress
       seen.add(key);

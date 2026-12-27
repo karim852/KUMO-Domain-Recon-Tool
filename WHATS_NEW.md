@@ -1,5 +1,10 @@
 # Kumo — themed build
 
+## v3.1.1: JS analysis findings in the dashboard
+
+**Fixed**
+- Keys, tokens and risky comments found by the JS analysis showed a popup without a title, and all of them counted as one finding in the totals. Each kind now has its title and its own count. The cards, the JSON and the command line were already right.
+
 ## v3.1: vulnerability checks that need proof, breach intel, Stop and Continue
 
 Fewer false positives, a scan that survives the page, and a full scan for every subdomain.
