@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Kumo v3.0 — Domain OSINT & Reconnaissance Framework
+Kumo — Domain OSINT & Reconnaissance Framework
 Usage:
     python3 kumo.py example.com              CLI full scan
     python3 kumo.py example.com --fast        CLI fast scan
@@ -13,12 +13,15 @@ Usage:
 import sys
 import os
 import json
+import math
+import re
 import argparse
 import textwrap
 import time
 import shutil
 import threading
-import itertools
+import atexit
+import random
 from datetime import datetime, timezone
 
 from engine import (clean_domain, ALL_MODULES, FAST_SKIP, DEFAULT_OFF, default_modules, run_scan,
@@ -35,6 +38,44 @@ import engine as _engine
 # Terminals that only do 256 colours degrade gracefully; --no-color
 # strips everything.
 # ═══════════════════════════════════════════════════════════════
+
+def _setup_console():
+    """
+    Make the terminal able to show what Kumo prints. Returns False if it cannot
+    do colours.
+
+    Windows writes to files and pipes in an old code page (cp1252) that has none of
+    the banner's characters, and its classic console prints colour codes as text
+    until a program asks for them.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if "utf" not in (getattr(stream, "encoding", "") or "").lower().replace("-", ""):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    if os.name != "nt" or not sys.stdout.isatty():
+        return True
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetStdHandle.restype = ctypes.c_void_p
+        handle, mode = ctypes.c_void_p(k.GetStdHandle(-11)), ctypes.c_uint32()
+        if not k.GetConsoleMode(handle, ctypes.byref(mode)):
+            return True                     # not a Windows console (Git Bash, ssh): it knows colours
+        return bool(mode.value & 4 or k.SetConsoleMode(handle, mode.value | 4))
+    except Exception:
+        return True
+
+
+def _read_lines(path):
+    """Lines of a text file someone wrote: UTF-8, or the UTF-16 that PowerShell makes with >."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", "replace").splitlines()
+    return raw.decode("utf-8-sig", "replace").splitlines()
+
 
 def _fg(rgb):
     return f"\033[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
@@ -255,7 +296,7 @@ def banner(compact=False):
     print(row())
 
     theme_label = THEMES.get(C.theme, {}).get("label", C.theme)
-    meta = (f"{C.GR}Version:{C.RS} {C.W}3.0{C.RS}   "
+    meta = (f"{C.GR}Version:{C.RS} {C.W}{_engine.VERSION}{C.RS}   "
             f"{C.GR}Modules:{C.RS} {C.ACC}{C.BD}{len(ALL_MODULES)}{C.RS}   "
             f"{C.GR}Theme:{C.RS} {C.ACC}{theme_label}{C.RS}   "
             f"{C.GR}API key:{C.RS} {C.G}not required{C.RS}   "
@@ -325,6 +366,7 @@ def home_screen():
     print(f"  {C.DM}Pick modules by number (e.g. {C.RS}{C.GR}1 4 12{C.DM}), "
           f"{C.RS}{C.GR}a{C.DM} for all, {C.RS}{C.GR}s{C.DM} for all + subdomain sweep, "
           f"{C.RS}{C.GR}f{C.DM} for fast, "
+          f"{C.RS}{C.GR}b{C.DM} for the newest bug bounty targets, "
           f"{C.RS}{C.GR}w{C.DM} for the web interface, "
           f"{C.RS}{C.GR}q{C.DM} to quit.{C.RS}\n")
     ecosystem()
@@ -356,25 +398,125 @@ def ecosystem():
 # ═══════════════════════════════════════════════════════════════
 
 # Eight columns wide each, pure ASCII so it never breaks alignment.
-SPIDER_FRAMES = ["/\\(oo)/\\", "\\/(oo)\\/", "/\\(oo)\\/", "\\/(oo)/\\"]
+# Every sprite is 8 cells wide, so the line never changes size
 SPIDER_W = 8
-BRAILLE = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+_WALK = ("/\\(oo)/\\", "\\/(oo)\\/")
+_SP = {"look_l": "/\\(o )/\\", "look_r": "/\\( o)/\\", "blink": "/\\(--)/\\", "crouch": "_/(oo)\\_", "jump": "\\\\(oo)//",
+       "happy": "\\\\(^^)//", "smile": "/\\(^^)/\\", "eat": "/\\(><)/\\", "wave": "/\\(^^)/|", "wave2": "/\\(^^)/\\", "sleep": "_/(--)\\_"}
+_FLY = (">o<", "-o-")
+
+
+class _Spider:
+    """What the spider does on its little stage: one frame per call, plain ASCII."""
+
+    def __init__(self, width):
+        self.w = max(SPIDER_W + 6, width)
+        self.x, self.t = 0, 0
+        self.last = None
+        self.cheers = 0
+        self.act = self._walk(self.w // 3)
+
+    def frame(self):
+        self.t += 1
+        try:
+            sprite, extras = next(self.act)
+        except StopIteration:
+            self.act = self._next()
+            sprite, extras = next(self.act)
+        cells = [" "] * self.w
+        for pos, text in extras:                       # silk and flies first, the spider on top
+            for k, ch in enumerate(text):
+                if 0 <= pos + k < self.w:
+                    cells[pos + k] = ch
+        for k, ch in enumerate(sprite):
+            cells[self.x + k] = ch
+        return "".join(cells), self.x
+
+    def _next(self):
+        if self.cheers:
+            self.cheers = 0
+            return self._cheer()
+        acts = [a for a in (self._hunt, self._look, self._wander, self._nap, self._weave, self._wave) if a.__name__ != self.last]
+        act = random.choice(acts)
+        self.last = act.__name__
+        return act()
+
+    def _walk(self, to, extras=()):
+        to = max(0, min(self.w - SPIDER_W, to))
+        while self.x != to:
+            self.x += 1 if to > self.x else -1
+            yield _WALK[self.t % 2], extras
+
+    def _hold(self, sprite, n, extras=()):
+        for _ in range(n):
+            yield _SP.get(sprite, _WALK[0]), extras
+
+    def _wander(self):
+        yield from self._walk(random.randrange(0, self.w - SPIDER_W + 1))
+        yield from self._hold("blink", 2)
+
+    def _look(self):
+        for side in ("look_l", "look_r", "look_l", "blink"):
+            yield from self._hold(side, 4 if side != "blink" else 2)
+
+    def _hunt(self):
+        """A fly lands, the spider shoots silk at it, pulls it in and eats it."""
+        yield from self._walk(random.randrange(0, 3))
+        fly = self.w - 3
+        for i in range(8):
+            yield _SP["look_r"], [(fly - (i % 4 > 1), _FLY[i % 2])]
+        yield from self._hold("crouch", 3, [(fly, _FLY[0])])
+        start = self.x + SPIDER_W
+        for n in range(1, fly - start + 1, 2):
+            yield _SP["crouch"], [(start, "~" * n), (fly, _FLY[n // 2 % 2])]
+        while fly > start:
+            fly -= 1
+            yield _WALK[0], [(start, "~" * (fly - start)), (fly, _FLY[0])]
+        for i in range(6):
+            yield _SP["eat" if i % 2 else "smile"], [(start + 1, "nom" if i % 2 else "")]
+        yield from self._hold("smile", 4)
+
+    def _weave(self):
+        """Walks and leaves a thread behind, then rolls it up."""
+        yield from self._walk(0)
+        for x in range(1, self.w - SPIDER_W + 1):
+            self.x = x
+            yield _WALK[self.t % 2], [(0, "".join("-x"[k % 4 == 3] for k in range(x)))]
+        n = self.x
+        yield from self._hold("smile", 5, [(0, "".join("-x"[k % 4 == 3] for k in range(n)))])
+        for k in range(0, n + 1, 2):
+            yield _SP["smile"], [(k, "".join("-x"[c % 4 == 3] for c in range(k, n)))]
+
+    def _nap(self):
+        for z in ("", "z", "zZ", "zZz") * 2:
+            yield from self._hold("sleep", 4, [(self.x + SPIDER_W + 1, z), (self.x - 4, z if self.x + SPIDER_W + 4 > self.w else "")])
+        yield from self._hold("jump", 2)
+
+    def _wave(self):
+        for i in range(8):
+            yield _SP["wave" if i % 2 else "wave2"], [(self.x + SPIDER_W + 1, "hi")]
+
+    def _cheer(self):
+        """A module has just finished."""
+        for i in range(6):
+            yield _SP["happy"] if i % 2 else _SP["smile"], [(self.x + SPIDER_W + 1, "+1" if i % 2 else "")]
 
 
 class SpiderCrawl:
-    """A spider that spins silk across the strand as modules finish.
+    """One line while a scan runs: a spider busy with its own life, and a bar to 100%.
 
     Runs on its own daemon thread. Wrap any printing in `block()` so the
-    animated line is cleared first and redrawn after — otherwise module
-    output and the spinner fight over the same row.
+    animated line is cleared first and redrawn after, otherwise module
+    output and the animation fight over the same row.
     """
 
-    def __init__(self, total, stream=None, strand=30, enabled=None):
-        self.total = max(1, total)
-        self.done = 0
-        self.pending = []
+    def __init__(self, total, stream=None, enabled=None, share=1.0):
+        """share: how much of the bar this first phase fills (see phase())."""
+        self.total, self.done = max(1, total), 0
+        self._base, self._span = 0.0, share
+        self._shown = 0.0
+        self.note, self.pending = "", []
         self.stream = stream or sys.stdout
-        self.strand = strand
         self.start_ts = time.time()
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -384,23 +526,70 @@ class SpiderCrawl:
             enabled = bool(getattr(self.stream, "isatty", lambda: False)()) \
                       and C._enabled
         self.enabled = enabled
-        self._frames = itertools.cycle(range(len(SPIDER_FRAMES)))
-        self._frame = 0
+        self._spider, self._scene = None, ("", 0)
 
     # ── lifecycle ──
     def start(self):
         if not self.enabled:
             return self
+        self.stream.write("\033[?25l")               # hide the cursor, stop() shows it again
+        atexit.register(self._cursor)
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         return self
 
-    def update(self, done=None, pending=None):
+    def _cursor(self):
+        try:
+            self.stream.write("\033[?25h")
+            self.stream.flush()
+        except Exception:
+            pass
+
+    def update(self, done=None, pending=None, note=None):
         with self._lock:
             if done is not None:
+                if done > self.done and self._spider:
+                    self._spider.cheers += 1
                 self.done = done
             if pending is not None:
                 self.pending = pending
+            if note is not None:
+                self.note = note
+
+    def phase(self, total):
+        """A new batch of work: it fills what is left of the bar, which never goes back."""
+        with self._lock:
+            self._base = self.fraction()
+            self._span = 1.0 - self._base
+            self.total, self.done = max(1, total), 0
+
+    def fraction(self):
+        return min(1.0, self._base + self._span * min(self.done, self.total) / self.total)
+
+    def finish(self):
+        """Everything is done: let the bar slide to 100% before stop()."""
+        if not self.enabled:
+            return
+        with self._lock:
+            self._base, self._span, self.pending, self.note = 1.0, 0.0, [], ""
+            if self._spider:
+                self._spider.act = self._spider._cheer()
+        end = time.time() + 1.2
+        while self._shown < 1.0 and time.time() < end:
+            time.sleep(0.05)
+        self._shown = 1.0
+
+    def last_line(self, text, happy=True):
+        """The line that stays: the bar as it ended, and text behind it."""
+        if not self.enabled:
+            return f"  {text}"
+        self._scene = (_SP["happy" if happy else "blink"], 0)
+        self.pending, self.note = [], ""
+        self._shown = self.fraction()
+        line = self._line()
+        cut = line.rfind(C.GR)                         # the clock and what follows
+        room = _term_width() - 3 - _dwidth(_strip_ansi(line[:cut]))
+        return line[:cut] + (f"  {text}" if _dwidth(_strip_ansi(text)) + 2 <= room else f"{C.RS}\n  {text}")
 
     def stop(self, final=None):
         self._stop.set()
@@ -408,6 +597,9 @@ class SpiderCrawl:
             self._thread.join(timeout=0.5)
         with self._lock:
             self._clear()
+            if self.enabled:
+                self._cursor()
+                atexit.unregister(self._cursor)
             if final:
                 self.stream.write(final + "\n")
                 self.stream.flush()
@@ -442,9 +634,18 @@ class SpiderCrawl:
     def _loop(self):
         while not self._stop.is_set():
             with self._lock:
-                self._frame = next(self._frames)
+                self._tick()
                 self._paint()
-            self._stop.wait(0.13)
+            self._stop.wait(0.12)
+
+    def _tick(self):
+        width = _term_width()
+        stage = 26 if width >= 84 else 18 if width >= 66 else 0
+        if stage and (self._spider is None or self._spider.w != stage):
+            self._spider = _Spider(stage)
+        self._scene = self._spider.frame() if stage else ("", 0)
+        gap = self.fraction() - self._shown            # the bar slides, it does not jump
+        self._shown = self.fraction() if gap < 0.004 else self._shown + gap * 0.25
 
     def _paint(self):
         if not self.enabled or self._stop.is_set():
@@ -453,35 +654,35 @@ class SpiderCrawl:
         self.stream.flush()
         self._drawn = True
 
-    def _line(self):
-        frac = self.done / self.total
-        travel = max(0, self.strand - SPIDER_W)
-        pos = int(travel * frac)
-        spider = SPIDER_FRAMES[self._frame % len(SPIDER_FRAMES)]
-        silk = "═" * pos
-        ahead = "·" * max(0, travel - pos)
+    def _line(self, width=None):
+        # Three cells less than the terminal: a full row wraps to the next one, and
+        # Ctrl+C prints ^C behind it
+        limit = max(12, (width or _term_width()) - 3)
+        scene, x = self._scene
         el = time.time() - self.start_ts
-        spin = BRAILLE[int(el * 8) % len(BRAILLE)]
-
-        base = (f"  {C.ACC}{spin}{C.RS}  "
-                f"{C.ACC}{silk}{C.RS}{C.W}{C.BD}{spider}{C.RS}{C.DM}{ahead}{C.RS}  "
-                f"{C.W}{self.done}{C.DM}/{self.total}{C.RS}  "
-                f"{C.DM}·{C.RS}  {C.GR}{el:4.1f}s{C.RS}")
-
-        # Append the in-flight module names only while they still fit on the row.
-        limit = max(20, _term_width() - 2)
-        used = _dwidth(_strip_ansi(base))
-        if self.pending and used < limit - 6:
-            shown = ", ".join(self.pending[:2])
-            extra = len(self.pending) - 2
-            if extra > 0:
-                shown += f" +{extra}"
-            room = limit - used - 2
-            if len(shown) > room:
-                shown = shown[:max(0, room - 1)] + "…"
-            if shown:
-                base += f"  {C.DM}{shown}{C.RS}"
-        return base
+        clock = f"{int(el)}s" if el < 60 else f"{int(el) // 60}m{int(el) % 60:02d}s"
+        pct = f"{int(self._shown * 100 + 1e-6):>3}%"
+        room = limit - 2 - len(pct) - 1
+        parts = []
+        if scene and room >= len(scene) + 2 + 12:
+            parts.append(f"{C.ACC}{scene[:x]}{C.RS}{C.W}{C.BD}{scene[x:x + SPIDER_W]}{C.RS}{C.ACC}{scene[x + SPIDER_W:]}{C.RS}  ")
+            room -= len(scene) + 2
+        bar_w = max(4, min(24, room))
+        room -= bar_w
+        fill = self._shown * bar_w
+        full, half = int(fill), fill % 1 >= 0.5
+        bar = f"{C.ACC}{'█' * full}{'▌' if half and full < bar_w else ''}{C.DM}{'░' * (bar_w - full - (half and full < bar_w))}{C.RS}"
+        parts.append(f"{bar} {C.W}{C.BD}{pct}{C.RS}")
+        tail = [clock] + ([self.note] if self.note else [])
+        if self.pending:
+            more = len(self.pending) - 2
+            tail.append(", ".join(self.pending[:2]) + (f" +{more}" if more > 0 else ""))
+        text = "  " + " · ".join(tail)
+        if _dwidth(text) > room:
+            while text and _dwidth(text) > room - 1:
+                text = text[:-1]
+            text = text + "…" if room > len(clock) + 4 else ""
+        return "  " + "".join(parts) + f"{C.GR}{text}{C.RS}"
 
 
 def prompt_domain():
@@ -495,6 +696,53 @@ def prompt_domain():
         print(f"  {C.R}✗{C.RS} {C.GR}invalid domain: {raw or '(empty)'}{C.RS}")
         return None
     return d
+
+
+def bounty_menu(platform="all"):
+    """The newest public bug bounty targets. Returns the domain to scan, or None."""
+    print(f"  {C.DM}loading the newest bug bounty targets…{C.RS}")
+    data = _engine.bounty_targets()
+    if data.get("error"):
+        fail(data["error"])
+        return None
+    rows = data["latest"] if platform == "all" else data["platforms"].get(platform) or []
+    section("NEWEST BUG BOUNTY TARGETS", "🎯")
+    if not rows:
+        warn(f"Nothing new on {platform} in {data['window_days']} days")
+        return None
+
+    def age(r):
+        h = (time.time() - r["added"]) / 3600
+        return (f"< {max(1, math.ceil(r['days']))}d" if not r["exact"] else "just now" if h < 1
+                else f"{h:.0f}h ago" if h < 48 else f"{h / 24:.0f}d ago")
+    table_header(["#", "TARGET", "PLATFORM", "PROGRAM", "ADDED"], [4, 44, 12, 34, 9])
+    for i, r in enumerate(rows, 1):
+        table_row([str(i), (("*." if r["wildcard"] else "") + r["domain"])[:42], r["platform"],
+                   (r["program"][:24] + (f" (+{r['more']})" if r["more"] else ""))[:33], age(r)],
+                  [4, 44, 12, 34, 9], [C.ACC, C.W, C.CY, C.GR, C.DM])
+    if data.get("stale"):
+        warn("GitHub did not answer: this is the last saved list")
+    dimprint("Some programs forbid scanners: read the rules on the program's page first.", 4)
+    if not sys.stdin.isatty():
+        for r in rows:
+            dimprint(f"{r['domain']}  {r['url']}", 4)
+        return None
+    while True:
+        try:
+            raw = input(f"\n  {C.GR}number to scan, Enter to leave{C.DM} ❯ {C.RS}").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        if not raw:
+            return None
+        if raw.isdigit() and 1 <= int(raw) <= len(rows):
+            r = rows[int(raw) - 1]
+            info("Program", r["url"] or r["program"])
+            if r["exclude"]:
+                _engine.SCOPE_EXCLUDE.update(r["exclude"])
+                info("Out of scope", ", ".join(r["exclude"][:6]) + (f" (+{len(r['exclude']) - 6})" if len(r["exclude"]) > 6 else ""))
+            return r["domain"]
+        print(f"  {C.R}✗{C.RS} {C.GR}a number from 1 to {len(rows)}{C.RS}")
 
 
 def interactive_select():
@@ -520,6 +768,8 @@ def interactive_select():
             return ("scan", default_modules())
         if raw in ("s", "sweep"):
             return ("scan", default_modules() + sorted(DEFAULT_OFF))
+        if raw in ("b", "bounty"):
+            return ("bounty", default_modules())
         if raw in ("f", "fast"):
             return ("scan", default_modules(fast=True))
         if raw in ("?", "h", "help"):
@@ -538,7 +788,7 @@ def interactive_select():
         if bad:
             print(f"  {C.R}✗{C.RS} {C.GR}not a module number: "
                   f"{C.W}{' '.join(bad)}{C.RS}  {C.DM}(1–{len(idx)}, "
-                  f"or a/s/f/w/q){C.RS}")
+                  f"or a/s/f/b/w/q){C.RS}")
             continue
         if picked:
             names = ", ".join(SHORT_NAMES.get(k, k) for k in picked)
@@ -764,6 +1014,8 @@ def render_ssl(data):
     if data.get("days_left") is not None:
         d = data["days_left"]
         (fail if d < 0 else ok)(f"{'EXPIRED ' + str(abs(d)) + 'd ago' if d<0 else str(d)+' days remaining'}")
+    for i in data.get("issues") or []:
+        (fail if i.get("severity") in ("critical", "high") else warn)(i.get("issue", ""))
     if data.get("sans"):
         info("SANs", f"{len(data['sans'])} entries")
         for s in data["sans"]:
@@ -814,6 +1066,8 @@ def render_headers(data):
 
 def render_ports(data):
     section("PORT SCAN", "🚪")
+    if data.get("error"):
+        fail(data["error"]); return
     open_ports = data.get("open", [])
     if not open_ports:
         warn("No open ports"); return
@@ -824,6 +1078,8 @@ def render_ports(data):
         name_color = C.D if p.get("edge") else C.CY
         table_row([p["port"], p["service"], p["risk"].upper()], [10, 30, 12],
                   [C.W, name_color, risk_color])
+        if p.get("version") or p.get("banner"):
+            dimprint(str(p.get("version") or p["banner"])[:80], 14)
     if data.get("cdn"):
         print()
         warn(data["cdn_note"], 4)
@@ -870,6 +1126,8 @@ def render_robots(data):
                 warn(d["path"], 6)
     else:
         warn("No robots.txt")
+    for u in (data.get("sitemaps") or [])[:5]:
+        info("Sitemap", u)
     if data.get("security_txt"):
         ok(f"security.txt found at {data['security_txt']['path']}")
     else:
@@ -878,6 +1136,10 @@ def render_robots(data):
 
 def render_wayback(data):
     section("WAYBACK MACHINE", "📚")
+    if data.get("error"):
+        fail(data["error"]); return
+    if data.get("note"):
+        warn(data["note"])
     if data.get("snapshot"):
         info("Snapshot", data["snapshot"]["timestamp"])
     info("Range", data.get("range", "N/A"))
@@ -937,7 +1199,7 @@ def render_whatweb(data):
     if data.get("error"):
         fail(data["error"]); return
     source = data.get("source", "")
-    info("Source", "whatweb binary" if source == "whatweb_binary" else "Python fingerprinter")
+    info("Source", "WhatWeb tool + Kumo" if str(source).startswith("whatweb_binary") else "Kumo fingerprinter")
     if data.get("url"):
         info("URL", data["url"])
     if data.get("status_code"):
@@ -960,13 +1222,9 @@ def render_whatweb(data):
 
 
 def render_nuclei(data):
-    section("NUCLEI VULNERABILITY SCAN", "☢️")
-    if not data.get("nuclei_installed"):
-        warn("Nuclei not installed — showing manual exposure checks")
-        hint = data.get("install_hint", "")
-        if hint:
-            dimprint(hint[:100], 6)
-            dimprint(hint[100:] if len(hint) > 100 else "", 6)
+    section("VULNERABILITY SCANNER", "☢️")
+    if data.get("rules_run"):
+        dimprint(f"{data['rules_run']} built-in rules, {data.get('rule_requests') or '?'} requests", 4)
     if data.get("error"):
         fail(data["error"]); return
     counts = data.get("severity_counts", {})
@@ -1010,6 +1268,8 @@ def render_shodan(data):
     s = data.get("summary", {})
     info("Total Ports", s.get("total_ports", 0))
     info("Total CVEs", s.get("total_cves", 0))
+    if data.get("note"):
+        warn(data["note"])
     crit = s.get("critical_cves", [])
     if crit:
         print(f"\n    {C.R}{C.BD}Critical CVEs (CVSS ≥ 9.0):{C.RS}")
@@ -1032,9 +1292,9 @@ def render_shodan(data):
             print(f"      {C.Y}CVEs ({len(cves)}):{C.RS}")
             if isinstance(cves[0], dict):
                 for cv in cves:
-                    cvss = cv.get("cvss", "?")
-                    col = C.R if float(cvss or 0) >= 7 else C.Y
-                    print(f"        {col}{cv['id']}{C.RS}  CVSS {cvss}")
+                    cvss = cv.get("cvss") or "?"
+                    col = C.R if cv.get("kev") or float(cv.get("cvss") or 0) >= 7 else C.Y
+                    print(f"        {col}{cv['id']}{C.RS}  CVSS {cvss}{'  KEV' if cv.get('kev') else ''}")
                     if cv.get("summary"):
                         dimprint(cv["summary"][:80], 10)
             else:
@@ -1055,7 +1315,9 @@ def render_censys(data):
     if data.get("error"):
         fail(data["error"]); return
     api_used = data.get("api_used", False)
-    info("API", "Full API (CENSYS_API_ID/SECRET)" if api_used else "Free (deep links + crt.sh certs)")
+    info("API", f"Full API ({data.get('api') or 'key set'})" if api_used else "Free (deep links + crt.sh certs)")
+    if data.get("api_error"):
+        fail(data["api_error"])
     info("IPs Found", len(data.get("ips", [])))
     info("Certs Found", data.get("summary", {}).get("certs_found", 0))
 
@@ -1064,7 +1326,6 @@ def render_censys(data):
         print(f"\n    {C.M}Search Links:{C.RS}")
         for label, url in [
             ("Platform Search",  links.get("search_platform", "")),
-            ("Hosts by Domain",  links.get("hosts_by_domain", "")),
             ("Certificates",     links.get("certificates", "")),
         ]:
             print(f"    {C.GR}  {label:<20}{C.RS}{C.UL}{C.CY}{url}{C.RS}")
@@ -1073,7 +1334,7 @@ def render_censys(data):
 
     for ip, ip_data in data.get("ip_data", {}).items():
         print(f"\n    {C.M}IP: {C.CY}{ip}{C.RS}")
-        if ip_data.get("source") == "censys_api":
+        if ip_data.get("services"):
             if ip_data.get("os"):      info("OS",      ip_data["os"], 6)
             if ip_data.get("country"): info("Country", ip_data["country"], 6)
             if ip_data.get("asn_name"):info("ASN",     f"{ip_data.get('asn','')} {ip_data['asn_name']}", 6)
@@ -1137,173 +1398,124 @@ def render_wafw00f(data):
             dimprint(f"  → {ev}", 8)
 
 
+def _leak_urls(rows, n, col=None):
+    """Leaked login pages, the same page with and without its last slash counted once."""
+    total = {}
+    for u in rows or []:
+        url = str(u.get("url") if isinstance(u, dict) else u).split("?")[0].rstrip("/")
+        hits = (u.get("occurrence") or u.get("count") or 1) if isinstance(u, dict) else 1
+        total[url] = total.get(url, 0) + int(hits)
+    for url, hits in sorted(total.items(), key=lambda x: -x[1])[:n]:
+        print(f"      {C.GR}{hits:>6}{C.RS}  {col or C.CY}{url[:80]}{C.RS}")
+
+
 def render_breachintel(data):
     section("BREACH & CREDENTIAL INTELLIGENCE", "💀")
     if data.get("error"):
         fail(data["error"]); return
+    src = data.get("sources", {})
 
-    keys = data.get("api_keys_used", {})
-    info("HIBP Key",       "✓ active" if keys.get("hibp") else "not set (set HIBP_API_KEY for per-email lookups)")
-    info("LeakCheck Key",  "✓ active" if keys.get("leakcheck") else "not set (set LEAKCHECK_API_KEY for more results)")
-    info("Chiasmodon Key", "✓ active" if keys.get("chiasmodon") else "free tier (set CHIASMODON_API_KEY for more)")
+    def tone(bad, known):
+        return C.R if bad else C.G if known else C.Y
 
-    s = data.get("summary", {})
-    print(f"\n    {C.M}Summary:{C.RS}")
-    info("Infostealer Hits",    s.get("total_infostealer_hits", 0))
-    info("Employees Leaked",    s.get("total_employees_leaked", 0))
-    info("Clients Leaked",      s.get("total_clients_leaked", 0))
-    info("Emails Found",        s.get("total_emails_found", 0))
-    if s.get("breach_names"):
-        info("Known Breaches",  ", ".join(s["breach_names"]))
+    def head(n, title):
+        print(f"\n    {C.CY}{C.BD}{n}. {title}{C.RS}")
 
-    crits = s.get("critical_findings", [])
-    if crits:
-        print(f"\n    {C.R}{C.BD}⚠ Critical Findings:{C.RS}")
-        for c in crits:
-            src_col = {"hudsonrock": C.M, "chiasmodon": C.Y}.get(c.get("source",""), C.R)
-            fail(f"[{c.get('source','?').upper()}] {c.get('type','')}", 4)
-            dimprint(c.get("detail",""), 8)
-
-    # ── Hudson Rock ──
-    hr = data.get("sources", {}).get("hudsonrock", {})
-    print(f"\n    {C.CY}{C.BD}Hudson Rock Cavalier (Infostealer DB):{C.RS}")
-    info("Status",   hr.get("status", "?"))
-    info("Employees Infected", hr.get("total_employees", 0))
-    info("Clients Infected",   hr.get("total_clients", 0))
-
-    if hr.get("employees"):
-        print(f"\n    {C.M}Infected Employee Machines:{C.RS}")
-        table_header(["USERNAME", "COMPUTER", "DATE", "OS", "CREDS"], [24, 20, 12, 16, 6])
-        for e in hr["employees"]:
-            table_row([
-                (e.get("username") or "")[:22],
-                (e.get("computer_name") or "")[:18],
-                (e.get("date_compromised") or "")[:10],
-                (e.get("operating_system") or "")[:14],
-                str(e.get("credential_count", 0)),
-            ], [24, 20, 12, 16, 6], [C.R, C.Y, C.GR, C.GR, C.R if e.get("credential_count",0)>3 else C.Y])
-            for cred in (e.get("credentials") or []):
-                url_c = cred.get("url", "") if isinstance(cred, dict) else str(cred)
-                user_c = cred.get("username", "") if isinstance(cred, dict) else ""
-                dimprint(f"    → {url_c[:60]}" + (f"  user:{user_c[:20]}" if user_c else ""), 8)
-
-    if hr.get("clients"):
-        print(f"\n    {C.M}Infected Client Machines:{C.RS}")
-        for c in hr["clients"]:
-            warn(f"{c.get('username','?')}  [{c.get('date_compromised','?')}]  {c.get('credential_count',0)} creds", 6)
-
-    if hr.get("urls"):
-        print(f"\n    {C.M}Stolen URLs ({len(hr['urls'])}):{C.RS}")
-        for u in hr["urls"]:
-            dimprint(str(u)[:80], 6)
-
-    # ── Chiasmodon ──
-    chia = data.get("sources", {}).get("chiasmodon", {})
-    print(f"\n    {C.CY}{C.BD}Chiasmodon (Credential DB):{C.RS}")
-
-    emp_logins = chia.get("employee_logins", [])
-    if emp_logins:
-        ok(f"{len(emp_logins)} employee credential entries", 4)
-        print()
-        table_header(["URL/HOST", "USER/EMAIL", "PASSWORD"], [32, 28, 18])
-        for login in emp_logins:
-            url_v  = str(login.get("url") or login.get("host") or "")[:30]
-            user_v = str(login.get("user") or login.get("username") or login.get("email") or "")[:26]
-            pw_v   = str(login.get("password") or "")
-            pw_display = pw_v[:3] + "*" * max(0, len(pw_v) - 3) if pw_v else ""
-            table_row([url_v, user_v, pw_display], [32, 28, 18], [C.GR, C.CY, C.R if pw_v else C.GR])
+    # ── 1. Hudson Rock ──
+    hr = src.get("hudsonrock", {})
+    head(1, "Hudson Rock (infostealers)")
+    if hr.get("status") not in ("ok", "no_data"):
+        warn(f"Could not be checked, so this is unknown, not clean: {hr.get('status', 'not run')}", 4)
     else:
-        warn(f"Employee logins: {chia.get('employee_status', 'no results')}", 4)
+        info("Employees", f"{hr.get('total_employees', 0):,}" + (f"  (last {hr['last_employee_compromised']})" if hr.get("last_employee_compromised") else ""))
+        info("Clients", f"{hr.get('total_clients', 0):,}" + (f"  (last {hr['last_user_compromised']})" if hr.get("last_user_compromised") else ""))
+        info("3rd parties", f"{hr.get('third_parties', 0):,}")
+        info("Records", f"{hr.get('total_records', 0):,}")
+        fam = sorted((hr.get("stealer_families") or {}).items(), key=lambda x: -(x[1] if isinstance(x[1], int) else 0))
+        if fam:
+            info("Malware", f"{C.R}" + ", ".join(f"{k} {v}" for k, v in fam[:7]) + C.RS)
+        ep = hr.get("employee_passwords") or {}
+        if ep.get("total"):
+            info("Passwords", f"{C.R}too weak {ep.get('too_weak', 0)}{C.RS} · {C.Y}weak {ep.get('weak', 0)}{C.RS} · "
+                              f"{C.CY}medium {ep.get('medium', 0)}{C.RS} · {C.G}strong {ep.get('strong', 0)}{C.RS}")
+        if hr.get("employee_urls"):
+            print(f"    {C.M}Stolen employee URLs:{C.RS}")
+            _leak_urls(hr["employee_urls"], 10)
+        if hr.get("client_urls"):
+            print(f"    {C.M}Stolen client URLs:{C.RS}")
+            _leak_urls(hr["client_urls"], 6, C.Y)
+        tpd = hr.get("third_party_domains") or []
+        if tpd:
+            info("Other sites", ", ".join(f"{t.get('domain')} ({t.get('occurrence', '')})" if isinstance(t, dict) else str(t) for t in tpd[:6]))
 
-    cli_logins = chia.get("client_logins", [])
-    if cli_logins:
-        ok(f"{len(cli_logins)} client credential entries", 4)
-        for login in cli_logins:
-            url_v  = str(login.get("url") or login.get("host") or "")[:40]
-            user_v = str(login.get("user") or login.get("username") or login.get("email") or "")[:30]
-            pw_v   = str(login.get("password") or "")
-            pw_display = pw_v[:2] + "*"*max(0, len(pw_v)-2) if pw_v else ""
-            dimprint(f"{url_v}  {user_v}  {pw_display}", 6)
+    # ── 2. ProjectDiscovery ──
+    pdl = src.get("projectdiscovery") or {}
+    head(2, "ProjectDiscovery (malware logs)")
+    if pdl.get("status", "not run") != "ok":
+        warn(f"No answer: {pdl.get('status', 'not run')}", 4)
+    else:
+        info("Employees", f"{pdl.get('employees', 0):,}" + (f"  (last {pdl['last_employee_leak']})" if pdl.get("last_employee_leak") else ""))
+        info("Customers", f"{pdl.get('customers', 0):,}")
+        info("Devices", f"{pdl.get('devices', 0):,}")
+        info("Combolists", f"{pdl.get('combolists', 0):,}")
+        if pdl.get("employee_samples"):
+            print(f"    {C.M}Employee emails, masked by ProjectDiscovery:{C.RS}")
+            table_header(["EMAIL", "PASSWORD", "DATE", "STOLEN ON"], [32, 16, 12, 36])
+            for x in pdl["employee_samples"]:
+                table_row([x["username"][:30], x["password"][:14], x["date"], re.sub(r"^https?://", "", x["url"])[:34]],
+                          [32, 16, 12, 36], [C.CY, C.R, C.GR, C.GR])
 
-    emails = chia.get("emails", [])
-    if emails:
-        print(f"\n    {C.M}Company Emails ({len(emails)}):{C.RS}")
-        for e_item in emails:
-            em = e_item if isinstance(e_item, str) else e_item.get("email", str(e_item))
-            dimprint(em, 6)
-
-    related = chia.get("related", [])
-    if related:
-        print(f"\n    {C.M}Related Domains:{C.RS}")
-        for r_item in related:
-            rel = r_item if isinstance(r_item, str) else r_item.get("domain", str(r_item))
-            dimprint(rel, 6)
-
-    # ── ProxyNova COMB ──
-    pn = data.get("sources", {}).get("proxynova_comb", {})
-    print(f"\n    {C.CY}{C.BD}ProxyNova COMB (3.2 Billion Credentials):{C.RS}")
-    info("Status",         pn.get("status", "ok"))
-    info("Total Records",  f"{pn.get('total_count', 0):,}")
-    info("Unique Emails",  pn.get("unique_count", 0))
-    info("Weak Passwords", pn.get("weak_password_count", 0))
-
-    parsed = pn.get("parsed", [])
-    if parsed:
-        print()
+    # ── 3. ProxyNova ──
+    pn = src.get("proxynova_comb") or {}
+    head(3, "ProxyNova COMB (3.2B credentials)")
+    leaked = pn.get("parsed") or []
+    if pn.get("status") != "ok":
+        warn(f"Could not be checked, so this is unknown, not clean: {pn.get('status', 'not run')}", 4)
+    elif not leaked:
+        ok("No password of this domain in COMB", 4)
+    else:
+        info("Passwords", f"{C.R}{len(leaked):,}{C.RS}")
+        info("Emails", f"{C.Y}{pn.get('unique_count', 0):,}{C.RS}")
+        info("Weak", pn.get("weak_password_count", 0))
         table_header(["EMAIL", "PASSWORD (PARTIAL)", "LEN"], [40, 22, 5])
-        for entry in parsed:
-            pw_col = C.R if entry.get("has_password") else C.GR
-            table_row(
-                [entry.get("email",""), entry.get("password",""), str(entry.get("pw_len",""))],
-                [40, 22, 5],
-                [C.CY, pw_col, C.GR]
-            )
+        for x in leaked:
+            table_row([x.get("email", "")[:38], x.get("password", "")[:20], str(x.get("pw_len", ""))], [40, 22, 5], [C.CY, C.R, C.GR])
 
+    # ── 4. Every address, one by one ──
+    mails = data.get("emails") or []
+    head(4, f"Emails found ({len(mails)})")
+    if not mails:
+        dimprint("No company address found on the site, in open sources or in the COMB leak", 4)
     else:
-        warn("No COMB entries found for this domain", 4)
-
-    if pn.get("sample_passwords"):
-        print(f"\n    {C.M}Sample Password Patterns:{C.RS}")
-        for pw in pn["sample_passwords"]:
-            dimprint(f"  {pw}", 6)
-
-    # ── HIBP ──
-    hibp = data.get("sources", {}).get("hibp", {})
-    print(f"\n    {C.CY}{C.BD}HaveIBeenPwned:{C.RS}")
-    domain_breaches = hibp.get("domain_breaches", [])
-    if domain_breaches:
-        ok(f"{len(domain_breaches)} breach(es) matching this domain", 4)
-        for b in domain_breaches:
-            print(f"    {C.R}[BREACH]{C.RS} {C.W}{b['title'] or b['name']}{C.RS}  "
-                  f"{C.GR}{b['breach_date']}{C.RS}  {C.Y}{b['pwn_count']:,} accounts{C.RS}")
-            if b.get("data_classes"):
-                dimprint("Data: " + ", ".join(b["data_classes"][:6]), 8)
-    else:
-        ok(f"No direct domain breaches in HIBP ({hibp.get('total_known_breaches',0)} total breaches indexed)", 4)
-    if hibp.get("per_email_breaches"):
-        print(f"\n    {C.M}Per-Email Breach Results:{C.RS}")
-        for email, breaches in hibp["per_email_breaches"].items():
-            warn(f"{email}: {', '.join(breaches)}", 6)
-
-    # ── LeakCheck ──
-    lc = data.get("sources", {}).get("leakcheck", {})
-    print(f"\n    {C.CY}{C.BD}LeakCheck:{C.RS}")
-    lc_results = lc.get("results", [])
-    if lc_results:
-        ok(f"{lc.get('found_count', len(lc_results))} entries found", 4)
-        for item in lc_results:
-            sources = ", ".join(item.get("sources", []))
-            has_pw  = "  [HAS PASSWORD]" if item.get("has_password") else ""
-            print(f"      {C.CY}{item.get('email','')}{C.RS}  {C.GR}{sources}{C.RS}{C.R}{has_pw}{C.RS}")
-    else:
-        warn(f"LeakCheck: {lc.get('status', 'no results')}", 4)
-
-    # ── OSINT Links ──
-    links = data.get("osint_links", {})
-    if links:
-        print(f"\n    {C.M}Useful Breach Investigation Links:{C.RS}")
-        for label, url in links.items():
-            print(f"    {C.GR}  {label:<24}{C.RS}{C.UL}{C.CY}{url}{C.RS}")
+        table_header(["EMAIL", "HUDSON ROCK", "PROJECTDISCOVERY", "BREACHES", "HIBP"], [34, 20, 18, 22, 12])
+        for e in sorted(mails, key=lambda m: (not (m.get("hudsonrock") or {}).get("compromised"), -len((m.get("breaches") or {}).get("names") or []), m["email"])):
+            h, b, i = e.get("hudsonrock") or {}, e.get("breaches") or {}, e.get("hibp") or {}
+            names = b.get("names") or []
+            hr_txt = (f"INFECTED {h.get('date_compromised') or ''}" if h.get("compromised")
+                      else "not found" if h.get("compromised") is False else str(h.get("status") or "unknown").replace("_", " "))
+            br_txt = str(len(names)) + (" breach" if len(names) == 1 else " breaches") if names else "not found" if b.get("status") == "ok" else b.get("status") or "not checked"
+            if e.get("comb_password"):
+                br_txt = "COMB" if br_txt == "not found" else f"{br_txt[:18]} + COMB"
+            hi_txt = (str(len(i.get("breaches") or [])) or "0") if i.get("status") == "ok" else "see below" if i.get("status") == "needs a key" else i.get("status") or ""
+            p = e.get("projectdiscovery") or {}
+            pd_txt = (f"{p['total']} leak" + ("s" if p["total"] > 1 else "") if p.get("total")
+                      else "not found" if p.get("status") == "ok" else p.get("status") or "not checked")
+            table_row([e["email"][:33], hr_txt[:19], pd_txt[:17], br_txt[:21], hi_txt[:11]], [34, 20, 18, 22, 12],
+                      [C.CY, tone(h.get("compromised"), h.get("compromised") is False),
+                       tone(p.get("total"), p.get("status") == "ok"), tone(names or e.get("comb_password"), b.get("status") == "ok"), C.R if i.get("breaches") else C.CY])
+            more = [", ".join(names[:6]) + (f" +{len(names) - 6}" if len(names) > 6 else "")] if names else []
+            if h.get("compromised"):
+                more.append(" · ".join(str(x) for x in (h.get("computer_name"), h.get("operating_system"), ", ".join(h.get("top_passwords") or [])) if x))
+            if p.get("total"):
+                more.append("ProjectDiscovery: " + " · ".join(x for x in (p.get("last_leak"), ", ".join((p.get("sites") or [])[:5]), " ".join((p.get("passwords") or [])[:3])) if x))
+            for line in more:
+                if line:
+                    dimprint(line[:100], 8)
+        if any((e.get("hibp") or {}).get("status") == "needs a key" for e in mails):
+            dimprint("HIBP can know more. Open https://haveibeenpwned.com/unifiedsearch/<email>, or set HIBP_API_KEY.", 4)
+    own = (src.get("hibp") or {}).get("domain_breaches") or []
+    for b in own:
+        fail(f"The company's own site was breached: {b['title'] or b['name']} ({b['breach_date']}, {b['pwn_count']:,} accounts)", 4)
 
 
 def render_dorks(data):
@@ -1398,7 +1610,7 @@ def render_content_intel(data):
         items = cats.get(key, [])
         if not items:
             continue
-        extra = "+" if counts.get(key, 0) >= 200 else ""
+        extra = "+" if counts.get(key, 0) >= 400 else ""
         print(f"\n    {color}{C.BD}{label}{C.RS} {C.GR}({len(items)}{extra}){C.RS}")
         for it in items[:15]:
             if kinded and it.get("kind"):
@@ -1492,13 +1704,18 @@ def render_js_secrets(data):
     secrets = data.get("secrets", [])
     if not secrets:
         ok("No hardcoded secrets found"); return
-    print(f"    {C.R}{C.BD}⚠ {len(secrets)} secret(s) detected — shown in clear text{C.RS}\n")
+    real = sum(1 for s in secrets if s.get("severity") != "info")
+    if real:
+        print(f"    {C.R}{C.BD}⚠ {real} secret(s) detected — shown in clear text{C.RS}\n")
+    else:
+        ok("No secrets. The keys below are public by design")
     sev_color = {"critical": C.R, "high": C.Y, "medium": C.Y, "low": C.GR}
     for s in secrets:
         sc = sev_color.get(s.get("severity", ""), C.W)
         print(f"    {sc}[{s.get('severity','').upper():<8}]{C.RS} {C.W}{C.BD}{s.get('type','')}{C.RS}")
         print(f"       {C.CY}{s.get('value','')[:100]}{C.RS}")
-        dimprint(f"in {s.get('file','')}", 7)
+        more = len(s.get("also_in") or [])
+        dimprint(f"in {s.get('file','')}" + (f" and {more} more" if more else ""), 7)
 
 
 def render_api_fuzzer(data):
@@ -1582,6 +1799,8 @@ def render_cms(data):
         else:
             warn(data.get("note") or "No CMS identified")
         return
+    if data.get("base_path"):
+        info("Installed in", data["base_path"])
     info("CMS", f"{data.get('cms_name') or data['cms']}  ({data.get('confidence')} confidence)")
     if data.get("version"):
         info("Version", f"{data['version']}  (from {data.get('version_source')})")
@@ -1771,6 +1990,80 @@ def render_origin(data):
         _render_findings(data["findings"])
 
 
+def render_screenshot(data):
+    section("WEBSITE OVERVIEW", "🖼")
+    if data.get("error"):
+        fail(data["error"]); return
+    info("URL", data.get("url"))
+    for key, label in (("title", "Title"), ("description", "Description"), ("cms", "CMS")):
+        if data.get(key):
+            info(label, str(data[key])[:100])
+    if data.get("data"):
+        info("Screenshot", f"taken with {data.get('method')}, open the dashboard to see it")
+        if data.get("screenshot_note"):
+            dimprint(data["screenshot_note"], 6)
+    else:
+        warn(data.get("screenshot_error") or "No screenshot")
+        for a in data.get("attempts") or []:
+            dimprint(a, 6)
+    hits = data.get("ransomware") or []
+    for h in hits:
+        fail(f"Ransomware claim: {h.get('victim')} by {h.get('group')} on {h.get('date')}")
+        if h.get("url"):
+            dimprint(h["url"], 6)
+    if not hits:
+        if data.get("ransomware_status") == "unknown":
+            warn("ransomware.live did not answer, so this was not checked")
+        else:
+            ok("No mention on ransomware.live")
+    uh = (data.get("threat_feeds") or {}).get("urlhaus")
+    if uh:
+        fail(f"URLhaus: {uh.get('urls_count', 0)} malware URL(s) on this host")
+
+
+def render_favicon(data):
+    section("FAVICON FINGERPRINT", "🎯")
+    if not data.get("favicon_found"):
+        warn(data.get("error") or "No favicon found"); return
+    info("URL", data.get("favicon_url"))
+    if data.get("technology"):
+        ok(f"Default icon of {data['technology']}")
+    info("Shodan hash", data.get("hash_shodan"))
+    info("MD5", data.get("hash_md5"))
+    print(f"\n    {C.M}Other servers with this icon:{C.RS}")
+    for name, url in (data.get("search_links") or {}).items():
+        dimprint(f"{name:<8} {url}", 6)
+
+
+def render_cloud_buckets(data):
+    section("CLOUD BUCKETS", "🪣")
+    if data.get("error"):
+        fail(data["error"]); return
+    dimprint(f"{data.get('checked', 0)} addresses tested", 4)
+    for b in data.get("referenced") or []:
+        info("Used by the site", f"{b.get('provider')} {b.get('bucket')}  (in {b.get('found_in')})")
+    if not data.get("exposed"):
+        ok("No public bucket found"); return
+    for b in data["exposed"]:
+        fail(f"{b.get('provider')}  {b.get('bucket')}: {b.get('status')}")
+        dimprint(b.get("url", ""), 8)
+        if b.get("sample_files"):
+            dimprint("files: " + ", ".join(str(x) for x in b["sample_files"]), 8)
+        if b.get("note"):
+            dimprint(b["note"], 8)
+
+
+def render_email_harvest(data):
+    section("EMAIL HARVESTER", "📧")
+    if data.get("error"):
+        fail(data["error"]); return
+    if not data.get("emails"):
+        warn("No address found"); return
+    ok(f"{data.get('total', len(data['emails']))} address(es), from {', '.join(data.get('sources_used') or [])}")
+    for m in data["emails"]:
+        print(f"      {C.CY}{m}{C.RS}")
+
+
 _2S_STATUS = {
     "vulnerable": ("VULN", "R"), "verify": ("VERIFY", "Y"), "not_vulnerable": ("OK", "G"),
     "not_detected": ("--", "DM"), "not_remote": ("LOCAL", "DM"),
@@ -1822,6 +2115,10 @@ RENDERERS = {
     "censys": render_censys,
     "wafw00f": render_wafw00f,
     "breachintel": render_breachintel,
+    "screenshot": render_screenshot,
+    "favicon": render_favicon,
+    "cloud_buckets": render_cloud_buckets,
+    "email_harvest": render_email_harvest,
 }
 
 
@@ -1975,7 +2272,7 @@ def main():
     mod_list = "\n".join(f"  {k:<14} {desc}" for k, (desc, _) in ALL_MODULES.items())
 
     parser = argparse.ArgumentParser(
-        description="Kumo v3.0 — Domain OSINT & Reconnaissance Framework",
+        description=f"Kumo v{_engine.VERSION} — Domain OSINT & Reconnaissance Framework",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent(f"""\
 Examples:
@@ -1993,6 +2290,8 @@ Examples:
   %(prog)s -l scope.txt --exclude out-of-scope.txt -o findings.csv
   %(prog)s example.com --diff                Show what changed since the last scan
   %(prog)s example.com --proxy http://127.0.0.1:8080 --rate 10
+  %(prog)s example.com --sweep               Also scan the live subdomains, one by one
+  %(prog)s --bounty                          Newest bug bounty targets, pick one to scan
   %(prog)s example.com -o report.md          Markdown report (.json .jsonl .csv .md)
 
 Modules ({len(ALL_MODULES)}):
@@ -2030,7 +2329,12 @@ Modules ({len(ALL_MODULES)}):
     parser.add_argument("--workers", type=int, metavar="N",
                         help="Modules run in parallel (default 12)")
     parser.add_argument("--sweep", action="store_true",
-                        help="Also run the live subdomain sweep (off by default: it scans every live subdomain)")
+                        help="Also give the most interesting live subdomains a full scan each (off by default)")
+    parser.add_argument("--bounty", nargs="?", const="all", metavar="PLATFORM",
+                        choices=["all"] + list(_engine.BOUNTY_PLATFORMS),
+                        help="Show the newest targets of the public bug bounty programs "
+                             "(hackerone, bugcrowd, intigriti, yeswehack), and scan the one you pick")
+    parser.add_argument("--version", action="version", version=f"Kumo {_engine.VERSION}")
     parser.add_argument("--surface-max", type=int, metavar="N",
                         help="How many live subdomains the surface sweep scans (default 12)")
     parser.add_argument("--deep-zones", type=int, metavar="N",
@@ -2058,9 +2362,10 @@ Modules ({len(ALL_MODULES)}):
     parser.add_argument("--list-agents", action="store_true",
                         help="List User-Agent presets")
 
+    colours = _setup_console()
     args = parser.parse_args()
 
-    if args.no_color:
+    if args.no_color or not colours:
         C.off()
     else:
         C.apply_theme(args.theme if args.theme in THEMES else DEFAULT_THEME)
@@ -2099,9 +2404,8 @@ Modules ({len(ALL_MODULES)}):
     header_lines = list(args.header)
     if args.headers_file:
         try:
-            with open(args.headers_file) as f:
-                header_lines = [l for l in f.read().splitlines()
-                                if l.strip() and not l.lstrip().startswith("#")] + header_lines
+            header_lines = [l for l in _read_lines(args.headers_file)
+                            if l.strip() and not l.lstrip().startswith("#")] + header_lines
         except OSError as e:
             print(f"{C.R}[✗] Could not read headers file: {e}{C.RS}")
             sys.exit(1)
@@ -2129,6 +2433,17 @@ Modules ({len(ALL_MODULES)}):
         print()
         sys.exit(0)
 
+    # ──── Newest bug bounty targets ────
+    if args.bounty:
+        if args.domain or args.list:
+            print(f"{C.R}[✗] --bounty picks the target itself: leave out the domain{C.RS}")
+            sys.exit(1)
+        banner()
+        picked = bounty_menu(args.bounty)
+        if not picked:
+            sys.exit(0)
+        args.domain = picked
+
     # ──── No target: interactive home screen ────
     if not args.domain and not args.list:
         if not sys.stdin.isatty():
@@ -2150,17 +2465,16 @@ Modules ({len(ALL_MODULES)}):
                 sys.exit(1)
             return
 
-        domain = prompt_domain()
+        domain = bounty_menu() if action == "bounty" else prompt_domain()
         if not domain:
-            sys.exit(1)
+            sys.exit(0 if action == "bounty" else 1)
         args.domain = domain
         args.modules = picked
 
     targets = [args.domain] if args.domain else []
     if args.list:
         try:
-            with open(args.list) as f:
-                targets += [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+            targets += [l.strip() for l in _read_lines(args.list) if l.strip() and not l.lstrip().startswith("#")]
         except OSError as e:
             print(f"{C.R}[✗] Could not read target list: {e}{C.RS}")
             sys.exit(1)
@@ -2192,10 +2506,13 @@ def _parse_exclude(value):
     """--exclude: a file of hosts, or a comma-separated list."""
     hosts = []
     if os.path.isfile(value):
-        with open(value) as f:
-            hosts = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+        hosts = [l.strip() for l in _read_lines(value) if l.strip() and not l.lstrip().startswith("#")]
     else:
+        # a mistyped file name must not end in a scan without its exclusions
+        if re.search(r"[/\\]|\.(?:txt|lst|list|csv|md|json)$", value.strip(), re.I) and "://" not in value:
+            raise OSError(f"no such file: {value}")
         hosts = [h.strip() for h in value.split(",") if h.strip()]
+        hosts = [clean_domain(h.replace("*.", "")) or h for h in hosts]
     return {h.lower().lstrip("*.").rstrip(".") for h in hosts}
 
 
@@ -2210,7 +2527,7 @@ def update_takeover_fingerprints():
         if not isinstance(data, list) or not data or "service" not in data[0]:
             raise ValueError("unexpected format")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, "w") as f:
+        with open(dest, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         vuln = sum(1 for e in data if e.get("vulnerable"))
         ok(f"{len(data)} services saved ({vuln} marked vulnerable) to {C.BD}{dest}{C.RS}")
@@ -2230,8 +2547,71 @@ def print_diff(d):
         print(f"    {C.R}+{C.RS} {C.W}[{f['severity']}]{C.RS} {C.GR}{f['module']}{C.RS} {f['name']}")
     for f in d["fixed_findings"][:20]:
         print(f"    {C.G}-{C.RS} {C.DM}{f['module']} {f['name']}{C.RS}")
-    if not any(v for k, v in d.items() if k != "since"):
+    if d.get("unconfirmed_subdomains"):
+        dimprint(f"{len(d['unconfirmed_subdomains'])} subdomains not seen this time, but the source that knew them "
+                 f"did not answer", 4)
+    if d.get("not_compared"):
+        dimprint(f"not compared (finished in only one of the two scans): {', '.join(d['not_compared'])}", 4)
+    if not any(v for k, v in d.items() if k not in ("since", "not_compared", "unconfirmed_subdomains")):
         dimprint("nothing changed", 4)
+
+
+def _hard_exit(code):
+    """Leave now. A normal exit would wait for every request still running."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
+def sweep_subdomains(domain, inventory, to_run, hosts, crawl, args, user_agent, custom_headers):
+    """A full scan of the most interesting live subdomains, one after the other. Fills hosts."""
+    cap = _engine._env_int("KUMO_SURFACE_MAX", 12, 0)
+    live = [h for h in (inventory or {}).get("live_hosts") or [] if h != domain and not _engine._excluded(h)][:cap]
+    mods = [m for m in _engine.HOST_MODULES if m in to_run] or list(_engine.HOST_MODULES)
+    crawl.phase(len(live) * len(mods))
+    for i, host in enumerate(live, 1):
+        begun, res = time.time(), hosts.setdefault(host, {})
+        left = list(mods)
+
+        def done(key, _desc, result):
+            res[key] = result
+            if key in left:
+                left.remove(key)
+            crawl.update((i - 1) * len(mods) + len(res), [SHORT_NAMES.get(k, k) for k in left])
+        crawl.update(pending=[SHORT_NAMES.get(k, k) for k in left], note=f"{i}/{len(live)} {host}")
+        run_scan(host, modules=mods, callback=done, user_agent=user_agent, headers=custom_headers,
+                 proxy=args.proxy, rate=args.rate, timeout=args.timeout, workers=args.workers)
+        with crawl.block():
+            render_host(host, res, f"{i}/{len(live)} · {time.time() - begun:.1f}s", inventory)
+
+
+def render_host(host, res, progress, inventory):
+    """One subdomain of the sweep, short: what it is, then what is wrong with it."""
+    section(f"SUBDOMAIN {progress.split(' ')[0]}", "🕸")
+    info("Host", f"{host}  ({progress.split(' · ')[-1]})")
+    row = next((r for r in (inventory or {}).get("resolved") or [] if r.get("subdomain") == host), {})
+    http = row.get("http") or {}
+    info("HTTP", " · ".join(str(x) for x in (http.get("status"), http.get("title"), http.get("server")) if x) or "no answer")
+    det = (res.get("whatweb") or {}).get("detected")
+    tech = [x for c, v in det.items() if c not in ("Page", "Server") for x in v] if isinstance(det, dict) else det or []
+    if tech:
+        info("Tech", ", ".join(map(str, tech[:12])) + (f" (+{len(tech) - 12})" if len(tech) > 12 else ""))
+    waf = [d.get("waf") for d in (res.get("wafw00f") or {}).get("detected") or [] if d.get("kind") != "edge"]
+    if waf:
+        info("WAF", ", ".join(map(str, waf[:3])))
+    ports = (res.get("ports") or {}).get("open") or []
+    if ports:
+        info("Open ports", ", ".join(str(p.get("port") if isinstance(p, dict) else p) for p in ports[:15]))
+    if (res.get("headers") or {}).get("grade"):
+        info("Headers", f"grade {res['headers']['grade']}")
+    one = _engine.sweep_result(inventory, {host: res}, 0)["findings"]
+    if one:
+        _render_findings([dict(f, name=f["name"].split("] ", 1)[-1]) for f in one])
+    else:
+        ok("Nothing above low", 4)
+    broken = [k for k, v in res.items() if isinstance(v, dict) and v.get("error")]
+    if broken:
+        dimprint(f"no result from: {', '.join(broken)}", 4)
 
 
 def scan_target(domain, args, user_agent, custom_headers, out_path):
@@ -2249,9 +2629,12 @@ def scan_target(domain, args, user_agent, custom_headers, out_path):
         ("Date", datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
         ("Modules", f"{len(to_run)} / {len(ALL_MODULES)}"),
         ("Mode", "fast" if args.fast else ("custom" if args.modules else "full")),
-        ("Sweep", "on" if "surface" in to_run else "off (--sweep to scan live subdomains)"),
+        ("Sweep", "on, a full scan per subdomain" if "surface" in to_run else "off (--sweep to scan live subdomains)"),
     ] + ([("UA", "random preset" if user_agent == "random" else user_agent)] if user_agent else [])
       + ([("Headers", ", ".join(custom_headers))] if custom_headers else []) + net)
+    direct = [m for m in ("ports", "ssl", "dns", "panels") if m in to_run]
+    if args.proxy and direct:
+        warn(f"The proxy carries HTTP only. These modules also open direct connections: {', '.join(direct)}")
 
     start = time.time()
     all_results = {}
@@ -2259,9 +2642,10 @@ def scan_target(domain, args, user_agent, custom_headers, out_path):
     counter = {"n": 0}
     remaining = list(to_run)
 
-    crawl = SpiderCrawl(total_mods,
-                        enabled=(False if args.no_spider else None))
-    crawl.update(0, [SHORT_NAMES.get(k, k) for k in remaining])
+    # With a sweep, the main target is the smaller part of the work
+    crawl = SpiderCrawl(total_mods, enabled=(False if args.no_spider else None),
+                        share=0.3 if "surface" in to_run else 1.0)
+    crawl.update(0, [SHORT_NAMES.get(k, k) for k in remaining if k != "surface"])
     crawl.start()
 
     def callback(key, desc, result):
@@ -2287,23 +2671,54 @@ def scan_target(domain, args, user_agent, custom_headers, out_path):
                 else:
                     dimprint(json.dumps(result, indent=2, default=str)[:500], 4)
 
-        crawl.update(counter["n"], [SHORT_NAMES.get(k, k) for k in remaining])
+        if key != "surface":
+            crawl.update(counter["n"], [SHORT_NAMES.get(k, k) for k in remaining if k != "surface"])
 
+    interrupted = False
+    sweep = "surface" in to_run
+    if sweep and "subdomains" not in to_run:      # the sweep needs the list of names
+        to_run.insert(to_run.index("surface"), "subdomains")
+        remaining.append("subdomains")
+        total_mods = len(to_run)
+    if sweep:
+        crawl.total = max(1, total_mods - 1)
+    hosts = {}
     try:
-        run_scan(domain, modules=to_run, fast=args.fast, callback=callback,
+        run_scan(domain, modules=[m for m in to_run if m != "surface"], fast=args.fast, callback=callback,
                  user_agent=user_agent, headers=custom_headers,
                  proxy=args.proxy, rate=args.rate, timeout=args.timeout, workers=args.workers)
+        if sweep:
+            sweep_subdomains(domain, all_results.get("subdomains"), to_run, hosts, crawl, args, user_agent, custom_headers)
+    except KeyboardInterrupt:
+        interrupted = True
     finally:
+        if sweep and (hosts or not interrupted):
+            cap = _engine._env_int("KUMO_SURFACE_MAX", 12, 0)
+            callback("surface", ALL_MODULES["surface"][0], _engine.sweep_result(all_results.get("subdomains"), hosts, cap))
+            if interrupted:
+                counter["n"] -= 1                      # shown, but not finished
         el = time.time() - start
-        crawl.stop(f"\n  {C.G}✓{C.RS} {C.W}web spun{C.RS} {C.DM}·{C.RS} "
-                   f"{C.W}{counter['n']}/{total_mods}{C.RS} {C.GR}modules{C.RS} "
-                   f"{C.DM}·{C.RS} {C.GR}{el:.1f}s{C.RS}")
+        if not interrupted:
+            crawl.finish()
+        done = (f"{C.G + '✓' if not interrupted else C.Y + '■'}{C.RS} {C.W}{'web spun' if not interrupted else 'stopped'}{C.RS} "
+                f"{C.DM}·{C.RS} {C.W}{counter['n']}/{total_mods}{C.RS} {C.GR}modules{C.RS} "
+                f"{C.DM}·{C.RS} {C.GR}{el:.1f}s{C.RS}")
+        crawl.stop("\n" + crawl.last_line(done, not interrupted))
 
     elapsed = time.time() - start
+    if interrupted:
+        warn(f"Stopped. {counter['n']} of {total_mods} modules finished, their results are kept.")
+        if not all_results:
+            _hard_exit(130)
 
     print_summary(all_results, domain, elapsed, to_run)
 
     report = build_report(domain, all_results, to_run, elapsed)
+    if hosts:
+        report["subdomains"] = hosts
+    if interrupted:
+        report["interrupted"] = True
+        report["unfinished"] = [m for m in to_run if m not in all_results or m == "surface"]
     saved = None
     if not args.no_history:
         try:
@@ -2328,7 +2743,14 @@ def scan_target(domain, args, user_agent, custom_headers, out_path):
             ok(f"Report saved to {C.BD}{out_path}{C.RS}")
         except Exception as e:
             fail(f"Could not save: {e}")
+    if interrupted:
+        _hard_exit(130)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:            # a second Ctrl+C, while the first is being handled
+        if sys.stdout.isatty():
+            sys.stdout.write("\033[?25h\n")
+        _hard_exit(130)

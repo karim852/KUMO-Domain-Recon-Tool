@@ -5,7 +5,7 @@
 <p align="center">
 <img src="https://img.shields.io/badge/Python-3.8+-3b82f6?style=flat-square&logo=python&logoColor=white">
 <img src="https://img.shields.io/badge/Modules-33-22c55e?style=flat-square">
-<img src="https://img.shields.io/badge/Vuln_checks-657_+_2Shell-ef4444?style=flat-square">
+<img src="https://img.shields.io/badge/Vuln_checks-652_+_2Shell-ef4444?style=flat-square">
 <img src="https://img.shields.io/badge/Themes-4-a855f7?style=flat-square">
 <img src="https://img.shields.io/badge/API_Key-Not_required-22c55e?style=flat-square">
 <img src="https://img.shields.io/badge/Interface-CLI_+_Web-0ea5e9?style=flat-square">
@@ -20,7 +20,7 @@ Give Kumo a domain and it maps everything reachable about it in one pass:
 **DNS and email security**, **certificates and subdomains** from CT logs,
 **open ports**, **technology fingerprints**, **leaked credentials** and
 infostealer infections, **cloud buckets**, **subdomain takeovers**, the
-**2Shell family**, and **657 vulnerability checks** (NemesIIS included) against known
+**2Shell family**, and **652 vulnerability checks** (NemesIIS included) against known
 exposures. Thirty-three modules run in parallel, each one streaming its own card
 the moment it lands — in the terminal or in the browser. Every finding that
 carries a CVE is enriched with **CISA KEV** and **FIRST EPSS**.
@@ -113,8 +113,10 @@ with the web interface on top.
 | Input | Runs |
 |---|---|
 | `1 4 12` | just those modules |
-| `a` | all 29 |
+| `a` | everything except the subdomain sweep |
+| `s` | everything, subdomain sweep included |
 | `f` | fast scan — skips the slow modules |
+| `b` | the newest bug bounty targets |
 | `w` | the web dashboard |
 | `q` | quit |
 
@@ -126,9 +128,10 @@ python3 kumo.py example.com -m dns ssl
 
 ### Step 3 — Watch the spider work
 
-Modules run in parallel, so results do not arrive in order. A spider crawls the
-strand while they run, spinning silk behind it as each one lands, with the
-modules still in flight trailing the counter.
+Modules run in parallel, so results do not arrive in order. While they run, one line
+at the bottom shows a bar to 100%, the time, what is still running, and a spider that
+walks, hunts flies with its silk, weaves, naps, and cheers when a module finishes. With
+`--sweep` the same bar covers the subdomains too. `--no-spider` turns the line off.
 
 <p align="center">
   <img src="docs/cli-scan.jpg" alt="Kumo scanning" width="100%">
@@ -173,8 +176,26 @@ green for clean.
 | Module pills | click to enable or disable before scanning |
 | Summary | critical and high counts from every module, the same finding counted once |
 | HTTP options | User-Agent, custom headers, proxy (Burp, ZAP, socks5h) and request rate, remembered in the browser |
-| Export | JSON, or a standalone HTML report |
+| Popups | a critical, high or medium finding shows bottom right as it comes in, click it to open its card |
+| Stop / Continue | one button. STOP holds the scan: nothing new goes to the target, results, report and JSON are there. CONTINUE goes on from the same point, also after a page reload. Time limits, the clock and the request rate wait too. Requests and outside tools already running still finish |
+| Reset | drops the scan, clears the page and the domain field, and gives SCAN, FAST and HTTP back for the next target |
+| Come back | the scan belongs to the server: reload or close the page, open it again, and it is there, running or finished. The last few scans stay until Kumo is closed |
+| Export | JSON, or a standalone HTML report, also after a stop |
 | Themes | four, switchable live, remembered across reloads |
+
+<p align="center">
+  <img src="docs/stop-continue.jpg" alt="A stopped scan: CONTINUE, RESET, report and JSON" width="100%">
+  <br><sub>A stopped scan. The results are there, CONTINUE goes on from the same point.</sub>
+</p>
+
+**🎯 Bug Bounty panel** (right side, under More tools): the 10 newest targets on
+the public programs of HackerOne, Bugcrowd, Intigriti and YesWeHack, all together
+or per platform. Click a domain to scan it with the modules you have on. Hosts
+below it that the program puts out of scope are never contacted. Some programs
+forbid scanners, so open the program's page first. The list is refreshed every hour
+from two public sources: bounty-targets-data (what is in scope now and before) and
+bbscope.com (when it was added). A program that only came back is not shown as new.
+In the terminal: `python3 kumo.py --bounty`.
 
 The dashboard listens on `127.0.0.1` by default. Use `--host 0.0.0.0` only on a
 network you trust: anyone who can reach it can start scans from your machine.
@@ -212,11 +233,11 @@ its colours through the same token set.
 
 ## 🔓 Vulnerability scanner
 
-**657 checks**, no external tool and no template directory to sync. The engine
+**652 checks**, no external tool and no template directory to sync. The engine
 mirrors nuclei's matcher model — `status`, `word`, `regex`, `size` and a small
 `dsl`, combined with `matchers_condition`.
 
-Every check is a rule in one engine: the playbook, the 145-path exposure list,
+Every check is a rule in one engine: the playbook, the 125-path exposure list,
 the CVE templates and the recent-CVE fingerprints used to be four separate
 layers with their own fetch code and their own guards. They now share one set
 of false-positive guards (catch-all pages, soft 404s, the site's own branded
@@ -309,7 +330,7 @@ Tests thousands of common subdomain names via DNS with wildcard detection — el
 <details>
 <summary><b>🎯 Favicon Hash — tech fingerprint</b> &nbsp;·&nbsp; <code>favicon</code></summary>
 
-Fetches the favicon (HTML-declared first, then common paths in parallel — bounded so it never hangs), computes the **MMH3 hash** used by Shodan/Censys, and maps known hashes to technologies. Handy for fingerprinting the stack and pivoting to other hosts running the same favicon.
+Fetches the favicon (HTML-declared first, then common paths in parallel — bounded so it never hangs), computes the **MMH3 hash** used by Shodan/Censys, and maps 714 known hashes to technologies. Handy for fingerprinting the stack and pivoting to other hosts running the same favicon.
 
 <p align="center"><img src="docs/mod-favicon.jpg" alt="favicon module" width="90%"></p>
 
@@ -322,7 +343,7 @@ Fetches the favicon (HTML-declared first, then common paths in parallel — boun
 <details>
 <summary><b>🖼️ Screenshot — Website overview</b> &nbsp;·&nbsp; <code>screenshot</code></summary>
 
-Takes a live screenshot of the target and runs it against the **ransomware.live** feed. Pulls the page title, meta description, favicon, CMS fingerprint, and checks whether the domain appears in any ransomware gang's leak posts.
+Takes a picture of the target with a browser of your computer: Playwright if it is there, else the installed Chrome, Edge, Chromium, Brave or Firefox (`KUMO_BROWSER` picks one). With no browser it asks Microlink, WordPress mShots and thum.io, none of which needs a key. Those services see the target's name, so they are skipped for internal hosts, with `--proxy` and with custom headers. The card also shows the page title, description, favicon, CMS, and a check against the **ransomware.live** feed.
 
 <p align="center"><img src="docs/mod-screenshot.jpg" alt="screenshot module" width="90%"></p>
 
@@ -331,7 +352,7 @@ Takes a live screenshot of the target and runs it against the **ransomware.live*
 <details>
 <summary><b>🕵️ WhatWeb — Technology fingerprinting</b> &nbsp;·&nbsp; <code>whatweb</code></summary>
 
-Identifies the full tech stack — CMS, frameworks, JavaScript libraries, analytics, CDN, server, and more. Runs 80+ signature checks without sending a single intrusive request.
+Identifies the full tech stack — CMS, frameworks, JavaScript libraries, analytics, CDN, server, and more. It also reads the scripts and stylesheets the page loads, where a bundled Angular, React or Vue app keeps its framework and library versions, and the server's own error page (Spring Boot, Tomcat, Django...). The page title, cookies, meta tags and unusual headers are listed like WhatWeb does. If the real `whatweb` is installed, its results are added.
 
 <p align="center"><img src="docs/mod-whatweb.jpg" alt="whatweb module" width="90%"></p>
 
@@ -358,7 +379,7 @@ Queries the Wayback Machine for archived snapshots of the target — mining old 
 <details>
 <summary><b>🧠 Content Intelligence — JS/HTML extraction</b> &nbsp;·&nbsp; <code>content_intel</code></summary>
 
-Scrapes the homepage HTML, inline scripts, and every first-party JS file, then extracts the **valuable** signal — not just secrets. Endpoints, internal/external URLs, API routes, **database connection URIs**, cloud storage (S3 / GCS / Azure / Firebase), emails, internal hosts, JWTs, private keys, source maps, and risky code comments. Static assets (`.css`, `.js`, images, fonts) and documentation domains (MDN, W3C) are filtered out; external URLs are collapsed to unique third-party hosts.
+Reads the pages and every first-party script (the same files as `js_secrets`) and lists what they reveal: API routes, including template strings such as `/api/users/{id}`, other hosts, database addresses, storage buckets (S3, GCS, Azure, Firebase, R2, Spaces, B2), e-mail addresses, IP addresses, internal names, and comments that should not have shipped.
 
 <p align="center"><img src="docs/mod-content_intel.jpg" alt="content_intel module" width="90%"></p>
 
@@ -385,7 +406,7 @@ Smart API discovery. Probes a random baseline first to detect catch-all servers,
 <details>
 <summary><b>🔑 JS Secret Scanner</b> &nbsp;·&nbsp; <code>js_secrets</code></summary>
 
-Pulls and scans first-party JavaScript for hardcoded secrets — API keys, tokens, cloud credentials, and private keys — with clear-text output and the exact source line for each hit.
+Collects every first-party script: script tags, preloads, inline blocks, lazy webpack, Vite and Angular chunks, service workers, a few more pages, and source maps even when the bundle doesn't mention them. More than 120 key formats, in every way a bundle writes them (`apiKey:"…"`, `"apiKey":"…"`, template strings). JWTs are decoded, so an expired token or a Supabase anon key is an info line and a `service_role` key is critical. Values are shown in clear text.
 
 <p align="center"><img src="docs/mod-js_secrets.jpg" alt="js_secrets module" width="90%"></p>
 
@@ -423,13 +444,13 @@ Fingerprints the WAF or CDN sitting in front of the target using 40+ signatures 
 </details>
 
 <details>
-<summary><b>🔓 Vulnerability Scanner — 657 built-in checks</b> &nbsp;·&nbsp; <code>nuclei</code></summary>
+<summary><b>🔓 Vulnerability Scanner — 652 built-in checks</b> &nbsp;·&nbsp; <code>nuclei</code></summary>
 
 <p align="center"><img src="docs/mod-nuclei.jpg" alt="nuclei module" width="90%"></p>
 
-Checks include: **Log4Shell · Spring4Shell · Drupalgeddon2 · Confluence OGNL · Oracle WebLogic · 15 WordPress plugin CVEs · CORS misconfiguration · Host header injection · Clickjacking** and many more.
+Checks include: **Spring4Shell · Drupalgeddon2 · Confluence OGNL · Oracle WebLogic · 10 WordPress plugin CVEs (version compared) · CORS misconfiguration · Host header injection · Clickjacking** and many more.
 
-**Recent CVE detection (2024–2026)** — a dedicated set of *detection-only* templates fingerprints exposure/version for the newest, actively-exploited CVEs (no exploitation, just correlation):
+**Recent CVE detection (2024–2026)** — a dedicated set of *detection-only* rules for the newest, actively-exploited CVEs. When the version is readable it is compared with the patched release. When it isn't, the finding is an info or low line that names the CVE to check:
 
 ```
   RECENT CVE  cPanel / WHM Login Panel Exposed     CVE-2026-41940
@@ -441,7 +462,7 @@ Checks include: **Log4Shell · Spring4Shell · Drupalgeddon2 · Confluence OGNL 
   ... 15 more (Fortinet · Palo Alto · Oracle EBS · Craft CMS · Vite · Langflow · Wazuh)
 ```
 
-Rules that share a request share one response, so the 657 rules cost about 600
+Rules that share a request share one response, so the 652 rules cost about 590
 requests. For critical and high exposures answered with a 403, the
 scanner tries a small budget of URL-only bypasses (path tricks, trailing
 characters, rewrite headers) and only reports one that returns the real content.
@@ -484,9 +505,17 @@ that are no longer registered. A service is only reported when its own
 <details>
 <summary><b>🕸️ Live Subdomain Sweep</b> &nbsp;·&nbsp; <code>surface</code></summary>
 
-Runs the critical and high rules, the 2Shell checks and the CMS scan on the most
+Gives a full scan to the most
 interesting live subdomains (admin, dev, staging, api, vpn first). `--surface-max`
 or `KUMO_SURFACE_MAX` sets how many, 12 by default.
+
+**In the dashboard** the sweep adds a navbar above the cards, with a tab per live
+subdomain. The most interesting ones get a full scan of their own, two at a time. Any
+other tab is scanned when you click it. The navbar can be collapsed. **In the
+terminal** the same scans run one after the other, with a short block for each.
+Both JSON reports hold every result under `subdomains`.
+
+<p align="center"><img src="docs/subdomain-tabs.jpg" alt="Subdomain tabs in the dashboard" width="100%"></p>
 
 **Off by default.** It is the longest and loudest module, because it scans other
 hosts than the one you typed. Turn it on with `--sweep`, `-m surface`, `s` on the
@@ -525,7 +554,14 @@ Pulls host data and certificate intelligence from Censys. Enriched with optional
 <details>
 <summary><b>💀 Breach & Credential Intelligence — 5 sources</b> &nbsp;·&nbsp; <code>breachintel</code></summary>
 
-Aggregates from **5 free sources** and runs an automatic per-email stealer check against Hudson Rock's database — showing which employee machines were infected, what malware ran, what passwords were stolen, and which services were compromised.
+Four steps, in this order:
+
+1. **Hudson Rock**: infected employees and clients, last hits, malware families, and the pages whose passwords were stolen.
+2. **ProjectDiscovery**: the same question on their malware logs, with the employee emails they mask themselves.
+3. **ProxyNova COMB**: company emails with a password in the 3.2 billion credential leak. Only the first three characters are shown.
+4. **Every company email found**, one by one: infostealers on Hudson Rock, leaks on ProjectDiscovery (count, last date, sites, masked passwords), and known breaches on XposedOrNot (free, 25 addresses an hour). Each has a link that opens it on HaveIBeenPwned; with `HIBP_API_KEY` that column fills by itself.
+
+"Not found" is about one source only, and a source that did not answer is never shown as clean: the card gives the reason, such as an error on their server.
 
 <p align="center"><img src="docs/mod-breachintel.jpg" alt="breachintel module" width="90%"></p>
 
@@ -609,7 +645,7 @@ Everything above works with no key at all. These only unlock richer data:
 | `CENSYS_API_ID` + `CENSYS_API_SECRET` | legacy Censys Search API, used only if no PAT is set |
 | `WORDFENCE_API_KEY` | WordPress plugin and theme vulnerabilities (Wordfence Intelligence v3, free key) |
 | `HIBP_API_KEY` | per-email HaveIBeenPwned lookup |
-| `CHIASMODON_API_KEY` | Chiasmodon pro tier — more results |
+| `URLHAUS_AUTH_KEY` | URLhaus malware check in the website card (free key from auth.abuse.ch) |
 | `RANSOMWARE_LIVE_API_KEY` | Ransomware.live pro feed |
 
 ```bash
@@ -641,6 +677,8 @@ python3 kumo.py                               home screen — pick modules by nu
 python3 kumo.py example.com                   full scan (32 modules, sweep off)
 python3 kumo.py example.com --sweep           full scan + live subdomain sweep
 python3 kumo.py example.com --fast            skip the slow modules
+python3 kumo.py --bounty                      newest bug bounty targets, pick one to scan
+python3 kumo.py --bounty yeswehack            one platform only
 python3 kumo.py example.com -m dns ssl ports  specific modules only
 python3 kumo.py example.com -o report.json    export to JSON
 python3 kumo.py --web                         web dashboard (port 8888)
@@ -705,15 +743,18 @@ is not inventing them.
 | A correctly installed WordPress (real 6.7.10) | nothing above low |
 | A storefront on a platform with no deep checks | the platform, not a blank card |
 
-Each of the 657 rules is run against a vulnerable fixture **and** against
-eleven of those decoys, and fails if it either misses its target or fires on
-something harmless. Version rules are additionally checked against the
-*patched* release, which is the case that actually matters. Dashboard cards are
+Each of the 652 rules is run against a page that carries its evidence **and**
+against 17 trap sites: a page that names every product, a site that answers 200
+to everything, JSON, text and binary catch-alls, login walls, a WAF block page
+and others. Version rules are also checked against the *patched* release, which
+is the case that actually matters. Dashboard cards are
 executed in Node against real data, an error and an empty object, because
 `node --check` parses syntax but cannot catch an undefined variable.
 
-Kumo is also run against **real software** on local labs, at vulnerable and
-patched versions: WordPress 6.9.3 (with the leftovers admins really leave: a
+Kumo is also run against **real software** on local labs: 33 vulnerable targets
+(Juice Shop, DVWA, Mutillidae, bWAPP, XVWA, VAmPI, DVGA, NodeGoat, PyGoat and
+others) and 19 clean ones (Tomcat, phpMyAdmin, MediaWiki, Prometheus, Verdaccio
+and others), and at vulnerable and patched versions: WordPress 6.9.3 (with the leftovers admins really leave: a
 `wp-config.php.bak`, a debug log, a plugin readme) against a clean WordPress
 7.2, a PHP box with a real `.env`, `.git`, SQL dump and `.htpasswd`, a Vite dev
 server, a Flask app in debug mode, Next.js 15.2.2 against 15.5.7, and a static
@@ -741,9 +782,13 @@ deserve the star far more than this repo does:
 | [crt.name](https://crt.name) | free subdomain index from CT logs (100 searches per IP per day) |
 | [Shodan InternetDB](https://internetdb.shodan.io) | open ports, CVEs, host tags — free, keyless |
 | [Hudson Rock](https://hudsonrock.com) | infostealer infection intelligence |
-| [ProjectDiscovery](https://github.com/projectdiscovery/nuclei-templates) | the templates behind most vulnerability rules |
+| [ProjectDiscovery](https://github.com/projectdiscovery/nuclei-templates) | the templates behind most vulnerability rules and the favicon hashes (MIT), and the public [leak statistics](https://docs.projectdiscovery.io/api-reference/leaks/get-domain-stats) per company domain |
+| [bounty-targets-data](https://github.com/arkadiyt/bounty-targets-data) | public bug bounty scopes, updated every 30 minutes (MIT) |
+| [XposedOrNot](https://xposedornot.com) | known breaches per email address |
+| [bbscope.com](https://bbscope.com) | dates of the bug bounty scope changes |
+| [gitleaks](https://github.com/gitleaks/gitleaks) | key formats used by `js_secrets` (MIT) |
 | [Wayback Machine](https://web.archive.org) | archived URLs and historical surface |
-| [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) | subdomain takeover fingerprints (CC BY 4.0, shipped in `data/`) |
+| [can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) | subdomain takeover fingerprints (CC BY 4.0, built in) |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) and [FIRST EPSS](https://www.first.org/epss/) | exploited-in-the-wild flags and exploit probability on every CVE |
 | [Searchlight Cyber](https://slcyber.io) | the safe React2Shell check |
 | [Wordfence Intelligence](https://www.wordfence.com/threat-intel/) | WordPress plugin and theme vulnerabilities |

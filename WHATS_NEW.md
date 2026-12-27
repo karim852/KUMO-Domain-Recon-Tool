@@ -1,5 +1,277 @@
 # Kumo — themed build
 
+## v3.1: vulnerability checks that need proof, breach intel, Stop and Continue
+
+Fewer false positives, a scan that survives the page, and a full scan for every subdomain.
+
+**Highlights**
+- **Vulnerability checks need proof.** On 17 test sites built to fool scanners: 28 findings above info, 1571 in v3.0. 652 checks, 141 exposure paths, Spring `/management` and `/actuator/prometheus` included.
+- **JS analysis rewritten.** Lazy chunks, source maps, 120+ key formats, decoded JWTs, API routes.
+- **Subdomain sweep.** A full scan per live subdomain, each in its own tab.
+- **Scans survive the page.** Close it, open it again, the scan is still there.
+- **Stop, Continue, Reset.** STOP keeps the results and turns into CONTINUE. RESET clears everything for the next target.
+- **Bug bounty targets.** The newest scopes of HackerOne, Bugcrowd, Intigriti and YesWeHack, in the dashboard and with `--bounty`.
+- **Breach intel in four steps.** Hudson Rock, ProjectDiscovery, ProxyNova COMB, then every company email checked on Hudson Rock, ProjectDiscovery and XposedOrNot, with a HIBP link.
+- **Screenshots that work** with the browser you already have.
+- **WhatWeb module** reads the JS and CSS files: Angular, React, Vue and library versions.
+
+**Fixed**
+- `--exclude` was ignored on redirects and crt.sh names. A mistyped file name after it is now an error.
+- Custom headers leaked to other sites on redirects.
+- Path checks found nothing when the domain redirects to `www`.
+- Subdomain takeover had no fingerprints on a fresh clone.
+- A second scan started right after the first could hang.
+- Restarting the same domain after STOP woke up the stopped scan, and both ran together.
+- STOP or reset pressed in the first instant could leave a scan running unseen.
+- Shodan: every CVE is kept and shown (v3.0 kept 15 per IP).
+- Windows: output to a file crashed, Ctrl+C did nothing until the end, and the classic console showed colour codes.
+
+### Everything that changed
+
+Every item was reproduced on the old code first, then checked again after the fix.
+
+**Scope and privacy**
+- `--exclude` was ignored for names that came from crt.sh and on redirects: the
+  excluded host was listed and contacted. It is now enforced on every HTTP
+  request, before anything is sent.
+- Custom headers (`-H`) followed a redirect to other sites. They now go to the
+  target and its subdomains only, in the screenshot browser too.
+- `Cookie` and `Authorization` were lost when example.com redirected to
+  www.example.com, so a logged-in scan ran as anonymous. They are kept now.
+- 403-bypass requests and the local screenshot skipped `--proxy`. Fixed.
+  The CLI now says which modules also open direct connections.
+- Redirects count against `--rate`.
+
+**Findings that were missed**
+- Subdomain takeover had no fingerprints on a fresh clone: they were read from a
+  `data/` file that is not in the repo. 48 services are built in now
+  (can-i-take-over-xyz, CC BY 4.0). S3 names with a region are recognised too.
+- WAF detection never noticed that its probe was blocked, and the headers and
+  whatweb modules called a site "cannot connect" when it answered 403, 404 or
+  500, or had a self-signed certificate.
+- Scripts loaded with a relative path (`js/app.js` on `/fr/`) were fetched from
+  the wrong place, so secrets in them were missed.
+- Favicon fingerprints were made-up hashes that never matched. They are real now.
+
+**Wrong results**
+- Ransomware check said "no mentions" when the feed did not answer.
+- "DNSSEC not enabled" on every subdomain of a signed domain.
+- "GraphQL introspection enabled" with introspection off.
+- DMARC `pct=0` was graded like full enforcement.
+- Breaches of x.com were attributed to netflix.com (substring match).
+- `--diff` called findings fixed and ports closed when the module simply had not
+  run, called subdomains gone when their source was down, and could compare with
+  the wrong saved scan.
+
+**Module by module**
+- **All path checks**: when example.com redirects to www.example.com, the
+  endpoints, vulnerability, API and 2Shell checks got a 301 for everything and
+  found nothing. They now test the host that really serves the site.
+- **breachintel**: Chiasmodon is replaced by ProjectDiscovery's public leak
+  statistics (no key): employee, customer and device counts from malware logs,
+  timeline, login pages, masked samples. The dashboard hid every other source
+  when Hudson Rock had no data. A www. target is looked up as the company
+  domain. An outage is no longer shown as "no data". `HIBP_API_KEY` now checks
+  the harvested addresses.
+- **whois**: works on subdomains, readable status codes, .tn and .uk formats.
+- **ports**: an unresolvable host is an error, not "no open ports". Web services
+  on ports like 3000 or 9200 give a banner.
+- **ssl**: the CLI shows the certificate problems.
+- **dns**: long TXT records are joined.
+- **shodan**: all CVEs are kept (was 15), critical ones are listed without a key,
+  KEV and EPSS apply, and services are no longer lost with an API key.
+- **censys**: paid API results are finally displayed. One crt.sh query less.
+- **origin**: MX, SPF and origin names are looked up on the main domain.
+- **wafw00f**: no more "Nginx WAF" on every nginx site, or a WAF because a page
+  mentions one. Hosting and CDN edges are labelled as such. All payloads are
+  tried, and dropped connections count. The real tool works on http-only sites
+  and no longer breaks the CLI card.
+- **whatweb**: the real tool's output is parsed properly and shown in the
+  dashboard. Fewer false Tailwind, Bootstrap and Segment hits.
+- **robots**: an HTML page is not a security.txt. `/sitemap.xml` is checked.
+- **endpoints**: 401 logins (Tomcat Manager) and admin pages that redirect to a
+  login are reported.
+- **cms**: WordPress in a subfolder is scanned. An image hosted on another
+  WordPress is not a detection.
+- **api_fuzzer**: specs are found on sites that answer 200 to everything. A 401 is
+  not a high finding.
+- **http_inspect**: cookies set on redirects, CORS tested on the final page.
+- **screenshot**: title on http-only and self-signed sites, UTF-8 titles, the
+  ransomware feed's new domain field. URLhaus needs `URLHAUS_AUTH_KEY` now, and
+  the closed Clearbit logo service is gone.
+- **email_harvest**: finds addresses at the end of a sentence, HTML-encoded, or
+  hidden by Cloudflare. A new scan harvests again instead of reusing the old list.
+- **cloud_buckets**: a www. target tests acme-*, not www-*. Only a real listing
+  counts, and guessed names say so.
+- **js_secrets, content_intel**: real passwords like `P@ssw0rd1` and new GitHub
+  tokens are found. Firebase error codes, form labels, `icon@2x.png` and
+  `window.local` are not reported.
+- **wayback**: says when archive.org did not answer.
+- **CLI cards** for screenshot, favicon, buckets and emails (were cut JSON).
+
+**CLI, reports, dashboard**
+- Ctrl+C keeps the results so far, saves the report and exits at once.
+- Exports now hold API fuzzer results, leaked values from content intel, and
+  missing or weak SPF and DMARC.
+- CSV cells can no longer run as formulas in Excel. Saved scans are readable by
+  your user only.
+- Dashboard: a module's time budget starts when it starts, not while it waits in
+  line. Closing the tab does not lose the scan (see below).
+- A header value or User-Agent that HTTP cannot carry is refused up front.
+- When the KEV feed is down, it is asked once instead of once per module.
+
+
+**False positives in the vulnerability checks**
+
+Every check was read, tested on 17 trap sites and on 52 local targets (33
+vulnerable, 19 clean), with the old and the new engine side by side.
+
+| Findings, critical / high / medium / low / info | v3.0 | now |
+|---|---|---|
+| 19 clean targets | 14 / 39 / 78 / 20 / 18 | 0 / 7 / 41 / 13 / 18 |
+| 33 vulnerable targets | 51 / 87 / 160 / 44 / 36 | 46 / 105 / 88 / 83 / 76 |
+| 17 trap sites, above info | 1571 | 28 |
+
+The 7 highs left on clean targets are real (a `.git` folder, a debug console, CORS
+with credentials). Of the 28 on trap sites, 14 are "no X-Frame-Options", 12 come from
+a server that answers every path with a folder listing, 2 are wrong.
+
+- **287 rules were weaker than the nuclei template they came from**: "and" had
+  become "or", header checks and exclusions were lost. 357 rules are rebuilt from
+  the templates, and `gen_rules.py` now copies every matcher.
+- **A 200 answer is not a finding.** Each of the 141 exposure paths and the
+  endpoints module now need the content of the file or page.
+- **Installed is not vulnerable.** WordPress plugins, Jenkins, Grafana,
+  Confluence, Roundcube, Langflow, Tomcat, Ivanti and PHP on Windows are compared
+  with the patched version. Unknown or patched means an info line. "Log4Shell"
+  on every Java server is gone.
+- **Web shells** are recognised by their own page, not by a word in an article.
+- **Spring4Shell** was reported when `/shell.jsp` answered 200. It now compares how
+  the server treats a real and a made-up class loader property. Nothing is written.
+- **Distribution packages** (Ubuntu, Red Hat family): PHP and nginx numbers don't
+  change when they are patched, so those findings are info there.
+- **API severities** come from the answer. `/api/users` was "high" for its name.
+  Now passwords or tokens in the answer are high, several e-mail addresses medium.
+- A redirect to `https://$host` is no longer "Host header injection". CORS is high
+  only with credentials. A blocked path is listed only if its neighbours aren't
+  blocked too. One file gives one finding in the scanner, not three.
+- Removed: 10 ported rules that one request can't prove, 29 exposure paths that
+  are public on purpose, can't be proven or are covered elsewhere (`robots.txt`,
+  `sitemap.xml`, `/debug`, `/wp-login.php`), and a few duplicates. 657 rules
+  became 635, then 652 with the Spring `/management` paths.
+
+**Screenshots that work**
+- Without Playwright the card only held a thum.io link. Kumo now uses the browser
+  you already have (Chrome, Edge, Chromium, Brave, Firefox), then three online
+  services. On 52 labs: 49 pictures, 0 before. If all fail, the card says why.
+
+**Scans that survive the page**
+- The scan runs on the server. Close or reload the page and open it again: the same
+  scan is there with its results, still running or finished. A lost connection is
+  picked up where it stopped.
+- Modules no longer go on in the background after STOP or RESET.
+- A second scan started right after the first could hang forever: the scan stream
+  asked the browser to reuse its connection. Present since v3.0.
+- A finding shows as a popup, bottom right. Click it to open its card.
+
+**Subdomain sweep: a full scan per subdomain**
+- It was critical and high rules only. In the dashboard, with the sweep module on, a
+  navbar above the cards has a tab per live subdomain with its own cards. It can be
+  collapsed. In the CLI, `--sweep` prints a block per subdomain.
+
+**CLI**
+- New progress line: a spider that lives its life and a bar that goes to 100% and never
+  back. It always fits the terminal, so it no longer wraps and floods the screen.
+- `--bounty [platform]` and `b` on the home screen: newest bug bounty targets, pick
+  one to scan with its out of scope hosts excluded. `--version`.
+- A mistyped file name after `--exclude` is an error. It was read as a host name and
+  the scan ran without its exclusions.
+
+**Stop, Continue and Reset**
+- STOP holds the whole scan, subdomains included, and turns into CONTINUE, which goes
+  on from the same point. Results, report and JSON are there meanwhile.
+- RESET drops the scan and gives an empty page, ready for another domain.
+
+**Stopping and restarting, fixed**
+- Restarting the same domain after STOP woke up the stopped scan, and both hit the
+  target together. A stopped scan now stays stopped, whatever starts after it.
+- After a restart, a module could use the port scan of the stopped scan, and an old
+  rate limit could hold the new scan back.
+- STOP or reset pressed before the server had answered left a scan running unseen.
+- Enter with another domain while a scan runs did nothing. It now says what to press.
+- A module over its time limit kept sending requests after the scan had ended.
+
+**Breach intel in four steps**
+- Hudson Rock, ProjectDiscovery, ProxyNova COMB, then every company email one by one.
+  Same colours and badges as v3.0, without the parts that repeated each other.
+- ProxyNova failing used to read "No COMB entries found". It is now asked twice, and the
+  card says why it failed.
+- Each email is looked up on ProjectDiscovery: leaks, last date, sites, masked passwords.
+- Each email is checked for known breaches on XposedOrNot (no key). It used to say
+  "clean" for an address that was only missing from the infostealer data.
+- `HIBP_API_KEY` checks every address (it was 10). Without a key, one click opens it.
+- The same login page with and without its last slash is counted once.
+
+**Shodan**
+- The dashboard showed 12 CVEs per IP and hid the others without saying so. They are
+  all there now, the known exploited ones first.
+
+**Windows**
+- Output sent to a file or a pipe (`> out.txt`) crashed before the scan started.
+- Ctrl+C did nothing until every module had finished. It stops at once.
+- The classic console showed colour codes as text. Kumo now turns them on, and goes
+  without colours where that is not possible.
+- `-l`, `--exclude` and `--headers-file` read the UTF-16 files PowerShell writes.
+
+**Sensitive paths**
+- `/management/prometheus`, `/actuator/prometheus` and 15 more Spring Boot and
+  JHipster paths under `/management`, each with proof from its content.
+
+**Technology, favicon, certificates**
+- `whatweb` reads the page's scripts and stylesheets, the server's error page, title,
+  cookies, meta tags and headers. On 29 labs: 98 technologies, 61 in v3.0. An
+  `XSRF-TOKEN` cookie alone is no longer Laravel (Angular and Spring use it too).
+- `whatweb`: 42 products recognised by their own page (Jenkins, Grafana, Jupyter,
+  GLPI, Keycloak, MediaWiki...), plus Angular, SvelteKit, Drupal 7 and newer. A link
+  to another site's `.php` is no longer proof of PHP.
+- `favicon`: 714 known icons (nuclei-templates, MIT). Works on http-only sites.
+- `ssl`: every problem of a certificate is listed, not only the first one. Weak RSA
+  keys and SHA-1 signatures are new.
+
+**Bug Bounty panel in the dashboard**
+- The 10 newest targets on HackerOne, Bugcrowd, Intigriti and YesWeHack, all
+  together or per platform, one host per program first. One click starts a scan,
+  and the program's out of scope hosts below the target are not contacted.
+- What is new comes from comparing bounty-targets-data with its older versions, and
+  the time from bbscope.com. A program that was hidden and came back is not new.
+
+**JavaScript analysis (`js_secrets`, `content_intel`) rewritten**
+- One collector for both modules, the API module and the bucket check. New: lazy
+  webpack chunks (their names are built at run time), relative imports, service
+  workers, source maps that the bundle no longer mentions, and whole files (only
+  the first 800 KB were read).
+- Keys written as JSON (`{"apiKey":"..."}`) were never found. They are now.
+- 123 key types instead of 60. On the key formats that gitleaks lists: 175 of 221
+  recognised, 68 before.
+- JWTs are decoded. Two different JWTs with the same header counted as one.
+- `content_intel` finds 50 of Juice Shop's 70 API routes, 0 before, and no longer
+  reports version numbers as IP addresses, library authors as e-mail addresses or
+  code like `e.internal` as a host.
+- Keys that are public by design (Google Maps, Sentry, Supabase anon) are listed
+  but not counted as secrets.
+
+**Found now, missed before**
+- Identical copies (`.env`, `.env.backup`) were all dropped as "the same page".
+  The same went for SQL dumps, SQLite files and folder listings.
+- Routes in a published API spec are read (GET only, names that sound like a
+  change are skipped).
+- Listings of `/ftp/`, `/backup/`, `/logs/`, `/support/logs/`, `/uploads/`, `/files/`.
+- Real WSO shells, whose page doesn't contain the words the old rule looked for.
+- A server that ignores HTTPS cost a full timeout per request. It is noticed once
+  now: 287 seconds became 20 on such a host.
+- Control panels work on a target with a port.
+
+
 ## v3.0, part 2: one rule engine, a shared cache, deeper subdomains, real labs
 
 **One rule engine (#25).** The exposure list (145 paths), the CVE templates and

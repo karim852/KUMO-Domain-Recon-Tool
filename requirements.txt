@@ -7,4 +7,4 @@ dnspython>=2.4
 # Optional, each used by a single module and skipped cleanly when absent
 # brotli          # decode brotli-compressed responses (http_inspect)
 # zstandard       # decode zstd-compressed responses (http_inspect)
-# playwright      # real-browser screenshots (screenshot); then: playwright install chromium
+# playwright      # screenshots with custom headers; without it Kumo uses the Chrome, Edge or Firefox you have

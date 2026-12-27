@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """
-Kumo v1.0 — Core Recon Engine
+Kumo — Core Recon Engine
 All scanning modules, separated from CLI/Web presentation.
 """
+
+VERSION = "3.1"
 
 import os
 import socket
 import ssl
 import threading
+from html import unescape as html_unescape
 import concurrent.futures
+import contextvars
+import itertools
 import re
 import ipaddress
 import json
+import time
 from datetime import datetime
 from urllib.parse import quote, urlsplit
 
@@ -37,7 +43,7 @@ except ImportError:
 KEV_FEED_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 EPSS_API_URL = "https://api.first.org/data/v1/epss"
 _CVE_RE = re.compile(r'^CVE-\d{4}-\d{4,}$', re.I)
-_KEV_MEM = {"t": 0, "data": None}
+_KEV_MEM = {"t": 0, "data": None, "failed": 0}
 _EPSS_MEM = {}
 _ENRICH_LOCK = threading.Lock()
 
@@ -48,24 +54,35 @@ def _kev_catalog():
     with _ENRICH_LOCK:
         if _KEV_MEM["data"] is not None and _t.time() - _KEV_MEM["t"] < 3600:
             return _KEV_MEM["data"]
+        # The feed was down a moment ago: do not make every module wait for the
+        # same 20 second timeout again.
+        if _t.time() - _KEV_MEM["failed"] < 600:
+            return _KEV_MEM["data"] or {}
         cache = os.path.join(os.path.expanduser("~"), ".kumo", "cache", "kev.json")
         raw = None
         try:
             if os.path.exists(cache) and _t.time() - os.path.getmtime(cache) < 86400:
-                with open(cache) as fh:
+                with open(cache, encoding="utf-8") as fh:
                     raw = json.load(fh)
         except Exception:
             raw = None
         if raw is None:
-            r = req(KEV_FEED_URL, timeout=20)
+            r = _outside_scan(lambda: req(KEV_FEED_URL, timeout=20))
             if r is not None:
                 try:
                     raw = r.json()
                     os.makedirs(os.path.dirname(cache), exist_ok=True)
-                    with open(cache, "w") as fh:
+                    with open(cache, "w", encoding="utf-8") as fh:
                         json.dump(raw, fh)
                 except Exception:
                     raw = None
+        if raw is None:
+            _KEV_MEM["failed"] = _t.time()
+            try:
+                with open(cache, encoding="utf-8") as fh:      # an old copy beats no copy
+                    raw = json.load(fh)
+            except Exception:
+                raw = None
         data = {}
         for v in (raw or {}).get("vulnerabilities", []) or []:
             cid = (v.get("cveID") or "").upper()
@@ -75,6 +92,308 @@ def _kev_catalog():
                              "name": v.get("vulnerabilityName")}
         _KEV_MEM.update({"t": _t.time(), "data": data if raw is not None else None})
         return data
+
+
+
+# ═══════════════════════════════════════════════════════════════
+# BUG BOUNTY: the newest targets on the public programs
+# ═══════════════════════════════════════════════════════════════
+# arkadiyt/bounty-targets-data (MIT) saves the public scopes of HackerOne,
+# Bugcrowd, Intigriti and YesWeHack every 30 minutes, without dates. A target's
+# age comes from comparing today's list with older versions of the same file.
+BOUNTY_REPO = "arkadiyt/bounty-targets-data"
+BOUNTY_PLATFORMS = ("hackerone", "bugcrowd", "intigriti", "yeswehack")
+_BOUNTY_DAYS = (0.5, 1, 2, 3, 4, 5, 7, 10, 14, 30, 60, 120)
+# (time, commit): versions known at release. The ones GitHub's API gives later are
+# kept on disk, so a day without the API (60 calls an hour per IP) loses little.
+_BOUNTY_POINTS = [(1798347906, "f49e9f5f90b8f2c441637184be98c7b880087802"),
+                  (1798304729, "578d1bccb5bb02e38e5630ada892c8d6e222d32f"),
+                  (1798218333, "36f70335a4588801ff2cb91d7256c4f751494b05"),
+                  (1798131951, "94f9cff386c3ec4492a9cf124b2daddcafd8d86b"),
+                  (1798045671, "bd355d61e120eb4342f4e770ad85de6a9a86b842"),
+                  (1797957425, "4db963be12e3e34103b08b2f1b586c6b7c2d5427"),
+                  (1797786324, "1f9070c29f02a9d17297e52d28bbf5beb32219f5"),
+                  (1797525610, "aeef87bd830164966e861515dcc7476687fc471f"),
+                  (1797181491, "c0b93c0fd371878443b422bd125dd7d32f8302af"),
+                  (1795799154, "2e4874784a82aa9204ab26affcd9b3de44e1e407"),
+                  (1794071091, "6cebea986075e987132ed6b99d751315df52439e")]
+# bbscope.com logs scope changes with their time, which the list above does not have
+_BBSCOPE = "https://bbscope.com/api/v1/updates"
+_BBSCOPE_PLATFORMS = {"h1": "hackerone", "bc": "bugcrowd", "ywh": "yeswehack", "it": "intigriti"}
+_BOUNTY_HOST = re.compile(r"(?:\*\.)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59}))")
+# With a path, the target is an app page or a repository on these sites, never the site
+_BOUNTY_SHARED = ("github.com", "gitlab.com", "bitbucket.org", "play.google.com", "apps.apple.com", "itunes.apple.com",
+                  "chrome.google.com", "chromewebstore.google.com", "addons.mozilla.org", "npmjs.com", "pypi.org",
+                  "hub.docker.com", "apps.microsoft.com", "www.microsoft.com", "wordpress.org", "marketplace.visualstudio.com", "docs.google.com",
+                  "drive.google.com", "galaxystore.samsung.com", "appgallery.huawei.com", "testflight.apple.com", "etherscan.io", "youtube.com",
+                  "linkedin.com", "facebook.com", "twitter.com", "x.com", "instagram.com", "medium.com")
+_BOUNTY_NOT_WEB = re.compile(r"(?i)android|ios\b|apple|google_play|apk|source|download|hardware|contract|device|iot|model|ip_?range|cidr")
+_BOUNTY_LOCK = threading.Lock()
+_BOUNTY_MEM = {"t": 0, "data": None, "failed": 0}
+
+
+def _bounty_host(text):
+    """'https://*.shop.example.com/login' -> 'shop.example.com'. None if it isn't a plain host name."""
+    t = re.sub(r"^[a-z][a-z0-9+.-]*://", "", str(text or "").strip().lower())
+    m = _BOUNTY_HOST.fullmatch(re.split(r"[/?#:]", t, maxsplit=1)[0].rstrip("."))
+    return m.group(1) if m else None
+
+
+def _bounty_raw(ref, name):
+    r = req(f"https://raw.githubusercontent.com/{BOUNTY_REPO}/{ref}/data/{name}", timeout=40)
+    return r if r is not None and r.status_code == 200 else None
+
+
+def _bounty_hosts(ref):
+    """Every host in one saved version of the list, or None."""
+    out = set()
+    for name in ("domains.txt", "wildcards.txt"):
+        r = _bounty_raw(ref, name)
+        if r is None:
+            return None
+        out.update(h for h in map(_bounty_host, r.content.decode("utf-8", "replace").splitlines()) if h)
+    return out
+
+
+def _bounty_points(now):
+    """[(time, commit)] of older versions of the list, newest first, and whether they are recent."""
+    from datetime import datetime, timezone
+    store = os.path.join(os.path.expanduser("~"), ".kumo", "cache", "bounty_points.json")
+    known = dict(_BOUNTY_POINTS)
+    try:
+        with open(store, encoding="utf-8") as fh:
+            known.update({int(t): str(c) for t, c in json.load(fh) if re.fullmatch(r"[0-9a-f]{40}", str(c))})
+    except Exception:
+        pass
+    blocked = threading.Event()
+
+    def one(days):
+        """The version of about that many days ago: a known one if it is close enough, else GitHub's API."""
+        want = now - days * 86400
+        near = [t for t in known if abs(t - want) <= days * 86400 * 0.12]
+        if near:
+            t = min(near, key=lambda x: abs(x - want))
+            return t, known[t]
+        if blocked.is_set():
+            return None
+        until = datetime.fromtimestamp(want, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        r = req(f"https://api.github.com/repos/{BOUNTY_REPO}/commits?per_page=1&until={until}", timeout=15)
+        try:
+            c = r.json()[0]
+            when = datetime.strptime(c["commit"]["committer"]["date"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            return int(when.timestamp()), c["sha"]
+        except Exception:
+            blocked.set()                   # out of calls: don't ask for the others
+            return None
+    got = {p for p in (one(d) for d in _BOUNTY_DAYS) if p}
+    if blocked.is_set():
+        got.update(sorted((p for p in known.items() if p[0] < now - 3600), reverse=True)[:12])
+    try:
+        keep = {t: c for t, c in {**known, **dict(got)}.items() if t > now - 200 * 86400}
+        os.makedirs(os.path.dirname(store), exist_ok=True)
+        with open(store, "w", encoding="utf-8") as fh:
+            json.dump(sorted(keep.items())[-120:], fh)
+    except Exception:
+        pass
+    points = sorted(got, reverse=True)
+    return points, bool(points) and now - points[0][0] < 1.6 * 86400
+
+
+def _bounty_dates():
+    """{(platform, host): [(time, "added"/"removed", program url, wildcard)]} from bbscope, in scope hosts only."""
+    from datetime import datetime, timezone
+    out = {}
+
+    def one(code):
+        rows = []
+        for page in (1, 2, 3):
+            r = req(f"{_BBSCOPE}?since=30d&platform={code}&per_page=250&page={page}", timeout=20,
+                    headers={"User-Agent": "Kumo-Domain-Recon (https://github.com/karim852/KUMO-Domain-Recon-Tool)"})
+            try:
+                d = r.json()
+                rows += [x for x in d.get("updates") or [] if isinstance(x, dict)]
+                if page >= int(d.get("total_pages") or 0):
+                    break
+            except Exception:
+                break
+        return code, rows
+    with concurrent.futures.ThreadPoolExecutor(4) as ex:
+        for code, rows in ex.map(one, _BBSCOPE_PLATFORMS):
+            for x in rows:
+                kind = {"asset_added": "added", "asset_removed": "removed"}.get(x.get("type"))
+                target = str(x.get("target") or "").split(" ")[0]        # "*.cs2.club (product mirror)"
+                host = _bounty_host(target) if kind and x.get("scope_type") == "in" else None
+                if not host or _BOUNTY_NOT_WEB.search(str(x.get("category") or "")):
+                    continue
+                path = re.sub(r"^[a-z][a-z0-9+.-]*://", "", target.lower()).partition("/")[2]
+                if path and any(host == y or host.endswith("." + y) for y in _BOUNTY_SHARED):
+                    continue
+                try:
+                    when = datetime.strptime(x["timestamp"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+                except Exception:
+                    continue
+                url = str(x.get("program_url") or "")
+                out.setdefault((_BBSCOPE_PLATFORMS[code], host), []).append(
+                    (int(when), kind, url if url.startswith("https://") else "", str(x.get("category") or "").upper() == "WILDCARD" or target.startswith("*.")))
+    return out
+
+
+def _bounty_programs(platform, raw):
+    """One platform's file as [{program, url, hosts, wild, out}], open programs only."""
+    out = []
+    for p in raw if isinstance(raw, list) else []:
+        if (p.get("submission_state") or "open") != "open" or (p.get("status") or "open") != "open" \
+                or p.get("disabled") or p.get("public") is False:
+            continue
+        targets = p.get("targets") or {}
+
+        def names(t):
+            return [x for k in ("asset_identifier", "target", "uri", "endpoint")
+                    for x in re.split(r"[\s,;]+", str(t.get(k) or "")) if x]
+        banned = {h for t in targets.get("out_of_scope") or [] for h in map(_bounty_host, names(t)) if h}
+        hosts, wild = set(), set()
+        for t in targets.get("in_scope") or []:
+            if t.get("eligible_for_submission") is False or "out of scope" in str(t.get("impact") or "").lower() \
+                    or _BOUNTY_NOT_WEB.search(str(t.get("asset_type") or t.get("type") or "")):
+                continue
+            for n in names(t):
+                h = _bounty_host(n)
+                path = re.sub(r"^[a-z][a-z0-9+.-]*://", "", n.lower()).partition("/")[2]
+                if h and h not in banned and not (path and any(h == s or h.endswith("." + s) for s in _BOUNTY_SHARED)):
+                    hosts.add(h)
+                    if "*." in n:
+                        wild.add(h)
+        url = p.get("url") or (f"https://yeswehack.com/programs/{p['id']}" if platform == "yeswehack" and p.get("id") else "")
+        out.append({"program": str(p.get("name") or "").strip(), "hosts": hosts, "wild": wild, "out": banned,
+                    "url": url if url.startswith("https://") else ""})
+    return out
+
+
+def _bounty_build(limit=10):
+    now = time.time()
+    points, recent = _bounty_points(now)
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        dates = ex.submit(_bounty_dates)
+        current = ex.submit(_bounty_hosts, "main")
+        files = {p: ex.submit(_bounty_raw, "main", f"{p}_data.json") for p in BOUNTY_PLATFORMS}
+        older = [(t, h) for t, h in zip([t for t, _ in points], ex.map(lambda x: _bounty_hosts(x[1]), points)) if h]
+        current = current.result()
+        files = {p: f.result() for p, f in files.items()}
+        try:
+            dates = dates.result()
+        except Exception:
+            dates = {}
+    if not current or not older:
+        return None
+    ever = set().union(*(h for _, h in older))
+
+    def born(platform, host):
+        """(time, exact) at which host joined the scope; None if the oldest version already has it."""
+        have = [i for i, (_, hosts) in enumerate(older) if host in hosts]
+        i = max(have) + 1 if have else 0          # first version without it, going back
+        if i >= len(older):
+            return None
+        after, before = older[i][0], (older[i - 1][0] if i else now)
+        exact = [t for t, kind, _u, _w in dates.get((platform, host), ()) if kind == "added" and after - 21600 <= t <= before + 86400]
+        return (min(exact), True) if exact else ((after + before) / 2, False)
+
+    def oldest_possible(host):
+        have = [i for i, (_, hosts) in enumerate(older) if host in hosts]
+        return older[max(have) + 1 if have else 0][0]
+
+    platforms = {}
+    for p in BOUNTY_PLATFORMS:
+        try:
+            programs = _bounty_programs(p, files[p].json())
+        except Exception:
+            continue
+        by_url = {g["url"].rstrip("/").lower(): g for g in programs if g["url"]}
+        for (plat, h), log in dates.items():
+            # added in the last day and not in the 30 minute list yet
+            last = max(log)
+            if plat != p or last[1] != "added" or last[0] < now - 86400 or h in current or h in ever:
+                continue
+            g = by_url.get(last[2].rstrip("/").lower())
+            if g is None:
+                name = last[2].rstrip("/").rsplit("/", 1)[-1].replace("-", " ").title()
+                g = {"program": name, "url": last[2], "hosts": set(), "wild": set(), "out": set()}
+                programs.append(g)
+                by_url[last[2].rstrip("/").lower()] = g
+            if h not in g["out"]:
+                g["hosts"].add(h)
+                if last[3]:
+                    g["wild"].add(h)
+        # Newest host of each program first: one company adding 1,800 hosts must
+        # not fill the list. The remaining places go to their other new hosts.
+        first, more = [], []
+        for g in programs:
+            new = []
+            for h in g["hosts"]:
+                b = born(p, h) if h in current else (max(dates[(p, h)])[0], True) if h not in ever and (p, h) in dates else None
+                if b:
+                    new.append((-b[0], len(h), h, b[1]))
+            new.sort()
+            for i, (t, _, h, exact) in enumerate(new[:limit]):
+                (more if i else first).append({
+                    "domain": h, "platform": p, "program": g["program"], "url": g["url"], "added": int(-t), "exact": exact,
+                    "days": round((now - (-t if exact else oldest_possible(h))) / 86400, 1),
+                    "wildcard": h in g["wild"], "lead": i == 0, "more": len(new) - 1 if i == 0 else 0,
+                    "exclude": sorted(x for x in g["out"] if x.endswith("." + h))})
+        rows, seen = [], set()
+        for row in sorted(first, key=lambda x: -x["added"]) + sorted(more, key=lambda x: -x["added"]):
+            if row["domain"] not in seen and len(rows) < limit:
+                seen.add(row["domain"])
+                rows.append(row)
+        platforms[p] = sorted(rows, key=lambda x: -x["added"])
+    if not platforms:
+        return None
+    latest, seen = [], set()
+    for r in sorted((r for rows in platforms.values() for r in rows), key=lambda x: (not x["lead"], -x["added"])):
+        if r["domain"] not in seen and len(latest) < limit:
+            seen.add(r["domain"])
+            latest.append(r)
+    latest.sort(key=lambda x: -x["added"])
+    return {"updated": int(now), "v": 2, "exact": recent, "dated": bool(dates), "window_days": round((now - older[-1][0]) / 86400),
+            "latest": latest, "platforms": platforms, "source": f"https://github.com/{BOUNTY_REPO}"}
+
+
+def bounty_targets(refresh=False):
+    """The newest in-scope hosts of the public bug bounty programs, kept on disk for an hour."""
+    import time as _t
+    with _BOUNTY_LOCK:
+        cache = os.path.join(os.path.expanduser("~"), ".kumo", "cache", "bounty.json")
+        data = _BOUNTY_MEM["data"]
+        if data is None:
+            try:
+                with open(cache, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                data["updated"], data["latest"], data["platforms"]
+                if data.get("v") != 2:          # written by an older Kumo
+                    data = None
+            except Exception:
+                data = None
+        age = _t.time() - data["updated"] if data else None
+        # the source changes every 30 minutes, so a refresh sooner than 5 is pointless
+        if data and age < (300 if refresh else 3600):
+            _BOUNTY_MEM["data"] = data
+            return data
+        if not refresh and _t.time() - _BOUNTY_MEM["failed"] < 300:
+            return dict(data, stale=True) if data else {"error": "The bug bounty list could not be downloaded from GitHub."}
+        try:
+            new = _bounty_build()
+        except Exception:
+            new = None
+        if new is None:
+            _BOUNTY_MEM["failed"] = _t.time()
+            return dict(data, stale=True) if data else {"error": "The bug bounty list could not be downloaded from GitHub."}
+        _BOUNTY_MEM.update({"data": new, "failed": 0})
+        try:
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            with open(cache, "w", encoding="utf-8") as fh:
+                json.dump(new, fh)
+        except Exception:
+            pass
+        return new
 
 
 def _epss_scores(cves):
@@ -89,7 +408,9 @@ def _epss_scores(cves):
                 for row in (r.json() or {}).get("data", []) or []:
                     got[row["cve"].upper()] = (float(row.get("epss", 0)), float(row.get("percentile", 0)))
             except Exception:
-                pass
+                continue      # a failed lookup is not "no score": ask again next time
+        else:
+            continue
         for c in batch:
             _EPSS_MEM[c] = got.get(c)
     return {c.upper(): _EPSS_MEM.get(c.upper()) for c in cves}
@@ -98,6 +419,8 @@ def _epss_scores(cves):
 def _collect_cves(obj, out):
     """Every CVE id in a module result: finding 'cve' fields and cve/vuln lists."""
     if isinstance(obj, dict):
+        if isinstance(obj.get("id"), str) and _CVE_RE.match(obj["id"]):
+            out.add(obj["id"].upper())           # Shodan rows: {"id": "CVE-...", "cvss": ...}
         for k, v in obj.items():
             if k in ("cve", "cve_id") and isinstance(v, str) and _CVE_RE.match(v):
                 out.add(v.upper())
@@ -105,6 +428,8 @@ def _collect_cves(obj, out):
                 for x in v:
                     if isinstance(x, str) and _CVE_RE.match(x):
                         out.add(x.upper())
+                    else:
+                        _collect_cves(x, out)
             else:
                 _collect_cves(v, out)
     elif isinstance(obj, list):
@@ -153,8 +478,13 @@ def enrich_result(result):
                 i = intel[c.upper()]
                 obj.update({"kev": i["kev"], "kev_ransomware": i["kev_ransomware"],
                             "epss": i["epss"], "epss_percentile": i["epss_percentile"]})
-                if i["kev"] and _SEV_ORDER.get(obj.get("severity", "info"), 9) > 1:
+                if i["kev"] and "severity" in obj and _SEV_ORDER.get(obj.get("severity", "info"), 9) > 1:
                     obj["severity"] = "high"
+            elif isinstance(obj.get("id"), str) and obj["id"].upper() in intel and "cvss" in obj:
+                i = intel[obj["id"].upper()]
+                obj["kev"] = bool(obj.get("kev") or i["kev"])
+                if i["epss"] is not None:
+                    obj["epss"] = i["epss"]
             for v in obj.values():
                 _walk(v)
         elif isinstance(obj, list):
@@ -235,6 +565,15 @@ _HTTP_PROFILES = {}
 _HTTP_PROFILES_LOCK = threading.Lock()
 
 
+def _check_header_text(name, value):
+    """Header text goes out as latin-1. Anything else (an emoji, a curly quote)
+    made every single request fail, and the scan looked like a dead site."""
+    try:
+        value.encode("latin-1")
+    except UnicodeEncodeError as e:
+        raise ValueError(f"Invalid {name}: {value[e.start]!r} cannot be sent in an HTTP header")
+
+
 def resolve_user_agent(value):
     if not value:
         return None
@@ -244,6 +583,7 @@ def resolve_user_agent(value):
     if "\r" in value or "\n" in value or "\x00" in value:
         # a raw socket probe writes this straight into a request line
         raise ValueError("Invalid User-Agent (control characters)")
+    _check_header_text("User-Agent", value)
     key = value.lower()
     if key == "random":
         return "random"
@@ -275,6 +615,7 @@ def parse_headers(raw):
             raise ValueError(f"Invalid header name: {name!r}")
         if "\r" in value or "\n" in value:
             raise ValueError(f"Invalid header value for {name}")
+        _check_header_text(name, value)
         headers[name] = value
     return headers
 
@@ -317,10 +658,37 @@ _NET_LOCK = threading.Lock()
 SCOPE_EXCLUDE = set()
 
 
+_SCOPE_USES = {}
+
+
+def scope_exclude(domain, hosts):
+    """
+    Put hosts below domain out of scope for one scan. Returns a token for
+    scope_release(). Only names below the target: the list is shared by all
+    running scans, and one scan must not block another one's target.
+    """
+    names = {h for h in (clean_domain(x) for x in hosts) if h and h.endswith("." + domain)}
+    with _NET_LOCK:
+        for h in names:
+            if h not in SCOPE_EXCLUDE or h in _SCOPE_USES:      # not one given with --exclude
+                _SCOPE_USES[h] = _SCOPE_USES.get(h, 0) + 1
+                SCOPE_EXCLUDE.add(h)
+        return [h for h in names if h in _SCOPE_USES]
+
+
+def scope_release(token):
+    with _NET_LOCK:
+        for h in token:
+            _SCOPE_USES[h] = _SCOPE_USES.get(h, 1) - 1
+            if _SCOPE_USES[h] <= 0:
+                _SCOPE_USES.pop(h)
+                SCOPE_EXCLUDE.discard(h)
+
+
 def _excluded(host):
     """True if host (or a parent of it) is on the out-of-scope list."""
     h = (host or "").lower().rstrip(".")
-    return any(h == x or h.endswith("." + x) for x in SCOPE_EXCLUDE)
+    return any(h == x or h.endswith("." + x) for x in tuple(SCOPE_EXCLUDE))
 
 
 def _positive(v):
@@ -340,7 +708,10 @@ def set_network_options(domain, proxy=None, rate=None, timeout=None):
         t = _NET["targets"].setdefault(d, {"refs": 0, "stack": [], "last": 0.0})
         t["refs"] += 1
         tok = (d, next(_NET_SEQ))
-        t["stack"].append((tok, {"proxy": proxy or None, "rate": _positive(rate), "timeout": _positive(timeout)}))
+        if all(o["scan"] and o["scan"].stopped for _tok, o in t["stack"]):
+            t["last"] = 0.0           # the turns a stopped scan had reserved are free again
+        t["stack"].append((tok, {"proxy": proxy or None, "rate": _positive(rate), "timeout": _positive(timeout),
+                                 "scan": _SCAN.get()}))
         _NET["scope"].add(d)
         _net_mirror()
     return tok
@@ -376,13 +747,204 @@ def _net_target(host):
     host = (host or "").lower().rstrip(".")
     best = None
     for d in _NET["targets"]:
-        if (host == d or host.endswith("." + d)) and (best is None or len(d) > len(best)):
+        if _covers(d, host) and (best is None or len(d) > len(best)):
             best = d
     return best
 
 
 def _in_scope(host):
     return _net_target(host) is not None
+
+
+class OutOfScope(requests.exceptions.ConnectionError if HAS_REQUESTS else Exception):
+    """A request to a host on the --exclude list. Raised before anything is sent."""
+
+
+# ── Stop and pause ───────────────────────────────────────────────────
+# A module cannot be killed or frozen from outside. Every thread of a scan
+# carries the ScanControl of its scan instead (threads of a _Pool inherit it),
+# and passes its gate before each request. So a stopped scan ends by itself, a
+# paused one waits, and neither can touch another scan, not even a new one of
+# the same domain. Without a control (CLI, scripts) nothing here applies.
+_SCAN = contextvars.ContextVar("kumo_scan", default=None)
+_SCAN_IDS = itertools.count(1)
+
+
+class ScanControl:
+    """Stop and pause for one scan. A child (a subdomain's scan) has its own stop
+    and shares the pause and the clock of its parent."""
+
+    def __init__(self, stop_event=None, parent=None):
+        self.stop_event = stop_event or threading.Event()
+        self.root = parent.root if parent else self
+        self.uid = next(_SCAN_IDS)
+        if not parent:
+            self._cond = threading.Condition()
+            self._paused_at, self._paused_total = None, 0.0
+
+    @property
+    def stopped(self):
+        return self.stop_event.is_set()
+
+    @property
+    def paused(self):
+        return self.root._paused_at is not None
+
+    def pause(self):
+        with self.root._cond:
+            if self.root._paused_at is None:
+                self.root._paused_at = time.time()
+
+    def resume(self):
+        with self.root._cond:
+            if self.root._paused_at is not None:
+                self.root._paused_total += time.time() - self.root._paused_at
+                self.root._paused_at = None
+            self.root._cond.notify_all()
+
+    def clock(self):
+        """Seconds, without the time spent in pause. For budgets and durations."""
+        with self.root._cond:
+            return (self.root._paused_at or time.time()) - self.root._paused_total
+
+    def gate(self):
+        """Wait while the scan is paused. True if it had to. Raises once it is stopped."""
+        waited = False
+        while not self.stopped and self.paused:
+            waited = True
+            with self.root._cond:
+                if self.root._paused_at is not None:
+                    self.root._cond.wait(0.5)
+        if self.stopped:
+            raise OutOfScope("the scan was stopped")
+        return waited
+
+
+def set_scan(control):
+    """Make control (or None) the scan of the current thread."""
+    _SCAN.set(control)
+
+
+def _gate():
+    scan = _SCAN.get()
+    return scan.gate() if scan else False
+
+
+def _scan_stopped():
+    scan = _SCAN.get()
+    return bool(scan and scan.stopped)
+
+
+def _scan_uid():
+    scan = _SCAN.get()
+    return scan.uid if scan else None
+
+
+def _now():
+    scan = _SCAN.get()
+    return scan.clock() if scan else time.time()
+
+
+def _nap(seconds):
+    """time.sleep that ends with the scan."""
+    scan = _SCAN.get()
+    if not scan:
+        time.sleep(seconds)
+    elif scan.stop_event.wait(seconds):
+        raise OutOfScope("the scan was stopped")
+
+
+def _wait_event(event, timeout):
+    """event.wait that does not count a pause and ends with the scan."""
+    scan = _SCAN.get()
+    if not scan:
+        return event.wait(timeout)
+    end = scan.clock() + timeout
+    while not event.wait(0.5):
+        if scan.stopped:
+            raise OutOfScope("the scan was stopped")
+        if scan.clock() >= end:
+            return False
+    return True
+
+
+def wait_result(future, timeout):
+    """future.result that does not count a pause and ends with the scan."""
+    done = threading.Event()
+    future.add_done_callback(lambda _f: done.set())
+    if not _wait_event(done, timeout):
+        raise concurrent.futures.TimeoutError()
+    return future.result()
+
+
+class _Pool(concurrent.futures.ThreadPoolExecutor):
+    """A thread pool whose threads belong to the scan of the thread that fills it."""
+
+    def submit(self, fn, *args, **kwargs):
+        return super().submit(contextvars.copy_context().run, fn, *args, **kwargs)
+
+
+def _outside_scan(fn):
+    """Run fn as no scan's work: a download all scans share must not fail or
+    hang because the one that started it was stopped or paused."""
+    ctx = contextvars.copy_context()
+    ctx.run(_SCAN.set, None)
+    return ctx.run(fn)
+
+
+def _getaddrinfo(*args, **kwargs):
+    _gate()
+    return socket.getaddrinfo(*args, **kwargs)
+
+
+def _create_connection(*args, **kwargs):
+    _gate()
+    return socket.create_connection(*args, **kwargs)
+
+
+def _run_tool(cmd, timeout, **kwargs):
+    """subprocess.run for an outside tool, ended with the scan."""
+    import subprocess
+    _gate()
+    scan = _SCAN.get()
+    if not scan:
+        return subprocess.run(cmd, timeout=timeout, **kwargs)
+    if kwargs.pop("capture_output", False):
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    end = time.time() + timeout
+    with subprocess.Popen(cmd, **kwargs) as p:
+        while True:
+            try:
+                out, err = p.communicate(timeout=0.4)
+                return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                if scan.stopped or time.time() > end:
+                    p.kill()
+                    p.wait()
+                    if scan.stopped:
+                        raise OutOfScope("the scan was stopped")
+                    raise
+
+
+def _check_scope(url):
+    if _scan_stopped():
+        raise OutOfScope("the scan was stopped")
+    if not SCOPE_EXCLUDE:
+        return
+    try:
+        host = urlsplit(str(url)).hostname
+    except ValueError:
+        return
+    if _excluded(host):
+        raise OutOfScope(f"{host} is excluded from the scope")
+
+
+def _ready(url, kwargs):
+    """Return when this request may go out: scan not paused, target's rate respected."""
+    _gate()
+    _apply_network_options(url, kwargs)
+    while _gate():                       # paused meanwhile: take a new place in the line
+        _apply_network_options(url, kwargs)
 
 
 def _apply_network_options(url, kwargs):
@@ -411,7 +973,7 @@ def _apply_network_options(url, kwargs):
     if opts["timeout"]:
         kwargs["timeout"] = opts["timeout"]
     if wait > 0:
-        _t.sleep(wait)
+        _nap(wait)
 
 
 def http_profile(host):
@@ -420,7 +982,7 @@ def http_profile(host):
     host = host.lower().rstrip(".")
     with _HTTP_PROFILES_LOCK:
         for domain, stack in _HTTP_PROFILES.items():
-            if stack and (host == domain or host.endswith("." + domain)):
+            if stack and _covers(domain, host):
                 return stack[-1][1]
     return None
 
@@ -473,16 +1035,23 @@ _HCACHE_SKIP_HEADERS = {"accept", "accept-encoding", "accept-language", "connect
 _BROWSER_UA_RE = re.compile(r"^Mozilla/5\.0 \((?:Windows|Macintosh|X11|Linux|iPhone|iPad)", re.I)
 
 
+def _scan_group():
+    """The scan family of this thread: a main target and its subdomains share one."""
+    scan = _SCAN.get()
+    return scan.root.uid if scan else None
+
+
 def http_cache_begin(domain):
     """Start sharing responses for a scan of `domain`. Returns the token for http_cache_end."""
-    d = (domain or "").lower()
+    token = ((domain or "").lower(), _scan_group())
     with _HCACHE_LOCK:
-        entry = _HCACHE.get(d)
+        entry = _HCACHE.get(token)
         if entry:
             entry["refs"] += 1
         else:
-            _HCACHE[d] = {"refs": 1, "store": {}, "inflight": {}, "hits": 0, "misses": 0, "shared": 0}
-    return d
+            _HCACHE[token] = {"refs": 1, "store": {}, "inflight": {}, "hits": 0, "misses": 0, "shared": 0,
+                              "scan": _SCAN.get()}
+    return token
 
 
 def http_cache_end(token):
@@ -497,17 +1066,16 @@ def http_cache_end(token):
 def http_cache_stats(domain):
     """{hits, misses, shared, entries} for a running scan, or None."""
     with _HCACHE_LOCK:
-        e = _HCACHE.get((domain or "").lower())
+        e = _HCACHE.get(((domain or "").lower(), _scan_group()))
         return None if not e else {"hits": e["hits"], "misses": e["misses"],
                                    "shared": e["shared"], "entries": len(e["store"])}
 
 
 def _hcache_scope(host):
-    host = (host or "").lower().rstrip(".")
-    for d in list(_HCACHE):
-        dh = d.split(":")[0]
-        if host == dh or host.endswith("." + dh):
-            return _HCACHE.get(d)
+    host, group = (host or "").lower().rstrip("."), _scan_group()
+    for (d, g), entry in list(_HCACHE.items()):
+        if g == group and _covers(d, host):
+            return entry
     return None
 
 
@@ -551,7 +1119,7 @@ def shared_expect(key, domain):
     the same domain is running) is shared instead of replaced, so its waiters
     are never orphaned."""
     with _SHARED_LOCK:
-        k = (key, (domain or "").lower())
+        k = (key, (domain or "").lower(), _scan_uid())
         cur = _SHARED.get(k)
         if cur and not cur["event"].is_set():
             return
@@ -560,7 +1128,7 @@ def shared_expect(key, domain):
 
 def shared_put(key, domain, value):
     with _SHARED_LOCK:
-        e = _SHARED.get((key, (domain or "").lower()))
+        e = _SHARED.get((key, (domain or "").lower(), _scan_uid()))
     if e:
         e["value"] = value
         e["event"].set()
@@ -568,18 +1136,25 @@ def shared_put(key, domain, value):
 
 def shared_get(key, domain, timeout=600):
     with _SHARED_LOCK:
-        e = _SHARED.get((key, (domain or "").lower()))
+        e = _SHARED.get((key, (domain or "").lower(), _scan_uid()))
     if not e:
         return None
-    e["event"].wait(timeout)
+    _wait_event(e["event"], timeout)
     return e["value"]
 
 
-def shared_reset(domain):
-    """Drop finished slots of a domain. Slots still waiting belong to a running scan and stay."""
-    d = (domain or "").lower()
+def shared_drop(control):
+    """Forget everything the modules of an ended scan handed over."""
     with _SHARED_LOCK:
-        for k in [k for k in _SHARED if k[1] == d and _SHARED[k]["event"].is_set()]:
+        for k in [k for k in _SHARED if k[2] == control.uid]:
+            _SHARED.pop(k)
+
+
+def shared_reset(domain):
+    """Drop this scan's finished slots of a domain. A slot still waiting stays."""
+    d, scan = (domain or "").lower(), _scan_uid()
+    with _SHARED_LOCK:
+        for k in [k for k in _SHARED if k[1] == d and k[2] == scan and _SHARED[k]["event"].is_set()]:
             _SHARED.pop(k, None)
 
 
@@ -600,12 +1175,105 @@ if HAS_REQUESTS:
                 return host if http_profile(host) else None
         return None
 
+    _orig_rebuild_auth = requests.sessions.Session.rebuild_auth
+
+    def _scoped_rebuild_auth(self, prepared_request, response):
+        """
+        Runs on every redirect hop, after requests picked the next URL.
+
+        requests copies the headers of the first request to the next one. So a
+        custom X-Api-Key followed a redirect to another site, while Cookie and
+        Authorization were dropped even from example.com to www.example.com,
+        which turned a logged-in scan into an anonymous one. Here the custom
+        headers follow the target and its subdomains, and nobody else.
+        """
+        _orig_rebuild_auth(self, prepared_request, response)
+        url = prepared_request.url
+        _check_scope(url)
+        if _HTTP_PROFILES:
+            new = urlsplit(url).hostname
+            old = urlsplit(response.request.url).hostname
+            h = prepared_request.headers
+            if http_profile(new):
+                for k, v in profile_headers(new).items():
+                    if k.lower() != "cookie":
+                        h.setdefault(k, v)
+                    elif v not in h.get(k, ""):
+                        h[k] = "; ".join(x for x in (v, h.get(k)) if x)
+            else:
+                for k, v in profile_headers(old).items():
+                    if h.get(k) == v:
+                        del h[k]
+        _ready(url, {})
+
+    requests.sessions.Session.rebuild_auth = _scoped_rebuild_auth
+
+    def _fix_encoding(resp):
+        """
+        A page sent as "text/html" with no charset is read as latin-1 by
+        requests, so UTF-8 titles came out as "SociÃ©tÃ©". Use the charset the
+        page declares, else UTF-8 when the bytes are valid UTF-8.
+        """
+        ct = (resp.headers.get("Content-Type") or "").lower()
+        if "text" not in ct or "charset" in ct:
+            return
+        raw = resp.content or b""
+        m = re.search(rb'<meta[^>]+charset=["\']?\s*([\w\-]+)', raw[:4096], re.I)
+        for enc in ([m.group(1).decode("ascii", "ignore")] if m else []) + ["utf-8"]:
+            try:
+                raw.decode(enc)
+            except (LookupError, UnicodeDecodeError):
+                continue
+            resp.encoding = enc
+            return
+
+    # Modules try https first and fall back to http. A server that ignores a TLS
+    # hello (or a firewall that drops port 443) made every one of those tries wait
+    # for its full timeout, several minutes in a scan. After a timeout, one plain
+    # handshake settles it, and that host's https is then skipped for two minutes.
+    _TLS_SILENT = {}
+
+    def _tls_is_silent(host, port):
+        """True if a TLS handshake gets no answer at all (a slow page is not that)."""
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            with _create_connection((host, port), timeout=4) as raw:
+                with ctx.wrap_socket(raw, server_hostname=host):
+                    return False
+        except (socket.timeout, TimeoutError):
+            return True
+        except Exception:
+            return False
+
+    def _tls_silent_key(url):
+        try:
+            u = urlsplit(str(url))
+            return (u.hostname, u.port or 443) if u.scheme == "https" else None
+        except ValueError:
+            return None
+
     def _send(self, method, url, kwargs):
-        if _NET["scope"]:
-            _apply_network_options(url, kwargs)
-        return _orig_session_request(self, method, url, **kwargs)
+        _ready(url, kwargs)
+        key = _tls_silent_key(url)
+        if key and time.time() < _TLS_SILENT.get(key, 0):
+            raise requests.exceptions.ConnectionError(f"{key[0]}:{key[1]} doesn't answer HTTPS")
+        try:
+            resp = _orig_session_request(self, method, url, **kwargs)
+        except requests.exceptions.Timeout:
+            if key and not kwargs.get("proxies") and _tls_is_silent(*key):
+                _TLS_SILENT[key] = time.time() + 120
+            raise
+        if not kwargs.get("stream"):
+            try:
+                _fix_encoding(resp)
+            except Exception:
+                pass
+        return resp
 
     def _profiled_session_request(self, method, url, **kwargs):
+        _check_scope(url)
         if _HTTP_PROFILES:
             target = _profile_target(url, kwargs.get("headers"))
             if target:
@@ -638,7 +1306,7 @@ if HAS_REQUESTS:
                 ev = threading.Event()
                 scope["inflight"][key] = ev
         if not leader:
-            ev.wait(60)
+            _wait_event(ev, 60)
             with _HCACHE_LOCK:
                 hit = scope["store"].get(key)
                 if hit is not None:
@@ -765,6 +1433,29 @@ _MULTI_SUFFIX = {
 }
 
 
+_SUFFIX_LABELS = {"co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go", "gob", "gouv", "gub",
+                  "mil", "nom", "asso", "web", "sch"}
+
+
+def _is_public_suffix(name):
+    """
+    co.uk, com.tn, gouv.fr... The list above is a subset, so a two-letter
+    country code under a registry label (com.zw, gouv.sn) counts as well.
+    Without this the "company domain" of acme.co.zw came out as co.zw.
+    """
+    if name in _MULTI_SUFFIX:
+        return True
+    p = name.split(".")
+    return len(p) == 2 and len(p[1]) == 2 and p[0] in _SUFFIX_LABELS
+
+
+def _covers(target, host):
+    """host belongs to the scan of target: same name, a subdomain, or its www. twin."""
+    host, target = (host or "").lower().rstrip("."), (target or "").lower().split(":")[0]
+    return bool(host and target) and (host == target or host.endswith("." + target)
+                                      or (target.startswith("www.") and host == target[4:]))
+
+
 def _parent_domains(domain):
     """
     Progressively shorter parent domains of a hostname, nearest first.
@@ -789,12 +1480,12 @@ def _parent_domains(domain):
         cand = ".".join(labels[i:])
         if len(cand.split(".")) < 2:
             break
-        if cand in _MULTI_SUFFIX:
+        if _is_public_suffix(cand):
             break            # the remainder is a registry suffix, not a domain
         out.append(cand)
         # stop once we have reached the organisational domain itself
         rest = ".".join(labels[i + 1:])
-        if len(rest.split(".")) < 2 or rest in _MULTI_SUFFIX:
+        if len(rest.split(".")) < 2 or _is_public_suffix(rest):
             break
     return out
 
@@ -822,7 +1513,7 @@ def _parse_tags(record):
 def resolve(domain):
     ips = {"v4": [], "v6": []}
     try:
-        for r in socket.getaddrinfo(domain, None):
+        for r in _getaddrinfo(domain, None):
             a = r[4][0]
             try:
                 o = ipaddress.ip_address(a)
@@ -932,7 +1623,7 @@ def scan_dns(domain):
 
     # Fire everything in parallel + resolve IPs simultaneously
     raw, status = {}, {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+    with _Pool(max_workers=32) as ex:
         ip_future = ex.submit(resolve, domain)
         dns_futures = {ex.submit(fetch_record, t): t for t in tasks}
 
@@ -947,6 +1638,8 @@ def scan_dns(domain):
         answers = raw.get(f"rec_{qtype}", [])
         filtered = [a.get("data", "").strip('"').rstrip(".")
                     for a in answers if a.get("type") == expected]
+        if qtype == "TXT":
+            filtered = _txt_values(answers)      # a long record comes in several quoted parts
         if filtered:
             results["records"][qtype] = filtered
 
@@ -1139,7 +1832,7 @@ def scan_dns(domain):
             score += 2
         elif dmarc["policy"].startswith("quarantine"):
             score += 1
-        if (dmarc["pct"] or 100) < 100:
+        if dmarc["pct"] is not None and dmarc["pct"] < 100:
             score -= 1
     if dkim["found"]:
         score += 1
@@ -1218,20 +1911,34 @@ def _spf_lookup_count(domain, _depth=0, _seen=None):
 
 
 def _dnssec_status(domain):
-    """signed (DS at the parent and DNSKEY present), partial, or unsigned."""
-    ds, st1 = dns_query_ex(domain, "DS")
-    key, st2 = dns_query_ex(domain, "DNSKEY")
+    """
+    signed (DS at the parent and DNSKEY present), partial, unsigned or unknown.
+
+    DS and DNSKEY live at the top of a zone, not at every name in it. Asking
+    www.example.com for them always came back empty, so every subdomain scan
+    said "DNSSEC not enabled" on signed domains. The zone is found first: the
+    nearest name, going up, that has its own NS records.
+    """
+    zone = domain
+    for name in [domain] + _parent_domains(domain):
+        ans, _st = dns_query_ex(name, "NS")
+        if any(a.get("type") == 2 and (a.get("name") or name).rstrip(".").lower() == name.lower()
+               for a in ans or []):
+            zone = name
+            break
+    ds, st1 = dns_query_ex(zone, "DS")
+    key, st2 = dns_query_ex(zone, "DNSKEY")
     has_ds = any(a.get("type") == 43 for a in ds or [])
     has_key = any(a.get("type") == 48 for a in key or [])
-    if st1 == "error" and st2 == "error":
-        state = "unknown"
-    elif has_ds and has_key:
+    if has_ds and has_key:
         state = "signed"
+    elif st1 == "error" or st2 == "error":
+        state = "unknown"   # half an answer proves nothing
     elif has_key:
         state = "partial"   # keys published but no DS: the chain of trust is broken
     else:
         state = "unsigned"
-    return {"state": state, "ds": has_ds, "dnskey": has_key}
+    return {"state": state, "ds": has_ds, "dnskey": has_key, "zone": zone}
 
 
 def _axfr_check(domain, nameservers, timeout=6, port=53):
@@ -1280,7 +1987,7 @@ def _axfr_check(domain, nameservers, timeout=6, port=53):
         tid = _rnd.randint(0, 65535)
         msg = struct.pack(">HHHHHH", tid, 0, 1, 0, 0, 0) + qname(domain) + struct.pack(">HH", 252, 1)
         try:
-            with socket.create_connection((ips[0], port), timeout=timeout) as s:
+            with _create_connection((ips[0], port), timeout=timeout) as s:
                 s.sendall(struct.pack(">H", len(msg)) + msg)
                 hdr = b""
                 while len(hdr) < 2:
@@ -1336,6 +2043,7 @@ def _whois_socket(domain, timeout=8):
         s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
         s.settimeout(timeout)
         try:
+            _gate()
             s.connect((server, 43))
             s.sendall((q + "\r\n").encode())
             buf = b""
@@ -1376,25 +2084,32 @@ def _whois_socket(domain, timeout=8):
     if not raw or len(raw) < 20:
         return None
 
+    def values(lab):
+        """
+        Values of a label. When the label's own line is empty, the indented
+        lines under it are the value (.uk layout). A new label never is: an
+        empty "Registrant Organization:" used to swallow "Registrant Street: ...".
+        """
+        out, lines = [], raw.splitlines()
+        for i, line in enumerate(lines):
+            m = _re.match(rf'(?i)^(\s*){lab}[.\s]*:[ \t]*(.*?)\s*$', line)
+            if not m:
+                continue
+            if m.group(2):
+                out.append(m.group(2))
+                continue
+            for nxt in lines[i + 1:i + 12]:
+                ind = len(nxt) - len(nxt.lstrip())
+                if not nxt.strip() or ind <= len(m.group(1)) or _re.match(r'^\s*[A-Za-z][\w /\-]{1,40}:(?!:)', nxt):
+                    break
+                out.append(nxt.strip())
+        return [v for v in out if v.lower() not in ("", "n/a", "none")]
+
     def grab(*labels):
-        for lab in labels:
-            m = _re.search(rf'(?im)^\s*{lab}[.\s]*:\s*(.+?)\s*$', raw)
-            if m and m.group(1).strip().lower() not in ("", "n/a", "none"):
-                return m.group(1).strip()
-        return None
+        return next((v for lab in labels for v in values(lab)), None)
 
     def grab_all(*labels):
-        out = []
-        for lab in labels:
-            for m in _re.finditer(rf'(?im)^\s*{lab}[.\s]*:\s*(.+?)\s*$', raw):
-                v = m.group(1).strip()
-                if v and v.lower() not in ("", "n/a"):
-                    out.append(v)
-        seen, uniq = set(), []
-        for v in out:
-            if v.lower() not in seen:
-                seen.add(v.lower()); uniq.append(v)
-        return uniq
+        return list({v.lower(): v for lab in reversed(labels) for v in reversed(values(lab))}.values())[::-1]
 
     res = {"domain": domain, "source": f"whois ({server})"}
     reg = grab("Registrar", "registrar", "Sponsoring Registrar")
@@ -1423,7 +2138,8 @@ def _whois_socket(domain, timeout=8):
     # days until expiry
     if res.get("expiration"):
         from datetime import datetime as _dt
-        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%d-%b-%Y", "%d.%m.%Y", "%Y.%m.%d"):
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%d/%m/%Y",
+                    "%Y/%m/%d", "%d.%m.%Y", "%Y.%m.%d", "%Y%m%d"):
             try:
                 exp = _dt.strptime(res["expiration"][:len(_dt.now().strftime(fmt))], fmt)
                 res["days_until_expiry"] = (exp - _dt.now()).days
@@ -1439,12 +2155,16 @@ def _whois_socket(domain, timeout=8):
 
 def scan_whois(domain):
     results = {}
+    # Registries only know registered names: www.example.com has no WHOIS.
+    domain = _registrable(domain)
     r = req(f"https://rdap.org/domain/{domain}", timeout=15)
     if r:
         try:
             data = r.json()
             results["domain"] = data.get("ldhName", domain)
-            results["status"] = [s.split()[-1] for s in data.get("status", [])[:4]]
+            # "client transfer prohibited" -> clientTransferProhibited, the usual EPP spelling
+            results["status"] = [w[0].lower() + "".join(x.capitalize() for x in w[1:])
+                                 for w in (str(x).split() for x in data.get("status", [])[:6]) if w]
 
             for ev in data.get("events", []):
                 act, dt = ev.get("eventAction", ""), ev.get("eventDate", "")[:10]
@@ -1515,7 +2235,7 @@ def _tls_protocol_support(host, port=443, timeout=6):
             out[name] = "untested"
             continue
         try:
-            with socket.create_connection((host, port), timeout=timeout) as sock:
+            with _create_connection((host, port), timeout=timeout) as sock:
                 with ctx.wrap_socket(sock, server_hostname=host) as s:
                     out[name] = "accepted" if s.version() == name else "refused"
         except ssl.SSLError as e:
@@ -1528,19 +2248,44 @@ def _tls_protocol_support(host, port=443, timeout=6):
     return out
 
 
+def _cert_name_ok(host, names):
+    """Does a certificate name cover host? A wildcard covers one label, as browsers read it."""
+    host = host.lower().rstrip(".")
+    for n in names:
+        n = n.lower().rstrip(".")
+        if n == host or (n.startswith("*.") and "." in host and host.split(".", 1)[1] == n[2:]):
+            return True
+    return False
+
+
+def _cert_weakness(der):
+    """(RSA key size or None, True if signed with SHA-1 or MD5), read from the certificate's bytes."""
+    bits = None
+    m = re.search(rb"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00\x03(?:\x81.|\x82..|[\x00-\x7f])\x00\x30(?:\x81.|\x82..|[\x00-\x7f])\x02(\x81.|\x82..|[\x00-\x7f])",
+                  der or b"", re.S)
+    if m:
+        n = m.group(1)
+        size = int.from_bytes(n[1:], "big") if n[0] & 0x80 else n[0]
+        bits = (size // 8) * 64          # drop the sign byte
+    old = any(oid in (der or b"")[-600:] for oid in (b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05\x05\x00", b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x04\x05\x00"))
+    return bits, old
+
+
 def scan_ssl(domain):
     # A security scanner must still be able to inspect a certificate that fails
     # validation — self-signed, expired, or hostname-mismatched certs are
     # findings in themselves, not reasons to give up. We therefore try a strict
     # handshake first and, if it fails, retry unverified and record WHY.
     validation_error = None
-    cert = cipher = proto = None
+    cert = cipher = proto = der = None
     try:
         ctx = ssl.create_default_context()
         with ctx.wrap_socket(socket.socket(), server_hostname=domain) as s:
             s.settimeout(10)
+            _gate()
             s.connect((domain, 443))
             cert = s.getpeercert()
+            der = s.getpeercert(binary_form=True)
             cipher = s.cipher()
             proto = s.version()
     except Exception as e:
@@ -1551,6 +2296,7 @@ def scan_ssl(domain):
             ctx.verify_mode = ssl.CERT_NONE
             with ctx.wrap_socket(socket.socket(), server_hostname=domain) as s:
                 s.settimeout(10)
+                _gate()
                 s.connect((domain, 443))
                 cipher = s.cipher()
                 proto = s.version()
@@ -1577,8 +2323,8 @@ def scan_ssl(domain):
 
         days_left = None
         try:
-            exp = datetime.strptime(cert.get("notAfter", ""), "%b %d %H:%M:%S %Y %Z")
-            days_left = (exp - datetime.now()).days
+            import time as _t       # notAfter is GMT: compare in UTC, not local time
+            days_left = int((ssl.cert_time_to_seconds(cert["notAfter"]) - _t.time()) // 86400)
         except Exception:
             pass
 
@@ -1589,14 +2335,28 @@ def scan_ssl(domain):
             if "self-signed" in ve or "self signed" in ve:
                 issues.append({"issue": "Self-signed certificate", "severity": "high"})
             elif "expired" in ve or "certificate_expired" in ve:
-                issues.append({"issue": "Certificate expired", "severity": "high"})
+                if days_left is None or days_left >= 0:      # else the line below says it with the days
+                    issues.append({"issue": "Certificate expired", "severity": "high"})
             elif "hostname mismatch" in ve or "doesn't match" in ve:
                 issues.append({"issue": "Hostname mismatch", "severity": "high"})
             elif "unable to get local issuer" in ve or "unable to verify" in ve:
                 issues.append({"issue": "Incomplete certificate chain / untrusted issuer", "severity": "medium"})
-            else:
+            elif "too small" not in ve and "too weak" not in ve:       # said below, with the size
                 issues.append({"issue": f"Certificate validation failed: {validation_error[:80]}",
                                "severity": "medium"})
+        if validation_error and cert.get("subject") and cert.get("subject") == cert.get("issuer") \
+                and not any("Self-signed" in i["issue"] for i in issues):
+            issues.append({"issue": "Self-signed certificate", "severity": "high"})
+        # OpenSSL stops at the first problem: a self-signed certificate for another
+        # name was only reported as self-signed
+        names = sans or ([subj["commonName"]] if subj.get("commonName") else [])
+        if names and not _cert_name_ok(domain.split(":")[0], names) and not any("Hostname" in i["issue"] for i in issues):
+            issues.append({"issue": f"Hostname mismatch: the certificate is for {', '.join(names[:3])}", "severity": "high"})
+        key_bits, old_hash = _cert_weakness(der)
+        if key_bits and key_bits < 2048:
+            issues.append({"issue": f"Weak {key_bits}-bit RSA key", "severity": "high"})
+        if old_hash:
+            issues.append({"issue": "Certificate signed with SHA-1 or MD5", "severity": "medium"})
         if days_left is not None:
             if days_left < 0:
                 issues.append({"issue": f"Certificate expired {abs(days_left)} days ago", "severity": "high"})
@@ -1652,18 +2412,18 @@ def scan_crtsh(domain):
             if name and name != domain and name.endswith(f".{domain}"):
                 subs.add(name)
 
-    subs = sorted(subs)
+    subs = sorted(x for x in subs if not _excluded(x))
 
     # Resolve top 60
     resolved = []
     def check(sub):
         try:
-            r2 = socket.getaddrinfo(sub, None, socket.AF_INET, socket.SOCK_STREAM)
+            r2 = _getaddrinfo(sub, None, socket.AF_INET, socket.SOCK_STREAM)
             return {"subdomain": sub, "ip": r2[0][4][0], "alive": True}
         except Exception:
             return {"subdomain": sub, "ip": "-", "alive": False}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
+    with _Pool(max_workers=30) as ex:
         resolved = list(ex.map(check, subs[:60]))
 
     sensitive_prefixes = ["admin", "api", "dev", "staging", "stg", "test", "vpn", "mail", "ftp",
@@ -1798,15 +2558,10 @@ def scan_headers(domain):
     if not HAS_REQUESTS:
         return {"error": "requests required"}
 
-    resp = None
-    for scheme in ["https", "http"]:
-        try:
-            resp = requests.get(f"{scheme}://{domain}", timeout=10, allow_redirects=True,
-                                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
-            break
-        except Exception:
-            continue
-    if not resp:
+    # Compare with None: a requests Response is False for every 4xx and 5xx, so
+    # "if not resp" reported a site that answers 403 as unreachable.
+    resp = _get_any_scheme(domain, "", timeout=10)
+    if resp is None:
         return {"error": "cannot connect"}
 
     h = resp.headers
@@ -1840,6 +2595,11 @@ def scan_headers(domain):
 # ═══════════════════════════════════════════════════════════════
 # MODULE: PORTS
 # ═══════════════════════════════════════════════════════════════
+
+_HTTP_BANNER_PORTS = {81, 591, 2082, 2086, 2095, 2375, 3000, 4000, 4200, 4243, 4567, 4848, 5000, 5601, 5984,
+                      7080, 7474, 8001, 8161, 8181, 8500, 8983, 9000, 9090, 9091, 9093, 9100, 9200, 9411,
+                      15672, 16686, 28017}
+
 
 def scan_ports(domain, extra_ports=None):
     """
@@ -1957,7 +2717,10 @@ def scan_ports(domain, extra_ports=None):
     # Reconnecting by hostname re-resolves on every socket, so round-robin DNS
     # can hit different servers and produce inconsistent "open" results.
     _ips = resolve(domain)
-    target_ip = _ips["v4"][0] if _ips.get("v4") else domain
+    if not _ips.get("v4"):
+        return {"error": ("only has IPv6 addresses, the port scan needs IPv4" if _ips.get("v6")
+                          else "cannot resolve domain"), "open": [], "results": []}
+    target_ip = _ips["v4"][0]
 
     # ── Detect "answers on every port" hosts BEFORE scanning ──
     # Probe random high ports that no real service would be listening on. If
@@ -1967,6 +2730,7 @@ def scan_ports(domain, extra_ports=None):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(timeout)
+            _gate()
             ok = s.connect_ex((target_ip, port)) == 0
             s.close()
             return ok
@@ -1975,7 +2739,7 @@ def scan_ports(domain, extra_ports=None):
 
     import random as _rnd
     decoy_ports = _rnd.sample([p for p in range(20000, 64000) if p not in ports_to_scan], 5)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex0:
+    with _Pool(max_workers=5) as ex0:
         decoy_open = sum(1 for r in ex0.map(_probe_raw, decoy_ports) if r)
     port_catchall = decoy_open >= 3   # majority of impossible ports "open"
 
@@ -1985,6 +2749,7 @@ def scan_ports(domain, extra_ports=None):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(1.5)
+            _gate()
             result = s.connect_ex((target_ip, port))
             if result == 0:
                 # Port is open — try to grab banner
@@ -1994,6 +2759,9 @@ def scan_ports(domain, extra_ports=None):
                     # Send probe appropriate to service type
                     if port in (80, 8080, 8000, 8008, 8081, 8888):
                         s.send(b"HEAD / HTTP/1.0\r\nHost: " + domain.encode() + b"\r\n\r\n")
+                    elif port in _HTTP_BANNER_PORTS:
+                        # web services wait for the client: saying nothing gets no banner
+                        s.send(b"GET / HTTP/1.0\r\nHost: " + domain.encode() + b"\r\n\r\n")
                     elif port in (443, 8443, 9443, 4443):
                         pass  # TLS — can't banner without handshake via raw socket
                     elif port == 21:
@@ -2023,7 +2791,7 @@ def scan_ports(domain, extra_ports=None):
         except Exception:
             return {"port": port, "service": svc, "risk": risk, "open": False, "source": source, "banner": "", "version": ""}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
+    with _Pool(max_workers=50) as ex:
         results = sorted(ex.map(scan_one, ports_to_scan.items()), key=lambda x: x["port"])
 
     open_ports = [r for r in results if r["open"]]
@@ -2057,6 +2825,7 @@ def scan_ports(domain, extra_ports=None):
             try:
                 s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s2.settimeout(2.0)
+                _gate()
                 ok = s2.connect_ex((target_ip, p["port"])) == 0
                 s2.close()
                 p["confidence"] = "confirmed" if ok else "unverified"
@@ -2066,7 +2835,7 @@ def scan_ports(domain, extra_ports=None):
                 return False
 
         if open_ports:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(20, len(open_ports))) as ex2:
+            with _Pool(max_workers=min(20, len(open_ports))) as ex2:
                 keep = list(ex2.map(recheck, open_ports))
             confirmed = [p for p, k in zip(open_ports, keep) if k]
             dropped = {p["port"] for p, k in zip(open_ports, keep) if not k}
@@ -2201,7 +2970,7 @@ def _verify_port(ip, hostname, port, banner=""):
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            with socket.create_connection((ip, port), timeout=3) as raw:
+            with _create_connection((ip, port), timeout=3) as raw:
                 with ctx.wrap_socket(raw, server_hostname=hostname) as ss:
                     return bool(ss.version())
         except Exception:
@@ -2210,7 +2979,7 @@ def _verify_port(ip, hostname, port, banner=""):
     if port in (80, 81, 591, 2082, 2086, 2095, 7080, 8000, 8008, 8080, 8081,
                 8181, 8888, 9000, 3000, 5000, 5601, 9090, 9200, 15672, 10000):
         try:
-            with socket.create_connection((ip, port), timeout=3) as raw:
+            with _create_connection((ip, port), timeout=3) as raw:
                 ua = profile_user_agent(hostname, default="Mozilla/5.0")
                 raw.sendall(b"GET / HTTP/1.1\r\nHost: " + hostname.encode() +
                             b"\r\nUser-Agent: " + ua.encode("latin-1", "replace") +
@@ -2221,7 +2990,7 @@ def _verify_port(ip, hostname, port, banner=""):
             return False
     # Anything else: try to read a banner directly
     try:
-        with socket.create_connection((ip, port), timeout=3) as raw:
+        with _create_connection((ip, port), timeout=3) as raw:
             raw.settimeout(2.5)
             data = raw.recv(128)
         return len(data.strip()) >= 4
@@ -2271,6 +3040,8 @@ def _resp_part(resp, part, scrub=None):
     try:
         if part == "header":
             text = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
+        elif part == "content_type":
+            text = resp.headers.get("Content-Type", "")
         elif part == "body":
             text = _body_text(resp)
         elif part == "all":
@@ -2386,6 +3157,13 @@ def _vcmp(a, b):
     return (pa > pb) - (pa < pb)
 
 
+def _vtuple(v, n=4):
+    """'6.6.4.1' -> (6, 6, 4, 1), padded with zeros to n numbers."""
+    m = re.match(r'\s*v?(\d+(?:\.\d+)*)', str(v or ""))
+    nums = [int(x) for x in m.group(1).split(".")][:n] if m else []
+    return tuple(nums + [0] * (n - len(nums)))
+
+
 def _match_version(resp, m):
     """
     Evaluate a `version` matcher: is the advertised software version in a
@@ -2427,6 +3205,12 @@ def _match_version(resp, m):
             break
     if not found or _vparse(found) is None:
         return False          # no version advertised → nothing proven
+
+    if "affected" in m:
+        # [(first affected or None, first fixed), ...], up to four numbers
+        # ("9.1.1.1"), which the three-number compare below would round off
+        fv = _vtuple(found)
+        return any((lo is None or fv >= _vtuple(lo)) and fv < _vtuple(hi) for lo, hi in m["affected"])
 
     if m.get("min_affected") and (_vcmp(found, m["min_affected"]) or 0) < 0:
         return False
@@ -2495,7 +3279,11 @@ def _match_one(resp, m, scrub=None):
         elif mtype == "dsl":
             # Tiny safe DSL: supports the handful of expressions we need.
             body = _resp_part(resp, "body", scrub)
+            low = lambda t: (t or "").lower()
             ctx = {
+                "lower": low, "content_type": resp.headers.get("Content-Type", ""),
+                "contains_all": lambda h, *n: all(x in (h or "") for x in n),
+                "contains_any": lambda h, *n: any(x in (h or "") for x in n),
                 "status_code": resp.status_code,
                 "content_length": len(resp.content),
                 "body": body,
@@ -2518,6 +3306,18 @@ def _match_one(resp, m, scrub=None):
     return (not result) if m.get("negative") else result
 
 
+def _dsl_body_words(m):
+    """The strings that a dsl matcher looks for in the body, lower case."""
+    out = []
+    for expr in m.get("dsl") or []:
+        if "body" not in expr or re.search(r"\bnot\s+contains", expr):
+            continue
+        for call in re.findall(r"contains\w*\((?:lower\()?body\)?\s*(?:\[[^\]]*\])?\s*,((?:\s*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')\s*,?)+)", expr):
+            for a, b in re.findall(r"\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)'", call):
+                out.append((a or b).replace("\\", "").lower())
+    return out
+
+
 def _eval_rule(resp, rule, scrub=None):
     """Evaluate all matchers of a rule with its matchers_condition."""
     matchers = rule.get("matchers", [])
@@ -2534,6 +3334,9 @@ def _eval_rule(resp, rule, scrub=None):
                 return False
         except Exception:
             pass
+    # A few templates name no status. "Not found" is still not a finding.
+    if resp.status_code in (404, 410) and not rule.get("any_status") and not any(m.get("type") == "status" for m in matchers):
+        return False
     cond = rule.get("matchers_condition", "and")
     results = [_match_one(resp, m, scrub) for m in matchers]
     fired = all(results) if cond == "and" else any(results)
@@ -2549,7 +3352,12 @@ def _eval_rule(resp, rule, scrub=None):
     if any(ok and m.get("type") == "version" for m, ok in zip(matchers, results)):
         return True
     word_matchers = [m for m, ok in zip(matchers, results)
-                     if ok and m.get("type", "word") == "word" and not m.get("negative")]
+                     if ok and m.get("type", "word") == "word" and not m.get("negative")
+                     and m.get("part") != "content_type"]
+    # contains_all(body, "\"bomFormat\"", ...) is word evidence too
+    if any(ok and m.get("type") == "dsl" and any(_is_strong_evidence(w) for w in _dsl_body_words(m))
+           for m, ok in zip(matchers, results)):
+        return True
     if word_matchers and not any(_matcher_has_strong_hit(resp, m, scrub) for m in word_matchers):
         return False
     return True
@@ -2558,14 +3366,16 @@ def _eval_rule(resp, rule, scrub=None):
 # ── The playbook: each rule identifies the PRODUCT and the EXPOSURE ──
 VULN_RULES = [
     {
-        "id": "git-config", "name": "Git Config Exposed", "severity": "high",
-        "path": "/.git/config", "matchers_condition": "and",
-        "description": "Exposed .git/config reveals repository URLs and may allow full source recovery",
-        "matchers": [
-            {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["[core]", "repositoryformatversion"], "condition": "and"},
-            {"type": "dsl", "dsl": ["not_html"]},
-        ],
+     'id': 'git-config',
+     'name': 'Git Config Exposed',
+     'severity': 'high',
+     'path': '/.git/config',
+     'matchers_condition': 'and',
+     'description': 'Exposed .git/config reveals repository URLs and may allow full source recovery',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['[credentials]', '[core]'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'dsl', 'dsl': ["not contains(lower(body), '<html')", "not contains(lower(body), '<body')"], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ['not_html']}],
     },
     {
         "id": "git-head", "name": "Git HEAD Exposed", "severity": "high",
@@ -2589,31 +3399,30 @@ VULN_RULES = [
         ],
     },
     {
-        "id": "ds-store", "name": ".DS_Store Exposed", "severity": "medium",
+        "id": "ds-store", "name": ".DS_Store Exposed", "severity": "low",
         "path": "/.DS_Store", "matchers_condition": "and",
-        "description": "macOS .DS_Store leaks the directory listing of the web root",
+        "description": "macOS .DS_Store leaks the file names of its folder",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["Bud1"]},
+            {"type": "regex", "part": "body", "regex": [r"\A\x00\x00\x00\x01Bud1"], "case_sensitive": True},
         ],
     },
     {
-        "id": "phpinfo", "name": "phpinfo() Exposed", "severity": "high",
-        "path": "/phpinfo.php", "matchers_condition": "and",
+        "id": "phpinfo", "name": "phpinfo() Exposed", "severity": "medium",
+        "path": "/phpinfo.php", "matchers_condition": "and", "own_page_ok": True,
         "description": "phpinfo() discloses full PHP configuration, paths and environment",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body",
-             "words": ["phpinfo()", "PHP Version", "Configuration File"], "condition": "and"},
+            {"type": "regex", "part": "body", "regex": [r'<title>[^<]*phpinfo\(\)|<h1 class="p">PHP Version ']},
         ],
     },
     {
-        "id": "laravel-debug", "name": "Laravel Debug Mode / Ignition", "severity": "critical",
+        "id": "laravel-debug", "name": "Laravel Debug Mode / Ignition", "severity": "high",
         "path": "/_ignition/health-check", "matchers_condition": "and",
-        "description": "Laravel Ignition debug endpoint reachable (RCE vector in CVE-2021-3129)",
+        "description": "The Laravel Ignition debug endpoint answers, so debug mode is on. Ignition before 2.5.2 is open to code execution (CVE-2021-3129)",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["\"can_execute_commands\"", "ignition"], "condition": "or"},
+            {"type": "regex", "part": "body", "regex": [r'"can_execute_commands"\s*:']},
             {"type": "word", "part": "header", "words": ["application/json"]},
         ],
     },
@@ -2627,13 +3436,12 @@ VULN_RULES = [
         ],
     },
     {
-        "id": "spring-actuator-env", "name": "Spring Actuator /env Exposed", "severity": "critical",
+        "id": "spring-actuator-env", "name": "Spring Actuator /env Exposed", "severity": "high",
         "path": "/actuator/env", "matchers_condition": "and",
-        "description": "Spring Boot Actuator env endpoint leaks configuration and secrets",
+        "description": "Spring Boot Actuator env endpoint leaks configuration. Values are masked by default since Spring Boot 3, so check for readable secrets",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body",
-             "words": ["propertySources", "systemEnvironment", "applicationConfig"], "condition": "or"},
+            {"type": "regex", "part": "body", "regex": [r'"propertySources"\s*:', r'"systemEnvironment"\s*:\s*\{']},
             {"type": "word", "part": "header", "words": ["json"]},
         ],
     },
@@ -2643,13 +3451,24 @@ VULN_RULES = [
         "description": "Heap dump download exposes in-memory credentials and tokens",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "header",
-             "words": ["application/octet-stream", "application/vnd"], "condition": "or"},
-            {"type": "dsl", "dsl": ["content_length > 100000"]},
+            # HotSpot HPROF, gzipped HPROF, or an OpenJ9 PHD file
+            {"type": "regex", "part": "body", "regex": [r"\AJAVA PROFILE 1\.0", r"\A\x1f\x8b", r"\A.{0,2}portable heap dump"],
+             "case_sensitive": True},
         ],
     },
     {
-        "id": "swagger-spec", "name": "Swagger/OpenAPI Spec Exposed", "severity": "medium",
+        "id": "spring-management-heapdump", "name": "Spring /management Heap Dump", "severity": "critical",
+        "path": "/management/heapdump", "matchers_condition": "and",
+        "description": "Heap dump download exposes in-memory credentials and tokens",
+        "matchers": [
+            {"type": "status", "status": [200]},
+            # HotSpot HPROF, gzipped HPROF, or an OpenJ9 PHD file
+            {"type": "regex", "part": "body", "regex": [r"\AJAVA PROFILE 1\.0", r"\A\x1f\x8b", r"\A.{0,2}portable heap dump"],
+             "case_sensitive": True},
+        ],
+    },
+    {
+        "id": "swagger-spec", "name": "Swagger/OpenAPI Spec Exposed", "severity": "low",
         "path": "/swagger.json", "matchers_condition": "and",
         "description": "API specification publicly readable — maps the full API surface",
         "matchers": [
@@ -2659,61 +3478,77 @@ VULN_RULES = [
         ],
     },
     {
-        "id": "jenkins-panel", "name": "Jenkins Dashboard Exposed", "severity": "high",
+        "id": "jenkins-panel", "name": "Jenkins Dashboard Open Without a Login", "severity": "medium",
         "path": "/", "matchers_condition": "and",
-        "description": "Jenkins instance reachable — check for anonymous read/build access",
+        "description": "The Jenkins dashboard is readable without a login: check what anonymous users can read or build",
+        "own_page_ok": True,
         "matchers": [
-            {"type": "status", "status": [200, 403]},
-            {"type": "word", "part": "all", "words": ["X-Jenkins", "Dashboard [Jenkins]", "jenkins-session"], "condition": "or"},
+            {"type": "status", "status": [200]},
+            {"type": "regex", "part": "header", "regex": [r"(?m)^X-Jenkins:\s*\d"]},
+            {"type": "word", "part": "body", "words": ["<title>Dashboard [Jenkins]", "<title>Dashboard - Jenkins"], "condition": "or"},
         ],
     },
     {
-        "id": "kibana-panel", "name": "Kibana Dashboard Exposed", "severity": "high",
-        "path": "/app/kibana", "matchers_condition": "and",
-        "description": "Kibana UI reachable without authentication",
+     'id': 'kibana-panel',
+     'name': 'Kibana Dashboard Exposed',
+     'severity': 'info',
+     'path': '/app/kibana',
+     'matchers_condition': 'or',
+     'description': 'Kibana UI reachable without authentication',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Kibana</title>', '<title>Elastic</title>', '<title>Kibana Login</title>'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'regex', 'part': 'header', 'regex': ['(?i)(Kbn-Name)'], 'condition': 'or'}],
+    },
+    {
+     'id': 'elasticsearch',
+     'name': 'Elasticsearch Exposed',
+     'severity': 'high',
+     'path': '/_cluster/health',
+     'matchers_condition': 'and',
+     'description': 'Elasticsearch cluster API reachable without authentication',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"took":', '"number" :', '"number_of_nodes"'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json', 'application/vnd.api+json', 'text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'prometheus-metrics',
+     'name': 'Prometheus Metrics Exposed',
+     'severity': 'medium',
+     'path': '/metrics',
+     'matchers_condition': 'and',
+     'description': 'Prometheus metrics leak internal service and host details',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['cpu_seconds_total', 'http_request_duration_seconds', 'process_virtual_memory_bytes', 'process_start_time_seconds'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['lvm_', 'kube', 'namedprocess', 'mysqld', 'collectd_', 'libvirt_', 'mongodb', 'blackbox_', 'haproxy_', 'rabbitmq_'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+        "id": "phpmyadmin", "name": "phpMyAdmin Reachable", "severity": "medium",
+        "path": "/phpmyadmin/", "matchers_condition": "and", "own_page_ok": True, "root_ok": True,
+        "description": "The phpMyAdmin login page is reachable. A database tool should not face the internet",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "all", "words": ["kbn-name", "kibana-body", "\"kibana\""], "condition": "or"},
+            {"type": "regex", "part": "body", "regex": [r"""name=["']pma_username""", r"PMA_commonParams|CommonParams\.setAll"]},
         ],
     },
     {
-        "id": "elasticsearch", "name": "Elasticsearch Exposed", "severity": "critical",
-        "path": "/_cluster/health", "matchers_condition": "and",
-        "description": "Elasticsearch cluster API reachable without authentication",
+        "id": "adminer", "name": "Adminer Reachable", "severity": "medium",
+        "path": "/adminer.php", "matchers_condition": "and", "own_page_ok": True,
+        "description": "The Adminer login page is reachable. A database tool should not face the internet",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body",
-             "words": ["cluster_name", "number_of_nodes", "active_shards"], "condition": "and"},
-        ],
-    },
-    {
-        "id": "prometheus-metrics", "name": "Prometheus Metrics Exposed", "severity": "medium",
-        "path": "/metrics", "matchers_condition": "and",
-        "description": "Prometheus metrics leak internal service and host details",
-        "matchers": [
-            {"type": "status", "status": [200]},
-            {"type": "regex", "part": "body", "regex": [r"(?m)^# (HELP|TYPE) "]},
-        ],
-    },
-    {
-        "id": "phpmyadmin", "name": "phpMyAdmin Exposed", "severity": "high",
-        "path": "/phpmyadmin/", "matchers_condition": "and",
-        "description": "phpMyAdmin login reachable — database management interface",
-        "matchers": [
-            {"type": "status", "status": [200]},
-            {"type": "word", "part": "all",
-             "words": ["phpmyadmin", "pma_username", "phpMyAdmin"], "condition": "or"},
-            {"type": "word", "part": "body", "words": ["<html", "<form"], "condition": "or"},
-        ],
-    },
-    {
-        "id": "adminer", "name": "Adminer Exposed", "severity": "high",
-        "path": "/adminer.php", "matchers_condition": "and",
-        "description": "Adminer database client reachable",
-        "matchers": [
-            {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["Adminer", "adminer.org"], "condition": "or"},
-            {"type": "word", "part": "body", "words": ["login", "server"], "condition": "or"},
+            {"type": "regex", "part": "body", "regex": [r"""name=["']?auth\[driver\]"""]},
         ],
     },
     {
@@ -2736,31 +3571,30 @@ VULN_RULES = [
         ],
     },
     {
-        "id": "traefik-dashboard", "name": "Traefik Dashboard Exposed", "severity": "high",
-        "path": "/dashboard/", "matchers_condition": "and",
-        "description": "Traefik routing dashboard reachable",
+     'id': 'traefik-dashboard',
+     'name': 'Traefik Dashboard Exposed',
+     'severity': 'medium',
+     'path': '/dashboard/',
+     'matchers_condition': 'or',
+     'description': 'Traefik routing dashboard reachable',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<meta name=description content="Traefik UI">'], 'condition': 'or', 'case_sensitive': True}],
+    },
+    {
+        "id": "grafana-panel", "name": "Grafana Login Page", "severity": "info",
+        "path": "/login", "matchers_condition": "and", "own_page_ok": True,
+        "description": "Grafana answers here. Make sure that the default admin password was changed",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["traefik", "Traefik"], "condition": "or"},
+            {"type": "regex", "part": "body", "regex": [r"grafanaBootData\s*="], "case_sensitive": True},
         ],
     },
     {
-        "id": "grafana-panel", "name": "Grafana Login Exposed", "severity": "medium",
-        "path": "/login", "matchers_condition": "and",
-        "description": "Grafana reachable — check for default credentials",
-        "matchers": [
-            {"type": "status", "status": [200]},
-            {"type": "word", "part": "all", "words": ["grafana", "Grafana"], "condition": "or"},
-            {"type": "word", "part": "body", "words": ["grafana-app", "grafanaBootData", "loginForm"], "condition": "or"},
-        ],
-    },
-    {
-        "id": "rabbitmq-mgmt", "name": "RabbitMQ Management Exposed", "severity": "high",
+        "id": "rabbitmq-mgmt", "name": "RabbitMQ Management Reachable", "severity": "low",
         "path": "/api/overview", "matchers_condition": "and",
-        "description": "RabbitMQ management API reachable",
+        "description": "The RabbitMQ management API answers here (it may still ask for a login). It should not face the internet",
         "matchers": [
             {"type": "status", "status": [200, 401]},
-            {"type": "word", "part": "all", "words": ["RabbitMQ", "rabbit_version", "management"], "condition": "or"},
+            {"type": "regex", "part": "all", "regex": [r'"rabbitmq_version"\s*:', r'(?im)^www-authenticate:\s*Basic realm="RabbitMQ']},
         ],
     },
     {
@@ -2789,20 +3623,22 @@ VULN_RULES = [
         "description": "npm registry auth token is publicly readable",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["_authToken", "//registry.npmjs.org/"], "condition": "or"},
+            # a registry line alone is harmless, and ${NPM_TOKEN} is a placeholder
+            {"type": "regex", "part": "body", "regex": [r"(?m)_authToken\s*=\s*(?!\$\{)\S{8,}"]},
             {"type": "dsl", "dsl": ["not_html"]},
         ],
     },
     {
-        "id": "aws-credentials", "name": "AWS Credentials File Exposed", "severity": "critical",
-        "path": "/.aws/credentials", "matchers_condition": "and",
-        "description": "AWS credentials file is publicly readable",
-        "matchers": [
-            {"type": "status", "status": [200]},
-            {"type": "word", "part": "body",
-             "words": ["aws_access_key_id", "aws_secret_access_key"], "condition": "or"},
-            {"type": "dsl", "dsl": ["not_html"]},
-        ],
+     'id': 'aws-credentials',
+     'name': 'AWS Credentials File Exposed',
+     'severity': 'critical',
+     'path': '/.aws/credentials',
+     'matchers_condition': 'and',
+     'description': 'AWS credentials file is publicly readable',
+     'matchers': [{'type': 'regex', 'part': 'body', 'regex': ['aws_access_key_id\\s*=\\s*'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'dsl', 'dsl': ["not contains(lower(body), '<html')", "not contains(lower(body), '<body')"], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ['not_html']}],
     },
     {
         "id": "ssh-private-key", "name": "SSH Private Key Exposed", "severity": "critical",
@@ -2810,7 +3646,7 @@ VULN_RULES = [
         "description": "An SSH private key is publicly downloadable",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["-----BEGIN", "PRIVATE KEY-----"], "condition": "and"},
+            {"type": "regex", "part": "body", "regex": [r"\A\s*-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----\s"], "case_sensitive": True},
         ],
     },
     {
@@ -2824,35 +3660,36 @@ VULN_RULES = [
         ],
     },
     {
-        "id": "graphql-introspection", "name": "GraphQL Introspection Enabled", "severity": "medium",
+        "id": "graphql-introspection", "name": "GraphQL Introspection Enabled", "severity": "low",
         "path": "/graphql?query=%7B__schema%7BqueryType%7Bname%7D%7D%7D",
         "matchers_condition": "and",
         "description": "GraphQL introspection reveals the full schema",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["__schema", "queryType"], "condition": "and"},
+            {"type": "regex", "part": "body", "regex": [r'"__schema"\s*:\s*\{\s*"queryType"']},
             {"type": "word", "part": "header", "words": ["json"]},
         ],
     },
     {
-        "id": "sonarqube", "name": "SonarQube Exposed", "severity": "medium",
+        "id": "sonarqube", "name": "SonarQube Detected", "severity": "info",
         "path": "/api/system/status", "matchers_condition": "and",
-        "description": "SonarQube system status reachable without auth",
+        "description": "SonarQube answers here and shows its version",
         "matchers": [
             {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["\"status\"", "\"version\""], "condition": "and"},
-            {"type": "word", "part": "body", "words": ["UP", "STARTING", "DOWN"], "condition": "or"},
+            {"type": "regex", "part": "body",
+             "regex": [r'\A\s*\{\s*"id"\s*:\s*"[^"]+"\s*,\s*"version"\s*:\s*"[\d.]+"\s*,\s*"status"\s*:\s*"(?:UP|DOWN|STARTING|RESTARTING|DB_MIGRATION_\w+)"']},
         ],
     },
     {
-        "id": "wp-user-enum", "name": "WordPress User Enumeration", "severity": "medium",
-        "path": "/wp-json/wp/v2/users", "matchers_condition": "and",
-        "description": "WordPress REST API exposes usernames and slugs",
-        "matchers": [
-            {"type": "status", "status": [200]},
-            {"type": "word", "part": "body", "words": ["\"slug\"", "\"id\""], "condition": "and"},
-            {"type": "word", "part": "header", "words": ["json"]},
-        ],
+     'id': 'wp-user-enum',
+     'name': 'WordPress User Enumeration',
+     'severity': 'low',
+     'path': '/wp-json/wp/v2/users',
+     'matchers_condition': 'and',
+     'description': 'WordPress REST API exposes usernames and slugs',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"id":', '"name":', '"slug":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
 
     # ── php2shell (CVE-2026-109618 / CVE-2026-109619) ────────────────────
@@ -3036,2390 +3873,4372 @@ VULN_RULES_URL_ONLY = [
 
 VULN_RULES_EXTENDED = [
     {
-        "id": 'axiom-digitalocean-key-exposure', "name": 'DigitalOcean Key Exposure via Axiom',
-        "severity": 'critical', "path": '/.axiom/accounts/do.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'DigitalOcean Key Exposure via Axiom (ported from nuclei template http/exposures/tokens/digitalocean/axiom-digitalocean-key-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"do_key"', '"region"', '"provider"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'tugboat-config-exposure', "name": 'Tugboat Configuration File Exposure',
-        "severity": 'critical', "path": '/.tugboat',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Tugboat Configuration File Exposure (ported from nuclei template http/exposures/tokens/digitalocean/tugboat-config-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['authentication', 'access_token', 'ssh_user'], 'condition': 'or'}],
-    },
-    {
-        "id": 'bitbucket-auth-bypass', "name": 'Bitbucket Server > 4.8 - Authentication Bypass',
-        "severity": 'critical', "path": '/admin%20/db',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Bitbucket Server > 4.8 - Authentication Bypass (ported from nuclei template http/misconfiguration/bitbucket-auth-bypass.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<h2>Database</h2>', 'Migrate database'], 'condition': 'or'}],
-    },
-    {
-        "id": 'getsimple-installation', "name": 'GetSimple CMS - Installer',
-        "severity": 'critical', "path": '/admin/install.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'GetSimple CMS - Installer (ported from nuclei template http/misconfiguration/installer/getsimple-installation.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>GetSimple &raquo; Installation</title>', 'PHP Version'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aem-groovyconsole', "name": 'AEM Groovy Console Discovery',
-        "severity": 'critical', "path": '/groovyconsole',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'AEM Groovy Console Discovery (ported from nuclei template http/misconfiguration/aem/aem-groovyconsole.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Groovy Console</title>', 'Run Script', 'Groovy Web Console'], 'condition': 'or'}],
-    },
-    {
-        "id": 'circarlife-installer', "name": 'CirCarLife - Installer',
-        "severity": 'critical', "path": '/html/setup.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'CirCarLife - Installer (ported from nuclei template http/misconfiguration/installer/circarlife-setup.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['CirCarLife Scada', '<title>- setup</title>', 'Network setup', 'Modem setup', 'Security setup'], 'condition': 'or'}],
-    },
-    {
-        "id": 'misconfigured-docker', "name": 'Docker Container - Misconfiguration Exposure',
-        "severity": 'critical', "path": '/images/json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Docker Container - Misconfiguration Exposure (ported from nuclei template http/misconfiguration/misconfigured-docker.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"ParentId":', '"Containers":', '"Labels":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'jupyter-ipython-unauth', "name": 'Jupyter ipython - Authorization Bypass',
-        "severity": 'critical', "path": '/ipython/tree',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Jupyter ipython - Authorization Bypass (ported from nuclei template http/misconfiguration/jupyter-ipython-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ipython/static/components', 'ipython/kernelspecs'], 'condition': 'or'}],
-    },
-    {
-        "id": 'zipline-installer', "name": 'Zipline - Installer',
-        "severity": 'critical', "path": '/setup',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Zipline - Installer (ported from nuclei template http/misconfiguration/installer/zipline-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Setup Zipline', 'Configuration', 'Create a super-admin account'], 'condition': 'or'}],
-    },
-    {
-        "id": 'wp-install', "name": 'WordPress Exposed Installation',
-        "severity": 'critical', "path": '/wp-admin/install.php?step=1',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'WordPress Exposed Installation (ported from nuclei template http/misconfiguration/installer/wp-install.yaml)',
-        # The "already installed" page carries this exact title, so the title
-        # alone fires on every installed WordPress -- reported critical against
-        # a stock 6.7.10. Reject the refusal, and require the setup form.
-        "matchers": [{'type': 'status', 'status': [200]},
-                     {'type': 'word', 'part': 'all', 'words': ['<title>WordPress &rsaquo; Installation</title>', 'Site Title'], 'condition': 'or'},
-                     {'type': 'word', 'part': 'all', 'negative': True,
-                      'words': ['already installed', 'Already Installed',
-                                'clear your old database tables'], 'condition': 'or'},
-                     {'type': 'word', 'part': 'body',
-                      'words': ['name="weblog_title"', 'name="admin_email"', 'Information needed'],
-                      'condition': 'or'}],
-    },
-    {
-        "id": 'asus-rtn16-default-login', "name": 'ASUS RT-N16 - Default Login',
-        "severity": 'high', "path": '/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ASUS RT-N16 - Default Login (ported from nuclei template http/default-logins/asus/asus-rtn16-default-login.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ASUS', 'RT-N16', 'System Status', 'Network Map'], 'condition': 'or'}],
-    },
-    {
-        "id": 'wpconfig-aws-keys', "name": 'AWS S3 keys Leak',
-        "severity": 'high', "path": '/wp-config.php.bak',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'AWS S3 keys Leak (ported from nuclei template http/exposures/configs/wpconfig-aws-keys.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]},
-                     {'type': 'word', 'part': 'all', 'words': ['access-key-id', 'secret-access-key', 'DB_NAME', 'DB_PASSWORD'], 'condition': 'or'},
-                     {'type': 'dsl', 'dsl': ['not_html']}],
-    },
-    {
-        "id": 'dockercfg-config', "name": 'Detect .dockercfg',
-        "severity": 'high', "path": '/.dockercfg',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect .dockercfg (ported from nuclei template http/exposures/configs/dockercfg-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"email":', '"auth":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'detect-drone-config', "name": 'Drone - Configuration Detection',
-        "severity": 'high', "path": '/.drone.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Drone - Configuration Detection (ported from nuclei template http/exposures/configs/detect-drone-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['kind:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'esmtprc-config', "name": 'eSMTP - Config Discovery',
-        "severity": 'high', "path": '/.esmtprc',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'eSMTP - Config Discovery (ported from nuclei template http/exposures/configs/esmtprc-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['hostname'], 'condition': 'or'}],
-    },
-    {
-        "id": 'ftpconfig', "name": 'Atom remote-ssh ftpconfig Exposure',
-        "severity": 'high', "path": '/.ftpconfig',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Atom remote-ssh ftpconfig Exposure (ported from nuclei template http/exposures/files/ftpconfig.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"protocol":', '"host":', '"user":', '"passphrase":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'htpasswd-detection', "name": 'Apache htpasswd Config - Detect',
-        "severity": 'high', "path": '/.htpasswd',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Apache htpasswd Config - Detect (ported from nuclei template http/exposures/configs/htpasswd-detection.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': [':{SHA}', ':$apr1$', ':$2y$'], 'condition': 'or'}],
-    },
-    {
-        "id": 'mysql-config-exposure', "name": 'MySQL Conifg - Exposure',
-        "severity": 'high', "path": '/.my.cnf',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'MySQL Conifg - Exposure (ported from nuclei template http/exposures/configs/mysql-config-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['[client]'], 'condition': 'or'}],
-    },
-    {
-        "id": 'atom-sync-remote', "name": 'Atom Synchronization Exposure',
-        "severity": 'high', "path": '/.remote-sync.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Atom Synchronization Exposure (ported from nuclei template http/exposures/files/atom-sync-remote.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"hostname":', '"username":', 'passphrase'], 'condition': 'or'}],
-    },
-    {
-        "id": 's3cfg-config', "name": 'S3CFG Configuration - Detect',
-        "severity": 'high', "path": '/.s3cfg',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'S3CFG Configuration - Detect (ported from nuclei template http/exposures/configs/s3cfg-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['access_key', 'bucket_location', 'secret_key'], 'condition': 'or'}],
-    },
-    {
-        "id": 'rack-mini-profiler', "name": 'rack-mini-profiler - Environment Information Disclosure',
-        "severity": 'high', "path": '/?pp=env',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'rack-mini-profiler - Environment Information Disclosure (ported from nuclei template http/misconfiguration/rack-mini-profiler.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Rack Environment'], 'condition': 'or'}],
-    },
-    {
-        "id": 'clickhouse-unauth-api', "name": 'ClickHouse API Database Interface - Improper Authorization',
-        "severity": 'high', "path": '/?query=SHOW%20DATABASES',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ClickHouse API Database Interface - Improper Authorization (ported from nuclei template http/misconfiguration/clickhouse-unauth-api.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'header', 'words': ['text/tab-separated-values']}, {'type': 'word', 'part': 'body', 'words': ['default', 'system'], 'condition': 'or'}],
-    },
-    {
-        "id": 'manage-engine-ad-search', "name": 'Manage Engine AD Search',
-        "severity": 'high', "path": '/ADSearch.cc?methodToCall=search',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Manage Engine AD Search (ported from nuclei template http/misconfiguration/manage-engine-ad-search.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ManageEngine', 'Showing Objects Of', 'Export as', 'This search has been disabled'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauthenticated-lansweeper', "name": 'Unauthenticated Lansweeper Instance',
-        "severity": 'high', "path": '/Default.aspx',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Unauthenticated Lansweeper Instance (ported from nuclei template http/misconfiguration/unauthenticated-lansweeper.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Main page - Lansweeper'], 'condition': 'or'}],
-    },
-    {
-        "id": 'brickcom-camera-unauth-snapshot', "name": 'Brickcom Camera - Unauthenticated Snapshot Access',
-        "severity": 'high', "path": '/ONVIF/media.cgi?action=getSnapshot',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Brickcom Camera - Unauthenticated Snapshot Access (ported from nuclei template http/misconfiguration/brickcom-camera-unauth-snapshot.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['image/jpeg'], 'condition': 'or'}],
-    },
-    {
-        "id": 'simatic-dashboard-exposed', "name": 'Siemens SIMATIC 300 Dashboard - Exposed',
-        "severity": 'high', "path": '/Portal0000.htm',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Siemens SIMATIC 300 Dashboard - Exposed (ported from nuclei template http/misconfiguration/simatic-dashboard-exposed.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['alt="Simatic S7 CP"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'rexify-config-exposure', "name": 'Rexify Configuration - Exposure',
-        "severity": 'high', "path": '/Rexfile',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Rexify Configuration - Exposure (ported from nuclei template http/exposures/configs/rexify-config-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['use Rex', 'task', 'group', 'desc'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauthorized-hp-printer', "name": 'Unauthorized HP Printer',
-        "severity": 'high', "path": '/SSI/Auth/ip_snmp.htm',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Unauthorized HP Printer (ported from nuclei template http/misconfiguration/hp/unauthorized-hp-printer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<h1>SNMP</h1>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'connectwise-setup', "name": 'ConnectWise Setup Wizard - Exposure',
-        "severity": 'high', "path": '/SetupWizard.aspx',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ConnectWise Setup Wizard - Exposure (ported from nuclei template http/misconfiguration/installer/connectwise-setup.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SetupWizardPage', 'ContentPanel SetupWizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'jackett-unauth', "name": 'Jackett UI - Unauthenticated',
-        "severity": 'high', "path": '/UI/Dashboard',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Jackett UI - Unauthenticated (ported from nuclei template http/misconfiguration/jackett-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Jackett', 'API Key:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'onlyoffice-installer', "name": 'OnlyOffice Wizard Page - Exposure',
-        "severity": 'high', "path": '/Wizard.aspx',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'OnlyOffice Wizard Page - Exposure (ported from nuclei template http/misconfiguration/installer/onlyoffice-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Portal Setup', 'onlyoffice'], 'condition': 'or'}],
-    },
-    {
-        "id": 'clockwork-dashboard-exposure', "name": 'Clockwork Dashboard Exposure',
-        "severity": 'high', "path": '/__clockwork/latest',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Clockwork Dashboard Exposure (ported from nuclei template http/misconfiguration/clockwork-dashboard-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"id":', '"version":', '"method":', '"url":', '"time":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'symfony-profiler', "name": 'Symfony Profiler - Detect',
-        "severity": 'high', "path": '/_profiler/empty/search/results?limit=10',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Symfony Profiler - Detect (ported from nuclei template http/exposures/configs/symfony-profiler.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Symfony Profiler', '<title>Profiler</title>', 'Symfony-Debug-Toolbar'], 'condition': 'or'}],
-    },
-    {
-        "id": 'service-pwd', "name": 'service.pwd - Sensitive Information Disclosure',
-        "severity": 'high', "path": '/_vti_pvt/service.pwd',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'service.pwd - Sensitive Information Disclosure (ported from nuclei template http/misconfiguration/service-pwd.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['# -FrontPage-'], 'condition': 'or'}],
-    },
-    {
-        "id": 'secnet-info-leak', "name": 'Secnet Intelligent Routing System actpt_5g.data - Information Leak',
-        "severity": 'high', "path": '/actpt_5g.data',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Secnet Intelligent Routing System actpt_5g.data - Information Leak (ported from nuclei template http/misconfiguration/secnet-info-leak.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"http_username":', '"http_passwd":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'administrate-dashboard', "name": 'Administrate Dashboard Exposure',
-        "severity": 'high', "path": '/admin',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Administrate Dashboard Exposure (ported from nuclei template http/misconfiguration/administrate-dashboard.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Search Customers', 'Administrate', 'New customer</a>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauthenticated-airflow-instance', "name": 'Unauthenticated Airflow Instance',
-        "severity": 'high', "path": '/admin/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Unauthenticated Airflow Instance (ported from nuclei template http/misconfiguration/airflow/unauthenticated-airflow.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Airflow - DAGs</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'poste-io-installer', "name": 'Poste.io - Installer',
-        "severity": 'high', "path": '/admin/install/server',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Poste.io - Installer (ported from nuclei template http/misconfiguration/installer/poste-io-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Initial server configuration', 'poste'], 'condition': 'or'}],
-    },
-    {
-        "id": 'filestash-admin-config', "name": 'Filestash Admin Password Configuration',
-        "severity": 'high', "path": '/admin/setup',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Filestash Admin Password Configuration (ported from nuclei template http/exposures/configs/filestash-admin-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Admin Console</title>', 'component-loader'], 'condition': 'or'}],
-    },
-    {
-        "id": 'fusionauth-admin-setup', "name": 'FusionAuth Exposed Admin Setup',
-        "severity": 'high', "path": '/admin/setup-wizard',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'FusionAuth Exposed Admin Setup (ported from nuclei template http/misconfiguration/fusionauth-admin-setup.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>FusionAuth Setup Wizard', 'FusionAuth is now installed and running'], 'condition': 'or'}],
-    },
-    {
-        "id": 'ruckus-unleashed-install', "name": 'Ruckus Unleashed Exposed Installation',
-        "severity": 'high', "path": '/admin/wizard.jsp',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Ruckus Unleashed Exposed Installation (ported from nuclei template http/misconfiguration/installer/ruckus-unleashed-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Setup Wizard', '/ruckus'], 'condition': 'or'}],
-    },
-    {
-        "id": 'symfony-debug', "name": 'Symfony Debug Mode',
-        "severity": 'high', "path": '/admin_dev.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Symfony Debug Mode (ported from nuclei template http/misconfiguration/symfony/symfony-debug.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['x-debug-token-link:', '/_profiler/', 'debug mode</a> is enabled.', 'id="sfWebDebugSymfony"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'ruckus-smartzone-install', "name": 'Ruckus SmartZone Exposed Installation',
-        "severity": 'high', "path": '/adminweb/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Ruckus SmartZone Exposed Installation (ported from nuclei template http/misconfiguration/installer/ruckus-smartzone-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Welcome to the Ruckus', 'Setup Wizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'mlflow-unauth', "name": 'Mlflow - Unauthenticated Access',
-        "severity": 'high', "path": '/ajax-api/2.0/preview/mlflow/experiments/get?experiment_id=0',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Mlflow - Unauthenticated Access (ported from nuclei template http/misconfiguration/mlflow-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['experiment_id', 'artifact_location'], 'condition': 'or'}],
-    },
-    {
-        "id": 'phalcon-framework-source', "name": 'Phalcon Framework - Source Code Leakage',
-        "severity": 'high', "path": '/anything_here',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Phalcon Framework - Source Code Leakage (ported from nuclei template http/exposures/configs/phalcon-framework-source.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Phalcon Framework', 'AnythingHereController'], 'condition': 'or'}],
-    },
-    {
-        "id": 'apache-zeppelin-unauth', "name": 'Apache Zeppelin - Unauthenticated Access',
-        "severity": 'high', "path": '/api/security/ticket',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Apache Zeppelin - Unauthenticated Access (ported from nuclei template http/misconfiguration/apache/apache-zeppelin-unauth.yaml)',
-        # The anonymous ticket is the actual evidence of unauthenticated access.
-        # Pairing it with a bare status":"OK made any API that answers
-        # {"status":"ok"} look like an exposed Zeppelin.
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"ticket":"anonymous"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'saltbo-zpan-installer', "name": 'Saltbo/zpan Installer - Exposure',
-        "severity": 'high', "path": '/api/system/options/core.email',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Saltbo/zpan Installer - Exposure (ported from nuclei template http/misconfiguration/installer/saltbo-zpan-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>ZPan', 'system is not initialized'], 'condition': 'or'}],
-    },
-    {
-        "id": 'photoprism-unauth-exposure', "name": 'PhotoPrism - Unauthenticated Exposure',
-        "severity": 'high', "path": '/api/v1/config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'PhotoPrism - Unauthenticated Exposure (ported from nuclei template http/misconfiguration/photoprism-unauth-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['PhotoPrism'], 'condition': 'or'}],
-    },
-    {
-        "id": 'magento-config-disclosure', "name": 'Magento Configuration Panel - Detect',
-        "severity": 'high', "path": '/app/etc/local.xml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Magento Configuration Panel - Detect (ported from nuclei template http/exposures/configs/magento-config-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['* Magento', '<dbname>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'wazuh-default-login', "name": 'Wazuh - Default Login',
-        "severity": 'high', "path": '/app/login',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Wazuh - Default Login (ported from nuclei template http/default-logins/wazuh-default-login.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"username":', '"roles":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'hikvision-env', "name": 'Hikvision Springboot Env Actuator - Detect',
-        "severity": 'high', "path": '/artemis/env',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Hikvision Springboot Env Actuator - Detect (ported from nuclei template http/misconfiguration/hikvision-env.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['applicationConfig', 'activeProfiles', 'server.port', 'local.server.port', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json', 'application/vnd.spring-boot.actuator.v3+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'artifactory-anonymous-deploy', "name": 'Artifactory anonymous deploy',
-        "severity": 'high', "path": '/artifactory/ui/repodata?deploy=true',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Artifactory anonymous deploy (ported from nuclei template http/misconfiguration/artifactory-anonymous-deploy.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"repoKey"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-terminal-exposure', "name": 'Laravel Terminal - Exposed',
-        "severity": 'high', "path": '/asf/terminal',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Terminal - Exposed (ported from nuclei template http/misconfiguration/laravel-terminal-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Laravel Terminal', 'terminal.endpoint'], 'condition': 'or'}],
-    },
-    {
-        "id": 'auth-json', "name": 'Auth.json File - Disclosure',
-        "severity": 'high', "path": '/auth.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Auth.json File - Disclosure (ported from nuclei template http/exposures/files/auth-json.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"http-basic": {', '"username":', '"password":', '"github-oauth": {', '"github.com":', '"bitbucket-oauth":', '"consumer-key":', '"consumer-secret":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'call-com-installer', "name": 'Call.com Setup Page - Exposure',
-        "severity": 'high', "path": '/auth/setup',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Call.com Setup Page - Exposure (ported from nuclei template http/misconfiguration/installer/call-com-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Setup | Cal.com', 'Minimum 15 characters long</li>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'socks5-vpn-config', "name": 'Socks5 VPN - Sensitive File Disclosure',
-        "severity": 'high', "path": '/backup/config.xml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Socks5 VPN - Sensitive File Disclosure (ported from nuclei template http/exposures/files/socks5-vpn-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<config>', 'password=', 'username='], 'condition': 'or'}],
-    },
-    {
-        "id": 'avaya-phone-default-login', "name": 'Avaya Phone Web Interface - Default Login',
-        "severity": 'high', "path": '/cgi-bin/J100WebServer.cgi?Operation=0',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Avaya Phone Web Interface - Default Login (ported from nuclei template http/default-logins/avaya-phone-default-login.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['/cgi-bin/J100WebServer.cgi?Operation=211', 'id=\\', 'Invalid username or password'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauth-ckfinder', "name": 'CKFinder - Unauthenticated Exposure',
-        "severity": 'high', "path": '/ckfinder/ckfinder.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'CKFinder - Unauthenticated Exposure (ported from nuclei template http/misconfiguration/unauth-ckfinder.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>CKFinder</title>', 'CKFinderFrameWindow', 'var ckfinder = new CKFinder', 'CKFinder.start()'], 'condition': 'or'}],
-    },
-    {
-        "id": 'deos-openview-panel', "name": 'DEOS OPENview Admin Panel Unauthenticated Access',
-        "severity": 'high', "path": '/client/index.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'DEOS OPENview Admin Panel Unauthenticated Access (ported from nuclei template http/misconfiguration/deos-openview-admin.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>OPENview</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'collibra-properties', "name": 'Collibra Properties Exposure',
-        "severity": 'high', "path": '/collibra.properties',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Collibra Properties Exposure (ported from nuclei template http/exposures/configs/collibra-properties.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['collibra.url', 'collibra.port', 'collibra.user', 'collibra.password', 'bytes'], 'condition': 'or'}],
-    },
-    {
-        "id": 'prometheus-unauth', "name": 'Prometheus Monitoring System - Unauthenticated',
-        "severity": 'high', "path": '/config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Prometheus Monitoring System - Unauthenticated (ported from nuclei template http/misconfiguration/prometheus/prometheus-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['global:', 'scrape_configs:', 'scrape_interval'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauthenticated-zipkin', "name": 'Zipkin Discovery',
-        "severity": 'high', "path": '/config.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Zipkin Discovery (ported from nuclei template http/misconfiguration/unauthenticated-zipkin.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['environment', 'defaultLookback'], 'condition': 'or'}],
-    },
-    {
-        "id": 'config-properties', "name": 'Config Properties Exposure',
-        "severity": 'high', "path": '/config.properties',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Config Properties Exposure (ported from nuclei template http/exposures/configs/config-properties.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['bytes'], 'condition': 'or'}],
-    },
-    {
-        "id": 'rails-database-config', "name": 'Ruby on Rails Database Configuration File - Detect',
-        "severity": 'high', "path": '/config/database.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Ruby on Rails Database Configuration File - Detect (ported from nuclei template http/exposures/configs/rails-database-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['adapter:', 'database:', 'production:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'symfony-database-config', "name": 'Symfony Database Configuration File - Detect',
-        "severity": 'high', "path": '/config/databases.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Symfony Database Configuration File - Detect (ported from nuclei template http/exposures/configs/symfony-database-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['class:', 'param:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sphinxsearch-config', "name": 'Sphinx Search Config - Exposure',
-        "severity": 'high', "path": '/config/development.sphinx.conf',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Sphinx Search Config - Exposure (ported from nuclei template http/exposures/configs/sphinxsearch-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['sql_user', 'sql_pass', 'indexer'], 'condition': 'or'}],
-    },
-    {
-        "id": 'pcoweb-unauth', "name": 'pCOWeb - Unauth',
-        "severity": 'high', "path": '/config/pw_left_bar.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'pCOWeb - Unauth (ported from nuclei template http/misconfiguration/pcoweb-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['System is using', 'pCOWeb', 'Configuration'], 'condition': 'or'}],
-    },
-    {
-        "id": 'redmine-config', "name": 'Redmine Configuration File - Detect',
-        "severity": 'high', "path": '/configuration.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Redmine Configuration File - Detect (ported from nuclei template http/exposures/files/redmine-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['user_name', 'Redmine'], 'condition': 'or'}],
-    },
-    {
-        "id": 'jackett-installer', "name": 'Jackett - Installer',
-        "severity": 'high', "path": '/configure',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Jackett - Installer (ported from nuclei template http/misconfiguration/installer/jackett-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Jackett', 'Install</a>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aem-explorer-nodetypes', "name": 'Adobe AEM Explorer NodeTypes Exposure',
-        "severity": 'high', "path": '/crx/explorer/nodetypes/index.jsp',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Adobe AEM Explorer NodeTypes Exposure (ported from nuclei template http/misconfiguration/aem/aem-explorer-nodetypes.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['nodetypeadmin', 'Registered Node Types'], 'condition': 'or'}],
-    },
-    {
-        "id": 'darkstat-detect', "name": 'Detect Darkstat Reports',
-        "severity": 'high', "path": '/darkstat/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Darkstat Reports (ported from nuclei template http/exposures/logs/darkstat-detect.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['darkstat', '<title>Graphs', 'Measuring for', 'hosts</a>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'robomongo-credential', "name": 'RoboMongo Credential - Exposure',
-        "severity": 'high', "path": '/db/robomongo.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'RoboMongo Credential - Exposure (ported from nuclei template http/exposures/configs/robomongo-credential.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['databaseName', 'userPassword', 'serverHost'], 'condition': 'or'}],
-    },
-    {
-        "id": 'openbmcs-secret-disclosure', "name": 'OpenBMCS 2.4 - Information Disclosure',
-        "severity": 'high', "path": '/debug/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'OpenBMCS 2.4 - Information Disclosure (ported from nuclei template http/misconfiguration/openbmcs/openbmcs-secret-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['change_password_sqls', 'Index of /debug'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sftp-deployment-config', "name": 'Atom SFTP Configuration File - Detect',
-        "severity": 'high', "path": '/deployment-config.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Atom SFTP Configuration File - Detect (ported from nuclei template http/exposures/configs/sftp-deployment-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"host":', '"username":', '"password":', '"remotePath":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'druid-monitor', "name": 'Alibaba Druid Monitor Unauthorized Access',
-        "severity": 'high', "path": '/druid/index.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Alibaba Druid Monitor Unauthorized Access (ported from nuclei template http/misconfiguration/druid-monitor.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Druid Stat Index</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'spip-install', "name": 'SPIP Install - Exposure',
-        "severity": 'high', "path": '/ecrire/?exec=install',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SPIP Install - Exposure (ported from nuclei template http/misconfiguration/installer/spip-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Installing publication system...', 'SPIP'], 'condition': 'or'}],
-    },
-    {
-        "id": 'elmah-log-file', "name": 'ELMAH Exposure',
-        "severity": 'high', "path": '/elmah',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ELMAH Exposure (ported from nuclei template http/exposures/logs/elmah-log-file.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Error Log for'], 'condition': 'or'}],
-    },
-    {
-        "id": 'ftp-credentials-exposure', "name": 'FTP Credentials Exposure',
-        "severity": 'high', "path": '/ftpsync.settings',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'FTP Credentials Exposure (ported from nuclei template http/exposures/configs/ftp-credentials-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['FTPSync', 'overwrite_newer_prevention', 'default_folder_permissions'], 'condition': 'or'}],
-    },
-    {
-        "id": 'gocd-cruise-configuration', "name": 'GoCd Cruise Configuration disclosure',
-        "severity": 'high', "path": '/go/add-on/business-continuity/api/cruise_config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'GoCd Cruise Configuration disclosure (ported from nuclei template http/misconfiguration/gocd/gocd-cruise-configuration.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['server agentAutoRegisterKey', 'webhookSecret', 'tokenGenerationKey'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauth-axyom-network-manager', "name": 'Unauthenticated Axyom Network Manager',
-        "severity": 'high', "path": '/home',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Unauthenticated Axyom Network Manager (ported from nuclei template http/misconfiguration/unauth-axyom-network-manager.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Axyom Network Manager'], 'condition': 'or'}],
-    },
-    {
-        "id": 'freshrss-unauth', "name": 'Freshrss Admin Dashboard - Exposed',
-        "severity": 'high', "path": '/i/?a=logs',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Freshrss Admin Dashboard - Exposed (ported from nuclei template http/misconfiguration/freshrss-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['a=logout', 'FreshRSS', 'c=user&amp;a=profile'], 'condition': 'or'}],
-    },
-    {
-        "id": 'freshrss-installer', "name": 'FreshRSS - Installation',
-        "severity": 'high', "path": '/i/?rid',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'FreshRSS - Installation (ported from nuclei template http/misconfiguration/installer/freshrss-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Installation · FreshRSS'], 'condition': 'or'}],
-    },
-    {
-        "id": 'icinga-installer', "name": 'Icinga Web 2 Installer Exposure',
-        "severity": 'high', "path": '/icingaweb2/setup',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Icinga Web 2 Installer Exposure (ported from nuclei template http/misconfiguration/installer/icinga-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Welcome to the configuration of Icinga Web 2', 'Setup Token'], 'condition': 'or'}],
-    },
-    {
-        "id": 'concrete-installer', "name": 'Concrete Installer',
-        "severity": 'high', "path": '/index.php/install',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Concrete Installer (ported from nuclei template http/misconfiguration/installer/concrete-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['install concrete', 'choose language'], 'condition': 'or'}],
-    },
-    {
-        "id": 'magento-installer', "name": 'Magento Installation Wizard',
-        "severity": 'high', "path": '/index.php/install/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Magento Installation Wizard (ported from nuclei template http/misconfiguration/installer/magento-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Magento Installation Wizard', "Welcome to Magento's Installation Wizard!"], 'condition': 'or'}],
-    },
-    {
-        "id": 'testrail-install', "name": 'TestRail Installation Wizard',
-        "severity": 'high', "path": '/index.php?/installer',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'TestRail Installation Wizard (ported from nuclei template http/misconfiguration/installer/testrail-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['TestRail Installation Wizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'phpipam-installer', "name": 'PHP IPAM Installation Page - Exposed',
-        "severity": 'high', "path": '/index.php?page=install',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'PHP IPAM Installation Page - Exposed (ported from nuclei template http/misconfiguration/installer/phpipam-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>phpipam installation</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'freescout-installer', "name": 'FreeScout Installer Exposure',
-        "severity": 'high', "path": '/install',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'FreeScout Installer Exposure (ported from nuclei template http/misconfiguration/installer/freescout-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['FreeScout Installer', 'Easy Installation and Setup Wizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'adguard-installer', "name": 'AdGuard - Installation',
-        "severity": 'high', "path": '/install.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'AdGuard - Installation (ported from nuclei template http/misconfiguration/installer/adguard-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Setup AdGuard Home'], 'condition': 'or'}],
-    },
-    {
-        "id": 'emlog-installer', "name": 'Emlog Pro - Installation',
-        "severity": 'high', "path": '/install.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Emlog Pro - Installation (ported from nuclei template http/misconfiguration/installer/emlog-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['>MySQL', 'install.php?action=install', 'emlog'], 'condition': 'or'}],
-    },
-    {
-        "id": 'drupal-install', "name": 'Drupal Install',
-        "severity": 'high', "path": '/install.php?profile=default',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Drupal Install (ported from nuclei template http/misconfiguration/installer/drupal-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Choose language | Drupal</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'tasmota-install', "name": 'Tasmota Installer Exposure',
-        "severity": 'high', "path": '/install/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Tasmota Installer Exposure (ported from nuclei template http/misconfiguration/installer/tasmota-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Install Tasmota', 'Tasmota Installer'], 'condition': 'or'}],
-    },
-    {
-        "id": 'phpbb-installer', "name": 'phpBB Installation File Exposure',
-        "severity": 'high', "path": '/install/app.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'phpBB Installation File Exposure (ported from nuclei template http/misconfiguration/installer/phpbb-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Installation Panel', 'Introduction'], 'condition': 'or'}],
-    },
-    {
-        "id": 'librenms-installer', "name": 'LibreNMS Installation Page - Exposure',
-        "severity": 'high', "path": '/install/checks',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'LibreNMS Installation Page - Exposure (ported from nuclei template http/misconfiguration/installer/librenms-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['LibreNMS Install'], 'condition': 'or'}],
-    },
-    {
-        "id": 'strongshop-installer', "name": 'StrongShop Installer - Exposure',
-        "severity": 'high', "path": '/install/index.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'StrongShop Installer - Exposure (ported from nuclei template http/misconfiguration/installer/strongshop-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['StrongShop', 'id="install'], 'condition': 'or'}],
-    },
-    {
-        "id": 'eyoucms-installer', "name": 'EyouCMS - Installation',
-        "severity": 'high', "path": '/install/index.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'EyouCMS - Installation (ported from nuclei template http/misconfiguration/installer/eyoucms-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['EyouCms', '/install/index.php?step=2', '使用协议</p>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'easy-wi-installer', "name": 'Easy-WI Installation Page - Exposure',
-        "severity": 'high', "path": '/install/install.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Easy-WI Installation Page - Exposure (ported from nuclei template http/misconfiguration/installer/easy-wi-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Welcome to the Easy-WI installer!'], 'condition': 'or'}],
-    },
-    {
-        "id": 'growi-installer', "name": 'GROWI Installer - Exposure',
-        "severity": 'high', "path": '/installer',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'GROWI Installer - Exposure (ported from nuclei template http/misconfiguration/installer/growi-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Installer - GROWI</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'orangehrm-installer', "name": 'OrangeHrm Installer',
-        "severity": 'high', "path": '/installer/installerUI.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'OrangeHrm Installer (ported from nuclei template http/misconfiguration/installer/orangehrm-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['OrangeHRM Web Installation Wizard', 'admin user creation'], 'condition': 'or'}],
-    },
-    {
-        "id": 'webmethod-integration-default-login', "name": 'WebMethod Integration Server Default Login',
-        "severity": 'high', "path": '/invoke/pub.file/getFile',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'WebMethod Integration Server Default Login (ported from nuclei template http/default-logins/webmethod/webmethod-integration-default-login.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['com.wm.app.b2b.server', 'No filename supplied', 'com.wm.app.b2b.server.AccessException', 'Invalid credentials'], 'condition': 'or'}],
-    },
-    {
-        "id": 'elasticsearch-default-login', "name": 'ElasticSearch - Default Login',
-        "severity": 'high', "path": '/login',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ElasticSearch - Default Login (ported from nuclei template http/default-logins/elasticsearch/elasticsearch-default-login.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Set-Cookie: sid=', 'kbn-license-sig:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'servicenow-title-injection', "name": 'Service Now - Title Injection',
-        "severity": 'high', "path": '/login.do?jvar_page_title=<style><foo>Injected Title</foo></style>',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Service Now - Title Injection (ported from nuclei template http/misconfiguration/servicenow-title-injection.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title><style><foo>Injected Title</foo></style></title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'dell-idrac-default-login', "name": 'Dell iDRAC6/7/8 Default Login',
-        "severity": 'high', "path": '/login.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Dell iDRAC6/7/8 Default Login (ported from nuclei template http/default-logins/dell/dell-idrac-default-login.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<authResult>0</authResult>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'django-secret-key', "name": 'Django Secret Key Exposure',
-        "severity": 'high', "path": '/manage.py',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Django Secret Key Exposure (ported from nuclei template http/exposures/files/django-secret-key.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SECRET_KEY ='], 'condition': 'or'}],
-    },
-    {
-        "id": 'unifi-wizard-install', "name": 'UniFi Wizard Installer',
-        "severity": 'high', "path": '/manage/wizard/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'UniFi Wizard Installer (ported from nuclei template http/misconfiguration/installer/unifi-wizard-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['UniFi Wizard', 'app-unifi-wizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'nagios-logserver-installer', "name": 'Nagios Log Server - Install',
-        "severity": 'high', "path": '/nagioslogserver/install',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Nagios Log Server - Install (ported from nuclei template http/misconfiguration/installer/nagios-logserver-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Nagios Log Server', 'Install</a>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'apache-nifi-unauth', "name": 'Apache NiFi - Unauthenticated Access',
-        "severity": 'high', "path": '/nifi-api/access/config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Apache NiFi - Unauthenticated Access (ported from nuclei template http/misconfiguration/apache/apache-nifi-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"supportsLogin":false}'], 'condition': 'or'}],
-    },
-    {
-        "id": 'private-key-exposure', "name": 'Private key exposure via helper detector',
-        "severity": 'high', "path": '/node_modules/mqtt/test/helpers/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Private key exposure via helper detector (ported from nuclei template http/misconfiguration/private-key-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of /node_modules/mqtt/test/helpers', 'Parent Directory'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-nova-unauth', "name": 'Laravel Nova - Unauthenticated Admin Panel Access',
-        "severity": 'high', "path": '/nova/dashboards/main',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Nova - Unauthenticated Admin Panel Access (ported from nuclei template http/misconfiguration/laravel-nova-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Nova.booting', 'nova-resources', 'nova-login', '/nova/login'], 'condition': 'or'}],
-    },
-    {
-        "id": 'parameters-config', "name": 'Parameters.yml - File Discovery',
-        "severity": 'high', "path": '/parameters.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Parameters.yml - File Discovery (ported from nuclei template http/exposures/configs/parameters-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['parameters:', 'database_user', 'database_password'], 'condition': 'or'}],
-    },
-    {
-        "id": 'pmm-installer', "name": 'PMM Installation Wizard',
-        "severity": 'high', "path": '/password-page/ovf/account-credentials-ovf',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'PMM Installation Wizard (ported from nuclei template http/misconfiguration/installer/pmm-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['PMM Installation Wizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'shopware-installer', "name": 'Shopware Installer',
-        "severity": 'high', "path": '/public/recovery/install/index.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Shopware Installer (ported from nuclei template http/misconfiguration/installer/shopware-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Setup | Shopware', 'install'], 'condition': 'or'}],
-    },
-    {
-        "id": 'servicestack-requestlogs', "name": 'ServiceStack Request Logs - Unauthenticated Access',
-        "severity": 'high', "path": '/requestlogs',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ServiceStack Request Logs - Unauthenticated Access (ported from nuclei template http/exposures/logs/servicestack-requestlogs.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"Results":[', '"Usage":{'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sabnzbd-installer', "name": 'SABnzbd Quick-Start Wizard - Exposure',
-        "severity": 'high', "path": '/sabnzbd/wizard/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SABnzbd Quick-Start Wizard - Exposure (ported from nuclei template http/misconfiguration/installer/sabnzbd-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SABnzbd Quick-Start Wizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'searchreplacedb2-exposure', "name": 'Safe Search Replace Exposure',
-        "severity": 'high', "path": '/searchreplacedb2.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Safe Search Replace Exposure (ported from nuclei template http/misconfiguration/searchreplacedb2-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Database details', 'Safe Search Replace'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauthenticated-prtg', "name": 'PRTG Traffic Grapher - Unauthenticated Access',
-        "severity": 'high', "path": '/sensorlist.htm',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'PRTG Traffic Grapher - Unauthenticated Access (ported from nuclei template http/misconfiguration/unauthenticated-prtg.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['PRTG Traffic Grapher'], 'condition': 'or'}],
-    },
-    {
-        "id": 'openemr-setup-installer', "name": 'OpenEMR Setup Installation Page - Exposure',
-        "severity": 'high', "path": '/setup.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'OpenEMR Setup Installation Page - Exposure (ported from nuclei template http/misconfiguration/installer/openemr-setup-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>OpenEMR Setup Tool</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'modx-installer', "name": 'ModX CMS - Unfinished Installation',
-        "severity": 'high', "path": '/setup/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ModX CMS - Unfinished Installation (ported from nuclei template http/misconfiguration/installer/modx-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ModX Revolution', 'installer-steps'], 'condition': 'or'}],
-    },
-    {
-        "id": 'openfire-setup', "name": 'Openfire Setup - Exposure',
-        "severity": 'high', "path": '/setup/index.jsp',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Openfire Setup - Exposure (ported from nuclei template http/misconfiguration/installer/openfire-setup.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Welcome to Openfire Setup'], 'condition': 'or'}],
-    },
-    {
-        "id": 'phpmyfaq-installer', "name": 'phpMyFAQ Installation - Exposure',
-        "severity": 'high', "path": '/setup/index.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'phpMyFAQ Installation - Exposure (ported from nuclei template http/misconfiguration/installer/phpmyfaq-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>phpMyFAQ', 'Setup</title>', 'phpmyfaq-setup'], 'condition': 'or'}],
-    },
-    {
-        "id": 'profittrailer-installer', "name": 'ProfitTrailer Setup Page - Exposure',
-        "severity": 'high', "path": '/setup/license',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ProfitTrailer Setup Page - Exposure (ported from nuclei template http/misconfiguration/installer/profittrailer-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ProfitTrailer Setup'], 'condition': 'or'}],
-    },
-    {
-        "id": 'azuracast-installer', "name": 'AzuraCast - Unfinished Installation',
-        "severity": 'high', "path": '/setup/register',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'AzuraCast - Unfinished Installation (ported from nuclei template http/misconfiguration/installer/azuracast-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Set Up AzuraCast', 'SetupRegister'], 'condition': 'or'}],
-    },
-    {
-        "id": 'confluence-installer', "name": 'Confluence Installation Page - Exposure',
-        "severity": 'high', "path": '/setup/setupcluster-start.action',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Confluence Installation Page - Exposure (ported from nuclei template http/misconfiguration/installer/confluence-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Choose your deployment type - Confluence'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sftp-credentials-exposure', "name": 'SFTP Configuration File - Credentials Exposure',
-        "severity": 'high', "path": '/sftp-config.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SFTP Configuration File - Credentials Exposure (ported from nuclei template http/exposures/configs/sftp-credentials-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"host":', '"user":', '"password":', '"remote_path":', 'file_permissions', 'extra_list_connections'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-sessions-exposure', "name": 'Laravel Sessions Folder Exposure',
-        "severity": 'high', "path": '/storage/framework/sessions/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Sessions Folder Exposure (ported from nuclei template http/misconfiguration/laravel-sessions-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of', 'Parent Directory', '<title>Index of', 'Directory listing for'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-log-file', "name": 'Laravel log file publicly accessible',
-        "severity": 'high', "path": '/storage/logs/laravel.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel log file publicly accessible (ported from nuclei template http/exposures/logs/laravel-log-file.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['InvalidArgumentException', 'local.ERROR', 'ErrorException', 'syntax error', 'text/x-log'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aem-felix-console', "name": 'Adobe Experience Manager Felix Console - Default Login',
-        "severity": 'high', "path": '/system/console/bundles',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Adobe Experience Manager Felix Console - Default Login (ported from nuclei template http/default-logins/aem/aem-felix-console.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Adobe Experience Manager Web Console - Bundles</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'osticket-installer', "name": 'osTicket Installer Panel - Detect',
-        "severity": 'high', "path": '/upload/setup/install.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'osTicket Installer Panel - Detect (ported from nuclei template http/misconfiguration/installer/osticket-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>osTicket Installer', 'already installed'], 'condition': 'or'}],
-    },
-    {
-        "id": 'openstack-user-secrets', "name": 'OpenStack User Secrets Exposure',
-        "severity": 'high', "path": '/user_secrets.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'OpenStack User Secrets Exposure (ported from nuclei template http/exposures/files/openstack-user-secrets.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['_password:', 'OpenStack environment'], 'condition': 'or'}],
-    },
-    {
-        "id": 'gitlab-uninitialized-password', "name": 'Uninitialized GitLab instances',
-        "severity": 'high', "path": '/users/sign_in',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Uninitialized GitLab instances (ported from nuclei template http/misconfiguration/gitlab/gitlab-uninitialized-password.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Change your password', 'New password', 'Confirm new password', 'gitlab_session'], 'condition': 'or'}],
-    },
-    {
-        "id": 'http-etcd-unauthenticated-api-data-leak', "name": 'etcd Unauthenticated HTTP API Leak',
-        "severity": 'high', "path": '/v2/auth/roles',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'etcd Unauthenticated HTTP API Leak (ported from nuclei template http/misconfiguration/etcd-unauthenticated-api.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"roles"', '"permissions"', '"role"', '"kv"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauth-etcd-server', "name": 'Etcd Server - Unauthenticated Access',
-        "severity": 'high', "path": '/v2/keys/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Etcd Server - Unauthenticated Access (ported from nuclei template http/misconfiguration/kubernetes/unauth-etcd-server.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"node":', '"key":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'ventrilo-config', "name": 'Ventrilo Configuration File - Detect',
-        "severity": 'high', "path": '/ventrilo_srv.ini',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Ventrilo Configuration File - Detect (ported from nuclei template http/exposures/configs/ventrilo-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['[Server]', 'Phonetic'], 'condition': 'or'}],
-    },
-    {
-        "id": 'selenium-exposure', "name": 'Selenium - Node Exposure',
-        "severity": 'high', "path": '/wd/hub',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Selenium - Node Exposure (ported from nuclei template http/misconfiguration/selenium-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['WebDriverRequest', '<title>WebDriver Hub</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sftpgo-admin-setup', "name": 'SFTPGo Admin - Setup',
-        "severity": 'high', "path": '/web/admin/setup',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SFTPGo Admin - Setup (ported from nuclei template http/misconfiguration/sftpgo-admin-setup.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SFTPGo - Setup', 'SFTPGo you need to create an admin user'], 'condition': 'or'}],
-    },
-    {
-        "id": 'lvmeng-uts-disclosure', "name": 'Lvmeng - UTS Disclosure',
-        "severity": 'high', "path": '/webapi/v1/system/accountmanage/account',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Lvmeng - UTS Disclosure (ported from nuclei template http/exposures/configs/lvmeng-uts-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['nsfocus_uts', 'MANAGER_IP'], 'condition': 'or'}],
-    },
-    {
-        "id": 'tautulli-install', "name": 'Tautulli - Exposed Installation',
-        "severity": 'high', "path": '/welcome',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Tautulli - Exposed Installation (ported from nuclei template http/misconfiguration/installer/tautulli-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Tautulli - Welcome', 'Tautulli Setup Wizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'invicti-enterprise-installer', "name": 'Invicti Enterprise Installation Page - Exposure',
-        "severity": 'high', "path": '/wizard/database/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Invicti Enterprise Installation Page - Exposure (ported from nuclei template http/misconfiguration/installer/invicti-enterprise-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Invicti Enterprise - Installation Wizard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'cube-105-install', "name": 'Cube-105 - Exposed Installation',
-        "severity": 'high', "path": '/wizard/wizard.cs',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Cube-105 - Exposed Installation (ported from nuclei template http/misconfiguration/installer/cube-105-install.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Cube-105 Setup Wizard', 'initial setup'], 'condition': 'or'}],
-    },
-    {
-        "id": 'revive-adserver-installer', "name": 'Revive Adserver - Exposed Installer',
-        "severity": 'high', "path": '/www/admin/install.php?action=welcome',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Revive Adserver - Exposed Installer (ported from nuclei template http/misconfiguration/installer/revive-adserver-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Installing Revive Adserver', 'installer'], 'condition': 'or'}],
-    },
-    {
-        "id": 'appveyor-configuration-file', "name": 'AppVeyor Configuration Page - Detect',
-        "severity": 'medium', "path": '/.appveyor.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'AppVeyor Configuration Page - Detect (ported from nuclei template http/exposures/configs/appveyor-configuration-file.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['install:', 'test_script:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aws-config', "name": 'AWS Configuration - Detect',
-        "severity": 'medium', "path": '/.aws/config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'AWS Configuration - Detect (ported from nuclei template http/exposures/configs/aws-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['[default]'], 'condition': 'or'}],
-    },
-    {
-        "id": 'azure-pipelines-exposed', "name": 'Azure Pipelines Configuration File Disclosure',
-        "severity": 'medium', "path": '/.azure-pipelines.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Azure Pipelines Configuration File Disclosure (ported from nuclei template http/exposures/files/azure-pipelines-exposed.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['trigger:', 'pool:', 'variables:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'circleci-ssh-config', "name": 'CircleCI SSH Configuration - Detect',
-        "severity": 'medium', "path": '/.circleci/ssh-config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'CircleCI SSH Configuration - Detect (ported from nuclei template http/exposures/configs/circleci-ssh-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Host', 'HostName', 'IdentityFile'], 'condition': 'or'}],
-    },
-    {
-        "id": 'claude-settings-exposure', "name": 'Claude Code Project Settings Exposure',
-        "severity": 'medium', "path": '/.claude/settings.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Claude Code Project Settings Exposure (ported from nuclei template http/exposures/configs/claude-settings-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['text/json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'karma-config-js', "name": 'Karma Configuration File - Detect',
-        "severity": 'medium', "path": '/.config/karma.conf.js',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Karma Configuration File - Detect (ported from nuclei template http/exposures/configs/karma-config-js.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['// Karma configuration', 'module.exports'], 'condition': 'or'}],
-    },
-    {
-        "id": 'flow-config-exposure', "name": 'Flow Configuration - Exposure',
-        "severity": 'medium', "path": '/.flowconfig',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Flow Configuration - Exposure (ported from nuclei template http/exposures/configs/flow-config-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['[include]', '[ignore]', 'build'], 'condition': 'or'}],
-    },
-    {
-        "id": 'git-credentials-disclosure', "name": 'Git Credentials - Detect',
-        "severity": 'medium', "path": '/.git-credentials',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Git Credentials - Detect (ported from nuclei template http/exposures/configs/git-credentials-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['https://', '@github.com'], 'condition': 'or'}],
-    },
-    {
-        "id": 'git-config-detect', "name": 'Git Configuration - Detect',
-        "severity": 'medium', "path": '/.git/config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Git Configuration - Detect (ported from nuclei template http/exposures/configs/git-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['[credentials]', '[core]'], 'condition': 'or'}],
-    },
-    {
-        "id": 'gitlab-ci-yml', "name": 'GitLab CI YAML - Exposure',
-        "severity": 'medium', "path": '/.gitlab-ci.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'GitLab CI YAML - Exposure (ported from nuclei template http/exposures/files/gitlab-ci-yml.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['variables:', 'before_script:', 'stage: build', 'script:', 'image:', 'releasePath:', 'sshUser:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'exposed-hg', "name": 'HG Configuration - Detect',
-        "severity": 'medium', "path": '/.hg/hgrc',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'HG Configuration - Detect (ported from nuclei template http/exposures/configs/exposed-hg.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['[paths]', 'default'], 'condition': 'or'}],
-    },
-    {
-        "id": 'ssh-authorized-keys', "name": 'SSH Authorized Keys File - Detect',
-        "severity": 'medium', "path": '/.ssh/authorized_keys',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SSH Authorized Keys File - Detect (ported from nuclei template http/exposures/configs/ssh-authorized-keys.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ssh-dss', 'ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256'], 'condition': 'or'}],
-    },
-    {
-        "id": 'svn-wc-db', "name": 'SVN wc.db File Exposure',
-        "severity": 'medium', "path": '/.svn/wc.db',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SVN wc.db File Exposure (ported from nuclei template http/exposures/files/svn-wc-db.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SQLite format', 'WCROOT'], 'condition': 'or'}],
-    },
-    {
-        "id": 'espeasy-installer', "name": 'ESPEasy Installation Exposure',
-        "severity": 'medium', "path": '/ESPEasy',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ESPEasy Installation Exposure (ported from nuclei template http/misconfiguration/installer/espeasy-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Install ESPEasy'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aspnet-launchsettings-exposure', "name": 'ASP.NET Launch Settings - Exposure',
-        "severity": 'medium', "path": '/Properties/launchSettings.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ASP.NET Launch Settings - Exposure (ported from nuclei template http/exposures/files/aspnet-launchsettings-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['profiles', 'iisSettings', 'commandName', 'launchBrowser'], 'condition': 'or'}],
-    },
-    {
-        "id": 'jellyfin-public-users-exposure', "name": 'Jellyfin Public Users - Exposure',
-        "severity": 'medium', "path": '/Users/Public',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Jellyfin Public Users - Exposure (ported from nuclei template http/misconfiguration/jellyfin-public-users-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"Name"', '"ServerId"', '"Id"', '"Policy"', '"Configuration"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-clockwork-exposure', "name": 'Laravel Clockwork - Sensitive Information Exposure',
-        "severity": 'medium', "path": '/__clockwork',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Clockwork - Sensitive Information Exposure (ported from nuclei template http/misconfiguration/laravel-clockwork-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"__meta":', '"toolbar":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'pyramid-debug-toolbar', "name": 'Pyramid Debug Toolbar',
-        "severity": 'medium', "path": '/_debug_toolbar/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Pyramid Debug Toolbar (ported from nuclei template http/exposures/logs/pyramid-debug-toolbar.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Pyramid Debug Toolbar</title>', 'Pyramid DebugToolbar</a>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-debugbar-exposure', "name": 'Laravel Debugbar - Sensitive Information Exposure',
-        "severity": 'medium', "path": '/_debugbar/open',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Debugbar - Sensitive Information Exposure (ported from nuclei template http/misconfiguration/laravel-debugbar-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['debugbar'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-debug-enabled', "name": 'Laravel Debug Enabled',
-        "severity": 'medium', "path": '/_ignition/health-check',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Debug Enabled (ported from nuclei template http/misconfiguration/laravel-debug-enabled.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['can_execute_commands'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-ignition-log-viewer', "name": 'Laravel Ignition - Log Viewer Information Disclosure',
-        "severity": 'medium', "path": '/_ignition/logs',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Ignition - Log Viewer Information Disclosure (ported from nuclei template http/exposures/logs/laravel-ignition-log-viewer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['{"log_messages"', 'exception'], 'condition': 'or'}],
-    },
-    {
-        "id": 'vercel-source-exposure', "name": 'Vercel Source Code Exposure',
-        "severity": 'medium', "path": '/_src',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Vercel Source Code Exposure (ported from nuclei template http/misconfiguration/vercel-source-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Deployment Source</title>', 'Deployment Source – Dashboard – Vercel', '<title>Login – Vercel</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'exposed-sharepoint-list', "name": 'Sharepoint List - Detect',
-        "severity": 'medium', "path": '/_vti_bin/lists.asmx?WSDL',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Sharepoint List - Detect (ported from nuclei template http/exposures/configs/exposed-sharepoint-list.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['GetListResponse', 'GetList'], 'condition': 'or'}],
-    },
-    {
-        "id": 'gcloud-access-token', "name": 'Google Cloud Access Token',
-        "severity": 'medium', "path": '/access_tokens.db',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Google Cloud Access Token (ported from nuclei template http/exposures/files/gcloud-access-token.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SQLite', 'access_token'], 'condition': 'or'}],
-    },
-    {
-        "id": 'amr-printer-management-unauth', "name": 'AMR Printer Management Dashboard - Exposure',
-        "severity": 'medium', "path": '/amr',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'AMR Printer Management Dashboard - Exposure (ported from nuclei template http/misconfiguration/amr-printer-management-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['AMR Printer Management', '<span>Basic Setup', '<span>Log'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sonarqube-projects-disclosure', "name": 'SonarQube - Information Disclosure',
-        "severity": 'medium', "path": '/api/components/search_projects',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SonarQube - Information Disclosure (ported from nuclei template http/misconfiguration/sonarqube-projects-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"visibility":"public"', '{"organization'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-horizon-unauth', "name": 'Laravel Horizon Dashboard - Unauthenticated',
-        "severity": 'medium', "path": '/api/stats',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Horizon Dashboard - Unauthenticated (ported from nuclei template http/misconfiguration/laravel-horizon-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['queueWithMaxRuntime', 'recentJobs'], 'condition': 'or'}],
-    },
-    {
-        "id": 'mailpit-app-info-disclosure', "name": 'Mailpit App - Information Disclosure',
-        "severity": 'medium', "path": '/api/v1/messages',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Mailpit App - Information Disclosure (ported from nuclei template http/misconfiguration/mailpit-app-info-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"messages":', '"ID":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'apache-pinot-config', "name": 'Apache Pinot - Exposure',
-        "severity": 'medium', "path": '/appconfigs',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Apache Pinot - Exposure (ported from nuclei template http/exposures/configs/apache-pinot-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"systemConfig"', '"pinotConfig"', '"jvmConfig"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'apollo-adminservice-unauth', "name": 'Apollo Admin Service - Unauthenticated Access',
-        "severity": 'medium', "path": '/apps',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Apollo Admin Service - Unauthenticated Access (ported from nuclei template http/misconfiguration/apollo-adminservice-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['appId', 'orgName', 'ownerName', 'dataChangeCreatedBy'], 'condition': 'or'}],
-    },
-    {
-        "id": 'azure-instrumentation-key-exposure', "name": 'Azure Instrumentation Key - Exposure',
-        "severity": 'medium', "path": '/appsettings.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Azure Instrumentation Key - Exposure (ported from nuclei template http/exposures/tokens/azure/azure-instrumentation-key-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['InstrumentationKey', 'APPINSIGHTS_INSTRUMENTATIONKEY', '<InstrumentationKey>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'appspec-yml-disclosure', "name": 'Appspec YML/YAML - Detect',
-        "severity": 'medium', "path": '/appspec.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Appspec YML/YAML - Detect (ported from nuclei template http/exposures/configs/appspec-yml-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['version:', 'files:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'jfrog-artifactory-build-exposure', "name": 'JFrog Artifactory Build - Exposure',
-        "severity": 'medium', "path": '/artifactory/api/build',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'JFrog Artifactory Build - Exposure (ported from nuclei template http/exposures/configs/jfrog-artifactory-build-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"builds"', '"uri"', '"lastStarted"', 'application/vnd.org.jfrog'], 'condition': 'or'}],
-    },
-    {
-        "id": 'service-account-credentials', "name": 'Service Account Credentials File Disclosure',
-        "severity": 'medium', "path": '/assets/other/service-account-credentials.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Service Account Credentials File Disclosure (ported from nuclei template http/exposures/files/service-account-credentials.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"private_key_id":', '"private_key":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'behat-config', "name": 'Behat Configuration File - Detect',
-        "severity": 'medium', "path": '/behat.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Behat Configuration File - Detect (ported from nuclei template http/exposures/configs/behat-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['default:', 'paths:', 'suites:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'bitrix-log-file-disclosure', "name": 'Bitrix Site Manager - Log File Disclosure',
-        "severity": 'medium', "path": '/bitrix/modules/updater.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Bitrix Site Manager - Log File Disclosure (ported from nuclei template http/exposures/logs/bitrix-log-file-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['LICENSE_KEY', 'CUpdateClient', 'UPD_SUCCESS', 'UPD_ERROR', 'SUPD_VER', 'bitm_'], 'condition': 'or'}],
-    },
-    {
-        "id": 'cacti-log-exposure', "name": 'Cacti Log - Exposure',
-        "severity": 'medium', "path": '/cacti/log/cacti.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Cacti Log - Exposure (ported from nuclei template http/exposures/logs/cacti-log-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SYSTEM STATS'], 'condition': 'or'}],
-    },
-    {
-        "id": 'oracle-cgi-printenv', "name": 'Oracle CGI printenv - Information Disclosure',
-        "severity": 'medium', "path": '/cgi-bin/printenv',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Oracle CGI printenv - Information Disclosure (ported from nuclei template http/exposures/configs/oracle-cgi-printenv.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['DOCUMENT_ROOT="'], 'condition': 'or'}],
-    },
-    {
-        "id": 'cgi-printenv', "name": 'Test CGI Script - Detect',
-        "severity": 'medium', "path": '/cgi-bin/printenv.pl',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Test CGI Script - Detect (ported from nuclei template http/exposures/configs/cgi-printenv.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['MYSQL_HOME', 'OPENSSL_CONF', 'REMOTE_ADDR', 'SERVER_ADMIN', 'Environment Variables:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'cloud-config', "name": 'Cloud Config File Exposure',
-        "severity": 'medium', "path": '/cloud-config.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Cloud Config File Exposure (ported from nuclei template http/exposures/files/cloud-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ssh_authorized_keys', '#cloud-config'], 'condition': 'or'}],
-    },
-    {
-        "id": 'cobbler-exposed-directory', "name": 'Exposed Cobbler Directories',
-        "severity": 'medium', "path": '/cobbler/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Exposed Cobbler Directories (ported from nuclei template http/misconfiguration/cobbler-exposed-directory.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of /cobbler', 'Index of /cblr'], 'condition': 'or'}],
-    },
-    {
-        "id": 'apache-hive-config', "name": 'Apache Hive Configuration - Exposure',
-        "severity": 'medium', "path": '/conf',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Apache Hive Configuration - Exposure (ported from nuclei template http/exposures/configs/apache-hive-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['hive.conf.', '<configuration>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'configuration-listing', "name": 'Sensitive Configuration Files Listing - Detect',
-        "severity": 'medium', "path": '/config/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Sensitive Configuration Files Listing - Detect (ported from nuclei template http/exposures/configs/configuration-listing.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of /config', 'Parent Directory'], 'condition': 'or'}],
-    },
-    {
-        "id": 'rails-secret-token-disclosure', "name": 'Ruby on Rails Secret Token Disclosure',
-        "severity": 'medium', "path": '/config/initializers/secret_token.rb',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Ruby on Rails Secret Token Disclosure (ported from nuclei template http/exposures/files/rails-secret-token-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['secret_key_base =', 'config.secret_token ='], 'condition': 'or'}],
-    },
-    {
-        "id": 'pghero-dashboard-exposure', "name": 'PgHero Dashboard Exposure Panel - Detect',
-        "severity": 'medium', "path": '/connections',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'PgHero Dashboard Exposure Panel - Detect (ported from nuclei template http/misconfiguration/pghero-dashboard-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>PgHero / Connections</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aem-dump-contentnode', "name": 'AEM Dump Content Node Properties',
-        "severity": 'medium', "path": '/content.infinity.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'AEM Dump Content Node Properties (ported from nuclei template http/misconfiguration/aem/aem-dump-contentnode.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"rep:privileges":['], 'condition': 'or'}],
-    },
-    {
-        "id": 'gcloud-credentials', "name": 'Google Cloud Credentials',
-        "severity": 'medium', "path": '/credentials.db',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Google Cloud Credentials (ported from nuclei template http/exposures/files/gcloud-credentials.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SQLite', 'client_id'], 'condition': 'or'}],
-    },
-    {
-        "id": 'credentials-json', "name": 'Credentials File Disclosure',
-        "severity": 'medium', "path": '/credentials.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Credentials File Disclosure (ported from nuclei template http/exposures/files/credentials-json.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"client_secret":', '"client_id":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'unauth-fastvue-dashboard', "name": 'Fastvue Dashboard Panel - Unauthenticated Detect',
-        "severity": 'medium', "path": '/dashboard.aspx',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Fastvue Dashboard Panel - Unauthenticated Detect (ported from nuclei template http/misconfiguration/unauth-fastvue-dashboard.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Fastvue Sophos Reporter</title>', '<title>Fastvue Reporter for SonicWall</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'lightstreamer-dashboard-exposure', "name": 'Lightstreamer Dashboard Exposure',
-        "severity": 'medium', "path": '/dashboard/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Lightstreamer Dashboard Exposure (ported from nuclei template http/misconfiguration/lightstreamer-dashboard-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Lightstreamer Monitoring Dashboard', 'performance'], 'condition': 'or'}],
-    },
-    {
-        "id": 'db-xml-file', "name": 'db.xml File - Detect',
-        "severity": 'medium', "path": '/db.xml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'db.xml File - Detect (ported from nuclei template http/exposures/files/db-xml-file.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<ServerName>', '<DBPASS>', '<DBtype>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'jboss-seam-debug-page', "name": 'Jboss Seam Debug Page Enabled',
-        "severity": 'medium', "path": '/debug.seam',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Jboss Seam Debug Page Enabled (ported from nuclei template http/exposures/logs/jboss-seam-debug-page.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SeamDebugPage', 'org.jboss.seam'], 'condition': 'or'}],
-    },
-    {
-        "id": 'netalertx-dashboard', "name": 'NetAlert X Admin Dashboard - Exposed',
-        "severity": 'medium', "path": '/devices.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'NetAlert X Admin Dashboard - Exposed (ported from nuclei template http/misconfiguration/netalertx-dashboard.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>NetAlertX', 'Sign out</a>', 'My Devices'], 'condition': 'or'}],
-    },
-    {
-        "id": 'mfp-unauth-exposure', "name": 'Multi-function Printer - Unauthorized Access',
-        "severity": 'medium', "path": '/eSCL/ScannerCapabilities',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Multi-function Printer - Unauthorized Access (ported from nuclei template http/misconfiguration/mfp-unauth-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['xmlns:pwg=', '<scan:ScannerCapabilities'], 'condition': 'or'}],
-    },
-    {
-        "id": 'apache-kyuubi-config', "name": 'Apache Kyuubi - Configuration Exposure',
-        "severity": 'medium', "path": '/engine-ui/0.0.0.0:4040/environment/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Apache Kyuubi - Configuration Exposure (ported from nuclei template http/exposures/configs/apache-kyuubi-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Environment</title>', 'kyuubi'], 'condition': 'or'}],
-    },
-    {
-        "id": 'environment-rb', "name": 'Environment Ruby File Disclosure',
-        "severity": 'medium', "path": '/environment.rb',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Environment Ruby File Disclosure (ported from nuclei template http/exposures/files/environment-rb.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['# Load the Rails application.'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aem-acs-common', "name": 'Adobe AEM ACS Common Exposure',
-        "severity": 'medium', "path": '/etc/acs-commons/jcr-compare.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Adobe AEM ACS Common Exposure (ported from nuclei template http/misconfiguration/aem/aem-acs-common.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Version Compare | ACS AEM Commons</title>', '<title>Oak Index Manager | ACS AEM Commons</title>', '<title>JCR Compare | ACS AEM Commons</title>', '<title>Workflow Remover | ACS AEM Commons</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'forgejo-repo-exposure', "name": 'Forgejo Repositories - Exposure',
-        "severity": 'medium', "path": '/explore/repos',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Forgejo Repositories - Exposure (ported from nuclei template http/misconfiguration/forgejo-repo-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Powered by Forgejo', 'Explore</a>', 'Repositories'], 'condition': 'or'}],
-    },
-    {
-        "id": 'teampass-ldap', "name": 'Teampass LDAP Debug Config - Detect',
-        "severity": 'medium', "path": '/files/ldap.debug.txt',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Teampass LDAP Debug Config - Detect (ported from nuclei template http/exposures/logs/teampass-ldap.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['base_dn', 'search_base', 'bind_dn', 'bind_passwd'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-gateway', "name": 'Detect Spring Gateway Actuator',
-        "severity": 'medium', "path": '/gateway/routes',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Spring Gateway Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-gateway.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['predicate', 'route_id'], 'condition': 'or'}],
-    },
-    {
-        "id": 'google-api-private-key', "name": 'Google Api Private Key',
-        "severity": 'medium', "path": '/google-api-private-key.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Google Api Private Key (ported from nuclei template http/exposures/files/google-api-private-key.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['private_key_id', 'private_key'], 'condition': 'or'}],
-    },
-    {
-        "id": 'cacti-guest-access-enabled', "name": 'Cacti - Guest User Access Enabled',
-        "severity": 'medium', "path": '/graph_view.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Cacti - Guest User Access Enabled (ported from nuclei template http/misconfiguration/cacti-guest-access-enabled.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Tree Mode', 'List Mode', 'Preview Mode', 'Login to Cacti', 'Please enter your Cacti'], 'condition': 'or'}],
-    },
-    {
-        "id": 'haproxy-status', "name": 'HAProxy Statistics Page - Detect',
-        "severity": 'medium', "path": '/haproxy-status',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'HAProxy Statistics Page - Detect (ported from nuclei template http/misconfiguration/haproxy-status.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Statistics Report for HAProxy'], 'condition': 'or'}],
-    },
-    {
-        "id": 'hazelcast-management-exposure', "name": 'Hazelcast Management Center - Configuration Exposure',
-        "severity": 'medium', "path": '/hazelcast/rest/cluster',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Hazelcast Management Center - Configuration Exposure (ported from nuclei template http/misconfiguration/hazelcast-management-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['memberVersion', 'members'], 'condition': 'or'}],
-    },
-    {
-        "id": 'azure-functions-hostjson-exposure', "name": 'Azure Functions host.json Configuration Exposure',
-        "severity": 'medium', "path": '/host.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Azure Functions host.json Configuration Exposure (ported from nuclei template http/exposures/configs/azure-functions-hostjson-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"version"', '"extensionBundle"', '"functionTimeout"', '"logging"', '"extensions"', '"healthMonitor"', '"singleton"', '"concurrency"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'kyan-credential-exposure', "name": 'Kyan Credential - Exposure',
-        "severity": 'medium', "path": '/hosts',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Kyan Credential - Exposure (ported from nuclei template http/exposures/configs/kyan-credential-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['UserName=', 'Password='], 'condition': 'or'}],
-    },
-    {
-        "id": 'hp-laserjet-config', "name": 'HP LaserJet Configuration Exposure',
-        "severity": 'medium', "path": '/hp/device/this.LCDispatcher?nav=hp.Config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'HP LaserJet Configuration Exposure (ported from nuclei template http/exposures/configs/hp-laserjet-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Configuration Page', 'Device Configuration', 'set_config_deviceinfo'], 'condition': 'or'}],
-    },
-    {
-        "id": 'oracle-ebs-sqllog-exposure', "name": 'Oracle EBS SQL Log - Exposure',
-        "severity": 'medium', "path": '/html/bin/sqlnet.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Oracle EBS SQL Log - Exposure (ported from nuclei template http/exposures/logs/oracle-ebs-sqllog-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['DESCRIPTION=', 'USER='], 'condition': 'or'}],
-    },
-    {
-        "id": 'aws-s3-explorer', "name": 'Amazon Web Services S3 Explorer - Detect',
-        "severity": 'medium', "path": '/index.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Amazon Web Services S3 Explorer - Detect (ported from nuclei template http/misconfiguration/aws/aws-s3-explorer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>AWS S3 Explorer</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'info-cgi-env-leak', "name": 'info.cgi  Environment Variable - Disclosure',
-        "severity": 'medium', "path": '/info.cgi',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'info.cgi  Environment Variable - Disclosure (ported from nuclei template http/misconfiguration/info-cgi-env-leak.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['SERVER_SOFTWARE', 'SERVER_NAME', 'GATEWAY_INTERFACE', 'SERVER_PROTOCOL', 'REQUEST_METHOD', 'QUERY_STRING', 'REMOTE_ADDR', 'HTTP_USER_AGENT'], 'condition': 'or'}],
-    },
-    {
-        "id": 'redmine-issues-exposure', "name": 'Redmine Issues - Exposure',
-        "severity": 'medium', "path": '/issues.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Redmine Issues - Exposure (ported from nuclei template http/exposures/files/redmine-issues-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"issues":', '"total_count":', '"project":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'kubernetes-kustomization-disclosure', "name": 'Kubernetes Kustomize Configuration - Detect',
-        "severity": 'medium', "path": '/kustomization.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Kubernetes Kustomize Configuration - Detect (ported from nuclei template http/exposures/configs/kubernetes-kustomization-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['apiVersion:', 'resources:', 'namespace:', 'commonLabels:', 'Kustomization'], 'condition': 'or'}],
-    },
-    {
-        "id": 'joomla-file-listing', "name": 'Joomla! Database File List',
-        "severity": 'medium', "path": '/libraries/joomla/database/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Joomla! Database File List (ported from nuclei template http/exposures/files/joomla-file-listing.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of /libraries/joomla/database', 'Parent Directory'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aem-offloading-browser', "name": 'Adobe AEM Offloading Browser',
-        "severity": 'medium', "path": '/libs/granite/offloading/content/view.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Adobe AEM Offloading Browser (ported from nuclei template http/misconfiguration/aem/aem-offloading-browser.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Offloading Browser', '>CLUSTER</th>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'aem-security-users', "name": 'Adobe AEM Security Users Exposure',
-        "severity": 'medium', "path": '/libs/granite/security/content/useradmin.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Adobe AEM Security Users Exposure (ported from nuclei template http/misconfiguration/aem/aem-security-users.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['AEM Security | Users', 'trackingelement="create user"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sound4-directory-listing', "name": 'SOUND4 Impact/Pulse/First/Eco <=2.x - Information Disclosure',
-        "severity": 'medium', "path": '/log/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SOUND4 Impact/Pulse/First/Eco <=2.x - Information Disclosure (ported from nuclei template http/misconfiguration/sound4-directory-listing.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Index of /log</title>', 'Parent Directory'], 'condition': 'or'}],
-    },
-    {
-        "id": 'zen-cart-log-exposure', "name": 'Zen Cart Log File Exposure',
-        "severity": 'medium', "path": '/logs/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Zen Cart Log File Exposure (ported from nuclei template http/exposures/logs/zen-cart-log-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of', 'myDEBUG'], 'condition': 'or'}],
-    },
-    {
-        "id": 'grafana-loki-api-exposure', "name": 'Grafana Loki - Unauthenticated API Access',
-        "severity": 'medium', "path": '/loki/api/v1/labels',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Grafana Loki - Unauthenticated API Access (ported from nuclei template http/exposures/apis/grafana-loki-api-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"status":"success"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'prometheus-metrics-detect', "name": 'Prometheus Metrics - Detect',
-        "severity": 'medium', "path": '/metrics',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Prometheus Metrics - Detect (ported from nuclei template http/exposures/configs/prometheus-metrics.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['cpu_seconds_total', 'http_request_duration_seconds', 'process_virtual_memory_bytes', 'process_start_time_seconds', 'lvm_', 'kube', 'namedprocess', 'mysqld'], 'condition': 'or'}],
-    },
-    {
-        "id": 'putty-private-key-disclosure', "name": 'Putty Private Key Disclosure',
-        "severity": 'medium', "path": '/my.ppk',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Putty Private Key Disclosure (ported from nuclei template http/exposures/files/putty-private-key-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['PuTTY-User-Key-File', 'Encryption:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'opcache-status-exposure', "name": 'OPcache Status Page - Detect',
-        "severity": 'medium', "path": '/opcache-status/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'OPcache Status Page - Detect (ported from nuclei template http/exposures/configs/opcache-status-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<th>opcache_enabled</th>', '<th>opcache_hit_rate</th>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'opennms-dashboard-exposure', "name": 'OpenNMS Dashboard - Exposure Detection',
-        "severity": 'medium', "path": '/opennms/index.jsp',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'OpenNMS Dashboard - Exposure Detection (ported from nuclei template http/misconfiguration/opennms-dashboard-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['OpenNMS Web Console', 'OpenNMS', 'Maps'], 'condition': 'or'}],
-    },
-    {
-        "id": 'redpanda-console', "name": 'Redpanda Console - Exposure',
-        "severity": 'medium', "path": '/overview',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Redpanda Console - Exposure (ported from nuclei template http/misconfiguration/redpanda-console.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Redpanda Console'], 'condition': 'or'}],
-    },
-    {
-        "id": 'phinx-config', "name": 'Phinx Configuration Exposure',
-        "severity": 'medium', "path": '/phinx.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Phinx Configuration Exposure (ported from nuclei template http/exposures/configs/phinx-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['paths:', 'environments:', 'development:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'plesk-stat', "name": 'Webalizer Log Analyzer Configuration - Detect',
-        "severity": 'medium', "path": '/plesk-stat/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Webalizer Log Analyzer Configuration - Detect (ported from nuclei template http/exposures/configs/plesk-stat.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of /plesk-stat', 'Parent Directory', 'anon_ftpstat', 'ftpstat', 'webstat-ssl', 'webstat'], 'condition': 'or'}],
-    },
-    {
-        "id": 'exposed-alps-spring', "name": 'Exposed Spring Data REST Application-Level Profile Semantics (ALPS)',
-        "severity": 'medium', "path": '/profile',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Exposed Spring Data REST Application-Level Profile Semantics (ALPS) (ported from nuclei template http/exposures/files/exposed-alps-spring.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['_links', '/alps/', 'profile', 'application/hal+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'firebase-config-exposure', "name": 'Firebase Configuration File - Detect',
-        "severity": 'medium', "path": '/public/config.js',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Firebase Configuration File - Detect (ported from nuclei template http/exposures/configs/firebase-config-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['apiKey:', 'authDomain:', 'databaseURL:', 'storageBucket:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-pulse-unauth', "name": 'Laravel Pulse - Unauthenticated Dashboard Access',
-        "severity": 'medium', "path": '/pulse',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Pulse - Unauthenticated Dashboard Access (ported from nuclei template http/misconfiguration/laravel-pulse-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Laravel Pulse', 'livewire'], 'condition': 'or'}],
-    },
-    {
-        "id": 'apache-polaris-metrics-exposure', "name": 'Apache Polaris - Information Disclosure',
-        "severity": 'medium', "path": '/q/metrics',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Apache Polaris - Information Disclosure (ported from nuclei template http/exposures/configs/apache-polaris-metrics-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['application="Polaris"', 'org.apache.polaris'], 'condition': 'or'}],
-    },
-    {
-        "id": 'redis-config', "name": 'Redis Configuration File - Detect',
-        "severity": 'medium', "path": '/redis.conf',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Redis Configuration File - Detect (ported from nuclei template http/exposures/configs/redis-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['bind', 'protected-mode', 'port'], 'condition': 'or'}],
-    },
-    {
-        "id": 'coolify-register-account', "name": 'Coolify Register User Account - Enabled',
-        "severity": 'medium', "path": '/register',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Coolify Register User Account - Enabled (ported from nuclei template http/misconfiguration/coolify-register-account.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Password again', 'Coolify'], 'condition': 'or'}],
-    },
-    {
-        "id": 'prisma-schema-exposure', "name": 'Exposed Prisma Database Schema - Exposure',
-        "severity": 'medium', "path": '/schema.prisma',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Exposed Prisma Database Schema - Exposure (ported from nuclei template http/exposures/configs/prisma-schema-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['generator', 'datasource', 'provider =', 'model'], 'condition': 'or'}],
-    },
-    {
-        "id": 'secret-token-rb', "name": 'Secret Token Ruby - File Disclosure',
-        "severity": 'medium', "path": '/secret_token.rb',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Secret Token Ruby - File Disclosure (ported from nuclei template http/exposures/files/secret-token-rb.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['::Application.config.secret'], 'condition': 'or'}],
-    },
-    {
-        "id": 'prometheus-promtail', "name": 'Prometheus Promtail - Exposure',
-        "severity": 'medium', "path": '/service-discovery',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Prometheus Promtail - Exposure (ported from nuclei template http/misconfiguration/prometheus-promtail.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['>Promtail</a>', 'https://github.com/grafana/loki'], 'condition': 'or'}],
-    },
-    {
-        "id": 'teslamate-unauth-access', "name": 'TeslaMate - Unauthenticated Access',
-        "severity": 'medium', "path": '/settings',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'TeslaMate - Unauthenticated Access (ported from nuclei template http/misconfiguration/teslamate-unauth-access.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Settings · TeslaMate', 'URLs</h2>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'generic-php-files', "name": 'Generic PHP Backup Information Disclosure',
-        "severity": 'medium', "path": '/settings.php.bak',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Generic PHP Backup Information Disclosure (ported from nuclei template http/exposures/backups/generic-php-files.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['DB_NAME'], 'condition': 'or'}],
-    },
-    {
-        "id": 'untangle-admin-setup', "name": 'Untangle Exposed Admin Signup',
-        "severity": 'medium', "path": '/setup/setup.do',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Untangle Exposed Admin Signup (ported from nuclei template http/misconfiguration/untangle-admin-setup.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Setup Wizard</title>', 'java.untangle.com'], 'condition': 'or'}],
-    },
-    {
-        "id": 'jenkins-openuser-register', "name": 'Jenkins Open User registration',
-        "severity": 'medium', "path": '/signup',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Jenkins Open User registration (ported from nuclei template http/misconfiguration/jenkins/jenkins-openuser-register.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Create an account! [Jenkins]', 'Register [Jenkins]', 'Register - Jenkins'], 'condition': 'or'}],
-    },
-    {
-        "id": 'slurm-hpc-dashboard', "name": 'Slurm HPC Dashboard - Detect',
-        "severity": 'medium', "path": '/slurm/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Slurm HPC Dashboard - Detect (ported from nuclei template http/misconfiguration/slurm-hpc-dashboard.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Slurm HPC Dashboard</title>', 'content="Slurm HPC dashboard'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sensitive-storage-data-expose', "name": 'Sensitive Storage Data - Detect',
-        "severity": 'medium', "path": '/storage/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Sensitive Storage Data - Detect (ported from nuclei template http/exposures/files/sensitive-storage-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of', 'oauth-private.key'], 'condition': 'or'}],
-    },
-    {
-        "id": 'craftcms-log-disclosure', "name": 'Craft CMS - Log File Disclosure',
-        "severity": 'medium', "path": '/storage/logs/web.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Craft CMS - Log File Disclosure (ported from nuclei template http/exposures/logs/craftcms-log-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['craft_cms', 'UrlManager', 'schemaVersion'], 'condition': 'or'}],
-    },
-    {
-        "id": 'opencart-error-log', "name": 'OpenCart Error Log Disclosure',
-        "severity": 'medium', "path": '/system/storage/logs/error.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'OpenCart Error Log Disclosure (ported from nuclei template http/exposures/logs/opencart-error-log.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['PHP Notice', 'PHP Warning', 'PHP Error', 'PHP Fatal error', 'opencart', 'catalog/controller', 'catalog/model', 'system/library'], 'condition': 'or'}],
-    },
-    {
-        "id": 'tcpconfig', "name": 'Rockwell Automation TCP/IP Configuration Information - Detect',
-        "severity": 'medium', "path": '/tcpconfig.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Rockwell Automation TCP/IP Configuration Information - Detect (ported from nuclei template http/misconfiguration/tcpconfig.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['TCP/IP Configuration'], 'condition': 'or'}],
-    },
-    {
-        "id": 'laravel-telescope', "name": 'Laravel Telescope Disclosure',
-        "severity": 'medium', "path": '/telescope/requests',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Laravel Telescope Disclosure (ported from nuclei template http/exposures/logs/laravel-telescope.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Telescope</title>', 'Requests', 'Commands', 'Schedule'], 'condition': 'or'}],
-    },
-    {
-        "id": 'perfsonar-toolkit', "name": 'perfSONAR Toolkit - Exposure',
-        "severity": 'medium', "path": '/toolkit/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'perfSONAR Toolkit - Exposure (ported from nuclei template http/misconfiguration/perfsonar-toolkit.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>perfSONAR Toolkit</title>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'transmission-dashboard', "name": 'Transmission Dashboard - Detect',
-        "severity": 'medium', "path": '/transmission/web/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Transmission Dashboard - Detect (ported from nuclei template http/misconfiguration/transmission-dashboard.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['The Transmission Project', 'Transmission Web Interface', 'Transmission'], 'condition': 'or'}],
-    },
-    {
-        "id": 'exposed-nomad', "name": 'Nomad - Exposed Jobs',
-        "severity": 'medium', "path": '/ui/jobs',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Nomad - Exposed Jobs (ported from nuclei template http/misconfiguration/nomad-jobs.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Nomad', 'nomad-ui'], 'condition': 'or'}],
-    },
-    {
-        "id": 'php-user-ini-disclosure', "name": 'Php User.ini Disclosure',
-        "severity": 'medium', "path": '/user.ini',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Php User.ini Disclosure (ported from nuclei template http/exposures/files/php-user-ini-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['assert', 'highlight', 'opcache', 'mssql', 'oci8', 'agent'], 'condition': 'or'}],
-    },
-    {
-        "id": 'docker-registry', "name": 'Docker Registry Listing',
-        "severity": 'medium', "path": '/v2/_catalog',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Docker Registry Listing (ported from nuclei template http/misconfiguration/docker-registry.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"repositories":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'imprivata-installer', "name": 'Imprivata Appliance Installation Exposure',
-        "severity": 'medium', "path": '/wizard/base.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Imprivata Appliance Installation Exposure (ported from nuclei template http/misconfiguration/installer/imprivata-installer.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Appliance Setup Wizard', 'Imprivata'], 'condition': 'or'}],
-    },
-    {
-        "id": 'nextgen-gallery-pro-error-log', "name": 'WordPress NextGEN Gallery Pro - Error Log Disclosure',
-        "severity": 'medium', "path": '/wp-content/debug.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'WordPress NextGEN Gallery Pro - Error Log Disclosure (ported from nuclei template http/misconfiguration/wordpress/nextgen-gallery-pro-error-log.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['nextgen'], 'condition': 'or'}],
-    },
-    {
-        "id": 'wordfence-config-disclosure', "name": 'WordPress Wordfence - Configuration File Disclosure',
-        "severity": 'medium', "path": '/wp-content/wflogs/config.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'WordPress Wordfence - Configuration File Disclosure (ported from nuclei template http/misconfiguration/wordpress/wordfence-config-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['plugins/wordfence', 'authKey"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'wordfence-rules-disclosure', "name": 'WordPress Wordfence - Rules File Disclosure',
-        "severity": 'medium', "path": '/wp-content/wflogs/rules.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'WordPress Wordfence - Rules File Disclosure (ported from nuclei template http/misconfiguration/wordpress/wordfence-rules-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['wfWAFrule'], 'condition': 'or'}],
-    },
-    {
-        "id": 'hp-ilo-serial-key-disclosure', "name": 'HP iLO Serial Key - Detect',
-        "severity": 'medium', "path": '/xmldata?item=CpqKey',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'HP iLO Serial Key - Detect (ported from nuclei template http/exposures/configs/hp-ilo-serial-key-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['LTYPE', 'LNAME'], 'condition': 'or'}],
-    },
-    {
-        "id": 'xprober-service', "name": 'X Prober Server - Information Disclosure',
-        "severity": 'medium', "path": '/xprober.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'X Prober Server - Information Disclosure (ported from nuclei template http/exposures/configs/xprober-service.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"appName":"X Prober"', '<title>X Prober'], 'condition': 'or'}],
-    },
-    {
-        "id": 'zabbix-dashboards-access', "name": 'zabbix-dashboards-access',
-        "severity": 'medium', "path": '/zabbix/zabbix.php?action=dashboard.list',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'zabbix-dashboards-access (ported from nuclei template http/misconfiguration/zabbix-dashboards-access.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Create dashboard', 'Zabbix SIA'], 'condition': 'or'}],
-    },
-    {
-        "id": 'editor-exposure', "name": 'Editor Configuration File - Detect',
-        "severity": 'low', "path": '/.editorconfig',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Editor Configuration File - Detect (ported from nuclei template http/exposures/configs/editor-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['= true', 'indent_style'], 'condition': 'or'}],
-    },
-    {
-        "id": 'firebase-detect', "name": 'firebase detect',
-        "severity": 'low', "path": '/.settings/rules.json?auth=FIREBASE_SECRET',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'firebase detect (ported from nuclei template http/technologies/google/firebase-detect.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Could not parse auth token'], 'condition': 'or'}],
-    },
-    {
-        "id": 'wordpress-wp-env-exposure', "name": 'WordPress Configuration wp-env - Exposure',
-        "severity": 'low', "path": '/.wp-env.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'WordPress Configuration wp-env - Exposure (ported from nuclei template http/exposures/configs/wordpress-wp-env-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"phpVersion"', '"plugins"', '"themes"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'exposed-bitkeeper', "name": 'BitKeeper Configuration - Detect',
-        "severity": 'low', "path": '/BitKeeper/etc/config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'BitKeeper Configuration - Detect (ported from nuclei template http/exposures/configs/exposed-bitkeeper.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['BitKeeper configuration', 'logging', 'description'], 'condition': 'or'}],
-    },
-    {
-        "id": '3cx-config', "name": '3CX Config - File Disclosure',
-        "severity": 'low', "path": '/SetupConfig.xml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": '3CX Config - File Disclosure (ported from nuclei template http/exposures/configs/3cx-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<SetupConfig'], 'condition': 'or'}],
-    },
-    {
-        "id": 'elasticsearch-detect', "name": 'ElasticSearch Information Disclosure',
-        "severity": 'low', "path": '/_cluster/health?pretty',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ElasticSearch Information Disclosure (ported from nuclei template http/misconfiguration/elasticsearch.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"took":', '"number" :', '"number_of_nodes"', 'application/vnd.api+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'ms-front-page-misconfig', "name": 'Microsoft FrontPage Configuration - Exposure',
-        "severity": 'low', "path": '/_vti_inf.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Microsoft FrontPage Configuration - Exposure (ported from nuclei template http/misconfiguration/microsoft/ms-front-page-misconfig.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['vti_extenderversion:', 'FPVersion=', 'PasswordDir:', 'Catalog for database:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'airflow-debug', "name": 'Airflow Debug Trace',
-        "severity": 'low', "path": '/admin/airflow/login',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Airflow Debug Trace (ported from nuclei template http/misconfiguration/airflow/airflow-debug.yaml)',
-        "matchers": [{'type': 'status', 'status': [200, 500]}, {'type': 'word', 'part': 'all', 'words': ['<h1> Ooops. </h1>', 'Traceback (most recent call last)'], 'condition': 'or'}],
-    },
-    {
-        "id": 'keycloak-admin-console-config', "name": 'Keycloak Admin Console Configuration Disclosure',
-        "severity": 'low', "path": '/admin/master/console/config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Keycloak Admin Console Configuration Disclosure (ported from nuclei template http/exposures/configs/keycloak-admin-console-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"realm":', '"resource":', '"auth-server-url":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'joomla-fpd', "name": 'Joomla! - Full Path Disclosure',
-        "severity": 'low', "path": '/administrator/manifests/files/joomla.xml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Joomla! - Full Path Disclosure (ported from nuclei template http/misconfiguration/joomla-fpd.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<version>', '<creationDate>', '</metafile>'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sonarqube-public-projects', "name": 'Sonarqube with public projects',
-        "severity": 'low', "path": '/api/components/suggestions?recentlyBrowsed=',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Sonarqube with public projects (ported from nuclei template http/misconfiguration/sonarqube-public-projects.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"results":', '"items":', '"more":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'librechat-config-exposure', "name": 'librechat - Config Exposure',
-        "severity": 'low', "path": '/api/config',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'librechat - Config Exposure (ported from nuclei template http/exposures/configs/librechat-config-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['LibreChat', 'serverDomain', 'registrationEnabled', 'passwordResetEnabled'], 'condition': 'or'}],
-    },
-    {
-        "id": 'jfrog-artifactory-exposure', "name": 'JFrog Artifactory Artifacts Exposure',
-        "severity": 'low', "path": '/artifactory/api/repositories',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'JFrog Artifactory Artifacts Exposure (ported from nuclei template http/misconfiguration/jfrog-artifactory-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"key" :', '"type" :', '"url" :', '"packageType" :', 'application/vnd.org.jfrog.artifactory'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-autoconfig', "name": 'Detect Springboot autoconfig Actuator',
-        "severity": 'low', "path": '/autoconfig',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Springboot autoconfig Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-autoconfig.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['positiveMatches', 'AuditAutoConfiguration#auditListener', 'EndpointAutoConfiguration#beansEndpoint'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-beans', "name": 'Detect Springboot Beans Actuator',
-        "severity": 'low', "path": '/beans',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Springboot Beans Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-beans.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"type"', '"beans"', '"dependencies"', '"scope"', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-caches', "name": 'Springboot Actuator Caches',
-        "severity": 'low', "path": '/caches',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Springboot Actuator Caches (ported from nuclei template http/misconfiguration/springboot/springboot-caches.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['cacheManagers', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'codeception-config', "name": 'Codeception YAML Configuration File - Detect',
-        "severity": 'low', "path": '/codeception.yml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Codeception YAML Configuration File - Detect (ported from nuclei template http/exposures/configs/codeception-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['paths:', 'settings:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-conditions', "name": 'Detect Springboot Conditions Actuator',
-        "severity": 'low', "path": '/conditions',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Springboot Conditions Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-conditions.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"positiveMatches":{', '"unconditionalClasses":[', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-configprops', "name": 'Detect Springboot Configprops Actuator',
-        "severity": 'low', "path": '/configprops',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Springboot Configprops Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-configprops.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['org.springframework.boot.actuate', 'beans', 'context', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'joomla-config-dist-file', "name": 'Joomla! Configuration File - Detect',
-        "severity": 'low', "path": '/configuration.php-dist',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Joomla! Configuration File - Detect (ported from nuclei template http/exposures/configs/joomla-config-dist-file.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Joomla', 'JConfig', '@package'], 'condition': 'or'}],
-    },
-    {
-        "id": 'yii-debugger', "name": 'View Yii Debugger Information',
-        "severity": 'low', "path": '/debug/default/view.html',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'View Yii Debugger Information (ported from nuclei template http/exposures/configs/yii-debugger.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>Yii Debugger</title>', 'Route', 'Time', 'Memory'], 'condition': 'or'}],
-    },
-    {
-        "id": 'go-pprof-debug', "name": 'Go pprof Debug Page',
-        "severity": 'low', "path": '/debug/pprof/heap?debug=1',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Go pprof Debug Page (ported from nuclei template http/exposures/logs/go-pprof-debug.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['heap profile:', 'Alloc'], 'condition': 'or'}],
-    },
-    {
-        "id": 'debug-vars', "name": 'Golang Expvar - Detect',
-        "severity": 'low', "path": '/debug/vars',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Golang Expvar - Detect (ported from nuclei template http/exposures/configs/debug-vars.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"memstats":', '"cmdline":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'domcfg-page', "name": 'Lotus Domino Configuration Page',
-        "severity": 'low', "path": '/domcfg.nsf',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Lotus Domino Configuration Page (ported from nuclei template http/exposures/files/domcfg-page.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Web Server Configuration', 'Mapping', 'Mappings'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-dump', "name": 'Detect Springboot Dump Actuator',
-        "severity": 'low', "path": '/dump',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Springboot Dump Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-dump.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['threadName', 'threadId', 'waitedTime', 'lockName', 'stackTrace', 'methodName'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-env', "name": 'Springboot Env Actuator - Detect',
-        "severity": 'low', "path": '/env',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Springboot Env Actuator - Detect (ported from nuclei template http/misconfiguration/springboot/springboot-env.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['applicationConfig', 'activeProfiles', 'server.port', 'local.server.port', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json', 'application/vnd.spring-boot.actuator.v3+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'javascript-env', "name": 'JavaScript Environment Configuration - Detect',
-        "severity": 'low', "path": '/env.js',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'JavaScript Environment Configuration - Detect (ported from nuclei template http/exposures/files/javascript-env.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['module.exports', 'const audience', 'const domain', 'NODE_ENV', 'LOG_LEVEL', 'TOKEN', 'window.__ENV =', 'Bootstrap'], 'condition': 'or'}],
-    },
-    {
-        "id": 'tomcat-cookie-exposed', "name": 'Tomcat Cookie Exposed',
-        "severity": 'low', "path": '/examples/servlets/servlet/CookieExample',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Tomcat Cookie Exposed (ported from nuclei template http/misconfiguration/tomcat-cookie-exposed.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Cookies Example', 'Your browser is sending the following cookies:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-features', "name": 'Detects Springboot Features Actuator',
-        "severity": 'low', "path": '/features',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detects Springboot Features Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-features.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"enabled":[', '"disabled":[', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'firebase-debug-log', "name": 'Firebase Debug Log File Exposure',
-        "severity": 'low', "path": '/firebase-debug.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Firebase Debug Log File Exposure (ported from nuclei template http/exposures/logs/firebase-debug-log.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['[debug]', 'firebase', 'googleapis.com'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-flyway', "name": 'Springboot Flyway API',
-        "severity": 'low', "path": '/flyway',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Springboot Flyway API (ported from nuclei template http/misconfiguration/springboot/springboot-flyway.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['flywayBeans', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-httpexchanges', "name": 'Detects Springboot HTTP Exchanges Actuator',
-        "severity": 'low', "path": '/httpexchanges',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detects Springboot HTTP Exchanges Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-httpexchanges.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"exchanges"', '"request"', '"response"', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v3+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-httptrace', "name": 'Detect Springboot httptrace',
-        "severity": 'low', "path": '/httptrace',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Springboot httptrace (ported from nuclei template http/misconfiguration/springboot/springboot-httptrace.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"traces"', '"timestamp"', '"principal"', '"session"', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'openstack-config', "name": 'Openstack - Infomation Disclosure',
-        "severity": 'low', "path": '/info',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Openstack - Infomation Disclosure (ported from nuclei template http/misconfiguration/openstack-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['{"formpost"', '"bulk_'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-integrationgraph', "name": 'Springboot Actuator integrationgraph',
-        "severity": 'low', "path": '/integrationgraph',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Springboot Actuator integrationgraph (ported from nuclei template http/misconfiguration/springboot/springboot-integrationgraph.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['provider', 'integrationPatternType', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json', 'application/vnd.spring-boot.actuator.v3+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-jolokia', "name": 'Detects Springboot Jolokia Actuator',
-        "severity": 'low', "path": '/jolokia',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detects Springboot Jolokia Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-jolokia.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"config":{', '"agentId":"', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json', 'application/vnd.spring-boot.actuator.v3+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-liquidbase', "name": 'Springboot Liquidbase API',
-        "severity": 'low', "path": '/liquibase',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Springboot Liquidbase API (ported from nuclei template http/misconfiguration/springboot/springboot-liquidbase.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['liquibase', '"FILENAME":"', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-logfile', "name": 'Detects Springboot Logfile Actuator',
-        "severity": 'low', "path": '/logfile',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detects Springboot Logfile Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-logfile.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['springframework.web.HttpRequestMethodNotSupportedException', 'INFO'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-loggers', "name": 'Springboot Loggers - Exposure',
-        "severity": 'low', "path": '/loggers',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Springboot Loggers - Exposure (ported from nuclei template http/misconfiguration/springboot/springboot-loggers.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"levels"', '"configuredLevel"', '"effectiveLevel"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'vscode-mcp-json', "name": 'Visual Studio Code MCP Configuration ("mcp.json") Exposure',
-        "severity": 'low', "path": '/mcp.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Visual Studio Code MCP Configuration ("mcp.json") Exposure (ported from nuclei template http/exposures/files/vscode-mcp-json.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"mcpServers": {', '"args":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'umbraco-miniprofiler-exposure', "name": 'Umbraco Mini Profiler - Exposure',
-        "severity": 'low', "path": '/mini-profiler-resources/results',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Umbraco Mini Profiler - Exposure (ported from nuclei template http/misconfiguration/umbraco-miniprofiler-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['StartupProfiler', 'var profiler =', '"DurationMilliseconds"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'npm-debug-log', "name": 'NPM Debug Log Disclosure',
-        "severity": 'low', "path": '/npm-debug.log',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'NPM Debug Log Disclosure (ported from nuclei template http/exposures/logs/npm-debug-log.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['verbose cli', 'verbose stack'], 'condition': 'or'}],
-    },
-    {
-        "id": 'oauth-credentials-json', "name": 'Oauth Credentials Json',
-        "severity": 'low', "path": '/oauth-credentials.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Oauth Credentials Json (ported from nuclei template http/exposures/files/oauth-credentials-json.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"client_id":', '"client_secret":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'platformio-ini', "name": 'Platformio Config File Disclosure',
-        "severity": 'low', "path": '/platformio.ini',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Platformio Config File Disclosure (ported from nuclei template http/exposures/configs/platformio-ini.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['[platformio]', 'platform =', 'board ='], 'condition': 'or'}],
-    },
-    {
-        "id": 'prometheus-log', "name": 'Exposed Prometheus',
-        "severity": 'low', "path": '/prometheus',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Exposed Prometheus (ported from nuclei template http/misconfiguration/prometheus/prometheus-log.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['gateway_request_total', 'logback_events_total'], 'condition': 'or'}],
-    },
-    {
-        "id": 'protractor-config', "name": 'Protractor Configuration Exposure',
-        "severity": 'low', "path": '/protractor.conf.js',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Protractor Configuration Exposure (ported from nuclei template http/exposures/configs/protractor-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['exports.config', 'capabilities:', 'application/javascript'], 'condition': 'or'}],
-    },
-    {
-        "id": 'psalm-config', "name": 'Psalm Configuration Exposure - Detect',
-        "severity": 'low', "path": '/psalm.xml',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Psalm Configuration Exposure - Detect (ported from nuclei template http/exposures/configs/psalm-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<psalm', '<projectFiles', 'xmlns:xsi'], 'condition': 'or'}],
-    },
-    {
-        "id": 'imageresizer-debug-exposure', "name": 'ImageResizer Debug - Information Exposure',
-        "severity": 'low', "path": '/resizer.debug.ashx',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'ImageResizer Debug - Information Exposure (ported from nuclei template http/misconfiguration/imageresizer-debug-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ImageResizer.', 'Diagnostics', 'Configuration:', 'Registered plugins:'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-sbom', "name": 'Spring Boot Actuator SBOM - Exposure',
-        "severity": 'low', "path": '/sbom',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Spring Boot Actuator SBOM - Exposure (ported from nuclei template http/misconfiguration/springboot/springboot-sbom.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json', 'application/vnd.spring-boot.actuator.v3+json', 'application/vnd.cyclonedx+json', 'application/spdx+json', 'application/vnd.syft+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'python-setup-config', "name": 'Python Setup Configuration - Exposure',
-        "severity": 'low', "path": '/setup.py',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Python Setup Configuration - Exposure (ported from nuclei template http/exposures/configs/python-setup-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['import os', 'find_packages', 'setup(', 'text/x-python'], 'condition': 'or'}],
-    },
-    {
-        "id": 'sitecore-debug-page', "name": 'SiteCore Debug Page',
-        "severity": 'low', "path": "/sitecore/'",
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'SiteCore Debug Page (ported from nuclei template http/misconfiguration/sitecore-debug-page.yaml)',
-        "matchers": [{'type': 'status', 'status': [200, 404]}, {'type': 'word', 'part': 'all', 'words': ['extranet\\Anonymous'], 'condition': 'or'}],
-    },
-    {
-        "id": 'drupal-directory-listing', "name": 'Drupal Directory Listing',
-        "severity": 'low', "path": '/sites/',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Drupal Directory Listing (ported from nuclei template http/misconfiguration/drupal-directory-listing.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of /', 'Last modified', 'Parent Directory'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-startup', "name": 'Springboot Actuator startup',
-        "severity": 'low', "path": '/startup',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Springboot Actuator startup (ported from nuclei template http/misconfiguration/springboot/springboot-startup.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['springBootVersion', 'startTime', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json', 'application/vnd.spring-boot.actuator.v2+json', 'application/vnd.spring-boot.actuator.v3+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'springboot-threaddump', "name": 'Detect Springboot Thread Dump page',
-        "severity": 'low', "path": '/threaddump',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Detect Springboot Thread Dump page (ported from nuclei template http/misconfiguration/springboot/springboot-threaddump.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"threads":', '"threadName":', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v2+json', 'application/vnd.spring-boot.actuator.v1+json'], 'condition': 'or'}],
-    },
-    {
-        "id": 'token-json', "name": 'Token Json File Disclosure',
-        "severity": 'low', "path": '/token.json',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Token Json File Disclosure (ported from nuclei template http/exposures/files/token-json.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"access_token":', '"token_type":'], 'condition': 'or'}],
-    },
-    {
-        "id": 'ruijie-phpinfo', "name": 'Ruijie Phpinfo Configuration - Detect',
-        "severity": 'low', "path": '/tool/view/phpinfo.view.php',
-        "matchers_condition": "and", "origin": "nuclei",
-        "description": 'Ruijie Phpinfo Configuration - Detect (ported from nuclei template http/exposures/configs/ruijie-phpinfo.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['PHP Version', 'PHP Extension'], 'condition': 'or'}],
+     'id': 'axiom-digitalocean-key-exposure',
+     'name': 'DigitalOcean Key Exposure via Axiom',
+     'severity': 'critical',
+     'path': '/.axiom/accounts/do.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'DigitalOcean Key Exposure via Axiom (ported from nuclei template '
+                    'http/exposures/tokens/digitalocean/axiom-digitalocean-key-exposure.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['"do_key"', '"region"', '"provider"'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'tugboat-config-exposure',
+     'name': 'Tugboat Configuration File Exposure',
+     'severity': 'critical',
+     'path': '/.tugboat',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Tugboat Configuration File Exposure (ported from nuclei template http/exposures/tokens/digitalocean/tugboat-config-exposure.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['authentication', 'access_token', 'ssh_user'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'bitbucket-auth-bypass',
+     'name': 'Bitbucket Server > 4.8 - Authentication Bypass',
+     'severity': 'critical',
+     'path': '/admin%20/db',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Bitbucket Server > 4.8 - Authentication Bypass (ported from nuclei template http/misconfiguration/bitbucket-auth-bypass.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<h2>Database</h2>', 'Migrate database'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'getsimple-installation',
+     'name': 'GetSimple CMS - Installer',
+     'severity': 'critical',
+     'path': '/admin/install.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'GetSimple CMS - Installer (ported from nuclei template http/misconfiguration/installer/getsimple-installation.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>GetSimple &raquo; Installation</title>', 'PHP Version'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aem-groovyconsole',
+     'name': 'AEM Groovy Console Discovery',
+     'severity': 'critical',
+     'path': '/groovyconsole',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'AEM Groovy Console Discovery (ported from nuclei template http/misconfiguration/aem/aem-groovyconsole.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Groovy Console</title>', 'Run Script', 'Groovy Web Console'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'circarlife-installer',
+     'name': 'CirCarLife - Installer',
+     'severity': 'critical',
+     'path': '/html/setup.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'CirCarLife - Installer (ported from nuclei template http/misconfiguration/installer/circarlife-setup.yaml)',
+     'matchers': [{'type': 'word', 'part': 'header', 'words': ['CirCarLife Scada'], 'condition': 'or'},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>- setup</title>', 'Network setup', 'Modem setup', 'Security setup'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'misconfigured-docker',
+     'name': 'Docker Container - Misconfiguration Exposure',
+     'severity': 'critical',
+     'path': '/images/json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Docker Container - Misconfiguration Exposure (ported from nuclei template http/misconfiguration/misconfigured-docker.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"ParentId":', '"Containers":', '"Labels":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'jupyter-ipython-unauth',
+     'name': 'Jupyter ipython - Authorization Bypass',
+     'severity': 'critical',
+     'path': '/ipython/tree',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Jupyter ipython - Authorization Bypass (ported from nuclei template http/misconfiguration/jupyter-ipython-unauth.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['ipython/static/components', 'ipython/kernelspecs'],
+                   'condition': 'or',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'zipline-installer',
+     'name': 'Zipline - Installer',
+     'severity': 'critical',
+     'path': '/setup',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Zipline - Installer (ported from nuclei template http/misconfiguration/installer/zipline-installer.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Setup Zipline', 'Configuration', 'Create a super-admin account'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'wp-install',
+     'name': 'WordPress Exposed Installation',
+     'severity': 'critical',
+     'path': '/wp-admin/install.php?step=1',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'WordPress Exposed Installation (ported from nuclei template http/misconfiguration/installer/wp-install.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>WordPress &rsaquo; Installation</title>', 'Site Title'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'asus-rtn16-default-login',
+     'name': 'ASUS RT-N16 router admin open without a login',
+     'severity': 'high',
+     'path': '/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ASUS RT-N16 - Default Login (ported from nuclei template http/default-logins/asus/asus-rtn16-default-login.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['ASUS', 'RT-N16', 'System Status', 'Network Map'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'wpconfig-aws-keys',
+     'name': 'AWS S3 keys Leak',
+     'severity': 'high',
+     'path': '/wp-config.php.bak',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'AWS S3 keys Leak (ported from nuclei template http/exposures/configs/wpconfig-aws-keys.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['access-key-id', 'secret-access-key', 'DB_NAME', 'DB_PASSWORD'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'dockercfg-config',
+     'name': 'Detect .dockercfg',
+     'severity': 'high',
+     'path': '/.dockercfg',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect .dockercfg (ported from nuclei template http/exposures/configs/dockercfg-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"email":', '"auth":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'detect-drone-config',
+     'name': 'Drone - Configuration Detection',
+     'severity': 'high',
+     'path': '/.drone.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Drone - Configuration Detection (ported from nuclei template http/exposures/configs/detect-drone-config.yaml)',
+     'matchers': [{'type': 'regex',
+                   'part': 'body',
+                   'regex': ['(?m)^kind:[ \\t]*pipeline\\s*$', '(?m)^steps:\\s*$', '(?m)^[ \\t]+(image|commands|settings|environment):'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'esmtprc-config',
+     'name': 'eSMTP - Config Discovery',
+     'severity': 'high',
+     'path': '/.esmtprc',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'eSMTP - Config Discovery (ported from nuclei template http/exposures/configs/esmtprc-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'word', 'part': 'body', 'words': ['hostname', 'username', 'password'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'ftpconfig',
+     'name': 'Atom remote-ssh ftpconfig Exposure',
+     'severity': 'high',
+     'path': '/.ftpconfig',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Atom remote-ssh ftpconfig Exposure (ported from nuclei template http/exposures/files/ftpconfig.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"protocol":', '"host":', '"user":', '"passphrase":'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'htpasswd-detection',
+     'name': 'Apache htpasswd Config - Detect',
+     'severity': 'high',
+     'path': '/.htpasswd',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Apache htpasswd Config - Detect (ported from nuclei template http/exposures/configs/htpasswd-detection.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': [':{SHA}', ':$apr1$', ':$2y$'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'mysql-config-exposure',
+     'name': 'MySQL Conifg - Exposure',
+     'severity': 'high',
+     'path': '/.my.cnf',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'MySQL Conifg - Exposure (ported from nuclei template http/exposures/configs/mysql-config-exposure.yaml)',
+     'matchers': [{'type': 'regex', 'part': 'body', 'regex': ['password\\s*=\\s*["\']?[^"\'\\s]+["\']?'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['[client]'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'atom-sync-remote',
+     'name': 'Atom Synchronization Exposure',
+     'severity': 'high',
+     'path': '/.remote-sync.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Atom Synchronization Exposure (ported from nuclei template http/exposures/files/atom-sync-remote.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"hostname":', '"username":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['passphrase', 'password'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 's3cfg-config',
+     'name': 'S3CFG Configuration - Detect',
+     'severity': 'high',
+     'path': '/.s3cfg',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'S3CFG Configuration - Detect (ported from nuclei template http/exposures/configs/s3cfg-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['access_key', 'bucket_location', 'secret_key'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'rack-mini-profiler',
+     'name': 'rack-mini-profiler - Environment Information Disclosure',
+     'severity': 'high',
+     'path': '/?pp=env',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'rack-mini-profiler - Environment Information Disclosure (ported from nuclei template http/misconfiguration/rack-mini-profiler.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Rack Environment'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'clickhouse-unauth-api',
+     'name': 'ClickHouse API Database Interface - Improper Authorization',
+     'severity': 'high',
+     'path': '/?query=SHOW%20DATABASES',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ClickHouse API Database Interface - Improper Authorization (ported from nuclei template '
+                    'http/misconfiguration/clickhouse-unauth-api.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['default', 'system'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/tab-separated-values'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'manage-engine-ad-search',
+     'name': 'Manage Engine AD Search',
+     'severity': 'high',
+     'path': '/ADSearch.cc?methodToCall=search',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Manage Engine AD Search (ported from nuclei template http/misconfiguration/manage-engine-ad-search.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['ManageEngine', 'Showing Objects Of', 'Export as'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['This search has been disabled'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unauthenticated-lansweeper',
+     'name': 'Unauthenticated Lansweeper Instance',
+     'severity': 'high',
+     'path': '/Default.aspx',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'Unauthenticated Lansweeper Instance (ported from nuclei template http/misconfiguration/unauthenticated-lansweeper.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Main page - Lansweeper'], 'condition': 'or', 'case_sensitive': True}],
+    },
+    {
+     'id': 'brickcom-camera-unauth-snapshot',
+     'name': 'Brickcom Camera - Unauthenticated Snapshot Access',
+     'severity': 'high',
+     'path': '/ONVIF/media.cgi?action=getSnapshot',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Brickcom Camera - Unauthenticated Snapshot Access (ported from nuclei template '
+                    'http/misconfiguration/brickcom-camera-unauth-snapshot.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'header', 'words': ['image/jpeg'], 'condition': 'or'}],
+    },
+    {
+     'id': 'simatic-dashboard-exposed',
+     'name': 'Siemens SIMATIC 300 Dashboard - Exposed',
+     'severity': 'high',
+     'path': '/Portal0000.htm',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Siemens SIMATIC 300 Dashboard - Exposed (ported from nuclei template http/misconfiguration/simatic-dashboard-exposed.yaml)',
+     'matchers': [{'type': 'regex', 'part': 'body', 'regex': ['SIMATIC\\s*300'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['alt="Simatic S7 CP"'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'rexify-config-exposure',
+     'name': 'Rexify Configuration - Exposure',
+     'severity': 'high',
+     'path': '/Rexfile',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Rexify Configuration - Exposure (ported from nuclei template http/exposures/configs/rexify-config-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['use Rex', 'task', 'group', 'user', 'password', 'desc'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unauthorized-hp-printer',
+     'name': 'Unauthorized HP Printer',
+     'severity': 'high',
+     'path': '/SSI/Auth/ip_snmp.htm',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Unauthorized HP Printer (ported from nuclei template http/misconfiguration/hp/unauthorized-hp-printer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['HP', '<h1>SNMP</h1>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'connectwise-setup',
+     'name': 'ConnectWise Setup Wizard - Exposure',
+     'severity': 'high',
+     'path': '/SetupWizard.aspx',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ConnectWise Setup Wizard - Exposure (ported from nuclei template http/misconfiguration/installer/connectwise-setup.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['SetupWizardPage', 'ContentPanel SetupWizard'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'jackett-unauth',
+     'name': 'Jackett UI - Unauthenticated',
+     'severity': 'high',
+     'path': '/UI/Dashboard',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Jackett UI - Unauthenticated (ported from nuclei template http/misconfiguration/jackett-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Jackett', 'API Key:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'onlyoffice-installer',
+     'name': 'OnlyOffice Wizard Page - Exposure',
+     'severity': 'high',
+     'path': '/Wizard.aspx',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'OnlyOffice Wizard Page - Exposure (ported from nuclei template http/misconfiguration/installer/onlyoffice-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Portal Setup', 'onlyoffice'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'clockwork-dashboard-exposure',
+     'name': 'Clockwork Dashboard Exposure',
+     'severity': 'high',
+     'path': '/__clockwork/latest',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Clockwork Dashboard Exposure (ported from nuclei template http/misconfiguration/clockwork-dashboard-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"id":', '"version":', '"method":', '"url":', '"time":'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'}],
+    },
+    {
+     'id': 'symfony-profiler',
+     'name': 'Symfony Profiler - Detect',
+     'severity': 'high',
+     'path': '/_profiler/empty/search/results?limit=10',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'Symfony Profiler - Detect (ported from nuclei template http/exposures/configs/symfony-profiler.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Symfony Profiler', '<title>Profiler</title>', 'Symfony-Debug-Toolbar'],
+                   'condition': 'or',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'service-pwd',
+     'name': 'service.pwd - Sensitive Information Disclosure',
+     'severity': 'high',
+     'path': '/_vti_pvt/service.pwd',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'service.pwd - Sensitive Information Disclosure (ported from nuclei template http/misconfiguration/service-pwd.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['# -FrontPage-'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'secnet-info-leak',
+     'name': 'Secnet Intelligent Routing System actpt_5g.data - Information Leak',
+     'severity': 'high',
+     'path': '/actpt_5g.data',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Secnet Intelligent Routing System actpt_5g.data - Information Leak (ported from nuclei template '
+                    'http/misconfiguration/secnet-info-leak.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"http_username":', '"http_passwd":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'administrate-dashboard',
+     'name': 'Administrate Dashboard Exposure',
+     'severity': 'high',
+     'path': '/admin',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Administrate Dashboard Exposure (ported from nuclei template http/misconfiguration/administrate-dashboard.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Search Customers', 'Administrate', 'New customer</a>'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unauthenticated-airflow-instance',
+     'name': 'Unauthenticated Airflow Instance',
+     'severity': 'high',
+     'path': '/admin/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Unauthenticated Airflow Instance (ported from nuclei template http/misconfiguration/airflow/unauthenticated-airflow.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>Airflow - DAGs</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'poste-io-installer',
+     'name': 'Poste.io - Installer',
+     'severity': 'high',
+     'path': '/admin/install/server',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Poste.io - Installer (ported from nuclei template http/misconfiguration/installer/poste-io-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Initial server configuration', 'poste'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'filestash-admin-config',
+     'name': 'Filestash Admin Password Configuration',
+     'severity': 'high',
+     'path': '/admin/setup',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Filestash Admin Password Configuration (ported from nuclei template http/exposures/configs/filestash-admin-config.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Admin Console</title>', 'component-loader'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'fusionauth-admin-setup',
+     'name': 'FusionAuth Exposed Admin Setup',
+     'severity': 'high',
+     'path': '/admin/setup-wizard',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'FusionAuth Exposed Admin Setup (ported from nuclei template http/misconfiguration/fusionauth-admin-setup.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>FusionAuth Setup Wizard', 'FusionAuth is now installed and running'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'ruckus-unleashed-install',
+     'name': 'Ruckus Unleashed Exposed Installation',
+     'severity': 'high',
+     'path': '/admin/wizard.jsp',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Ruckus Unleashed Exposed Installation (ported from nuclei template http/misconfiguration/installer/ruckus-unleashed-install.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>Setup Wizard', '/ruckus'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'symfony-debug',
+     'name': 'Symfony Debug Mode',
+     'severity': 'high',
+     'path': '/admin_dev.php',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'Symfony Debug Mode (ported from nuclei template http/misconfiguration/symfony/symfony-debug.yaml)',
+     'matchers': [{'type': 'word', 'part': 'header', 'words': ['x-debug-token-link:', '/_profiler/'], 'condition': 'and'},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['debug mode</a> is enabled.', 'id="sfWebDebugSymfony"'],
+                   'condition': 'or',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'ruckus-smartzone-install',
+     'name': 'Ruckus SmartZone Exposed Installation',
+     'severity': 'high',
+     'path': '/adminweb/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Ruckus SmartZone Exposed Installation (ported from nuclei template http/misconfiguration/installer/ruckus-smartzone-install.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Welcome to the Ruckus', 'Setup Wizard'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'mlflow-unauth',
+     'name': 'Mlflow - Unauthenticated Access',
+     'severity': 'high',
+     'path': '/ajax-api/2.0/preview/mlflow/experiments/get?experiment_id=0',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Mlflow - Unauthenticated Access (ported from nuclei template http/misconfiguration/mlflow-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['experiment_id', 'name', 'artifact_location'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'phalcon-framework-source',
+     'name': 'Phalcon Framework - Source Code Leakage',
+     'severity': 'high',
+     'path': '/anything_here',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Phalcon Framework - Source Code Leakage (ported from nuclei template http/exposures/configs/phalcon-framework-source.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Phalcon Framework', 'AnythingHereController'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'apache-zeppelin-unauth',
+     'name': 'Apache Zeppelin - Unauthenticated Access',
+     'severity': 'high',
+     'path': '/api/security/ticket',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Apache Zeppelin - Unauthenticated Access (ported from nuclei template http/misconfiguration/apache/apache-zeppelin-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['status":"OK', '"ticket":"anonymous"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'saltbo-zpan-installer',
+     'name': 'Saltbo/zpan Installer - Exposure',
+     'severity': 'high',
+     'path': '/api/system/options/core.email',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Saltbo/zpan Installer - Exposure (ported from nuclei template http/misconfiguration/installer/saltbo-zpan-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>ZPan'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['system is not initialized'], 'condition': 'or', 'case_sensitive': True}],
+    },
+    {
+     'id': 'photoprism-unauth-exposure',
+     'name': 'PhotoPrism - Unauthenticated Exposure',
+     'severity': 'high',
+     'path': '/api/v1/config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'PhotoPrism - Unauthenticated Exposure (ported from nuclei template http/misconfiguration/photoprism-unauth-exposure.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['PhotoPrism', '"public":true', '"authMode":"public"'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'}],
+    },
+    {
+     'id': 'magento-config-disclosure',
+     'name': 'Magento Configuration Panel - Detect',
+     'severity': 'high',
+     'path': '/app/etc/local.xml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Magento Configuration Panel - Detect (ported from nuclei template http/exposures/configs/magento-config-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['* Magento', '<dbname>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/xml'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'hikvision-env',
+     'name': 'Hikvision Springboot Env Actuator - Detect',
+     'severity': 'high',
+     'path': '/artemis/env',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Hikvision Springboot Env Actuator - Detect (ported from nuclei template http/misconfiguration/hikvision-env.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['applicationConfig', 'activeProfiles'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['server.port', 'local.server.port'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json',
+                             'application/vnd.spring-boot.actuator.v3+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'artifactory-anonymous-deploy',
+     'name': 'Artifactory anonymous deploy',
+     'severity': 'high',
+     'path': '/artifactory/ui/repodata?deploy=true',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Artifactory anonymous deploy (ported from nuclei template http/misconfiguration/artifactory-anonymous-deploy.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"repoKey"'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'}],
+    },
+    {
+     'id': 'laravel-terminal-exposure',
+     'name': 'Laravel Terminal - Exposed',
+     'severity': 'high',
+     'path': '/asf/terminal',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Terminal - Exposed (ported from nuclei template http/misconfiguration/laravel-terminal-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Laravel Terminal', 'terminal.endpoint'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'auth-json',
+     'name': 'Auth.json File - Disclosure',
+     'severity': 'high',
+     'path': '/auth.json',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'Auth.json File - Disclosure (ported from nuclei template http/exposures/files/auth-json.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"http-basic": {', '"username":', '"password":'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['"github-oauth": {', '"github.com":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['"bitbucket-oauth":', '"consumer-key":', '"consumer-secret":'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'call-com-installer',
+     'name': 'Call.com Setup Page - Exposure',
+     'severity': 'high',
+     'path': '/auth/setup',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Call.com Setup Page - Exposure (ported from nuclei template http/misconfiguration/installer/call-com-installer.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Setup | Cal.com', 'Minimum 15 characters long</li>'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'socks5-vpn-config',
+     'name': 'Socks5 VPN - Sensitive File Disclosure',
+     'severity': 'high',
+     'path': '/backup/config.xml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Socks5 VPN - Sensitive File Disclosure (ported from nuclei template http/exposures/files/socks5-vpn-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<config>', 'password=', 'username='], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/xml'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unauth-ckfinder',
+     'name': 'CKFinder - Unauthenticated Exposure',
+     'severity': 'high',
+     'path': '/ckfinder/ckfinder.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'CKFinder - Unauthenticated Exposure (ported from nuclei template http/misconfiguration/unauth-ckfinder.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>CKFinder</title>', 'CKFinderFrameWindow', 'var ckfinder = new CKFinder', 'CKFinder.start()'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'deos-openview-panel',
+     'name': 'DEOS OPENview Admin Panel Unauthenticated Access',
+     'severity': 'high',
+     'path': '/client/index.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'DEOS OPENview Admin Panel Unauthenticated Access (ported from nuclei template http/misconfiguration/deos-openview-admin.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['<title>OPENview</title>'], 'condition': 'or', 'case_sensitive': True}],
+    },
+    {
+     'id': 'collibra-properties',
+     'name': 'Collibra Properties Exposure',
+     'severity': 'high',
+     'path': '/collibra.properties',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Collibra Properties Exposure (ported from nuclei template http/exposures/configs/collibra-properties.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['collibra.url', 'collibra.port', 'collibra.user', 'collibra.password'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain', 'bytes'], 'condition': 'or'},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'prometheus-unauth',
+     'name': 'Prometheus Monitoring System - Unauthenticated',
+     'severity': 'high',
+     'path': '/config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Prometheus Monitoring System - Unauthenticated (ported from nuclei template '
+                    'http/misconfiguration/prometheus/prometheus-unauth.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['global:', 'scrape_configs:', 'scrape_interval'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unauthenticated-zipkin',
+     'name': 'Zipkin Discovery',
+     'severity': 'high',
+     'path': '/config.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Zipkin Discovery (ported from nuclei template http/misconfiguration/unauthenticated-zipkin.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'word', 'part': 'body', 'words': ['environment', 'defaultLookback'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'config-properties',
+     'name': 'Config Properties Exposure',
+     'severity': 'high',
+     'path': '/config.properties',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Config Properties Exposure (ported from nuclei template http/exposures/configs/config-properties.yaml)',
+     'matchers': [{'type': 'regex',
+                   'part': 'body',
+                   'regex': ['jdbc:[a-z:]+://[A-Za-z0-9\\.\\-_:;=/@?,&]+', '(?:password|pwd|pass|secretkey)='],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain', 'bytes'], 'condition': 'or'},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'rails-database-config',
+     'name': 'Ruby on Rails Database Configuration File - Detect',
+     'severity': 'high',
+     'path': '/config/database.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Ruby on Rails Database Configuration File - Detect (ported from nuclei template http/exposures/configs/rails-database-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['adapter:', 'database:', 'production:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'symfony-database-config',
+     'name': 'Symfony Database Configuration File - Detect',
+     'severity': 'high',
+     'path': '/config/databases.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Symfony Database Configuration File - Detect (ported from nuclei template http/exposures/configs/symfony-database-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['class:', 'param:'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'sphinxsearch-config',
+     'name': 'Sphinx Search Config - Exposure',
+     'severity': 'high',
+     'path': '/config/development.sphinx.conf',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Sphinx Search Config - Exposure (ported from nuclei template http/exposures/configs/sphinxsearch-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['sql_user', 'sql_pass', 'indexer'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'pcoweb-unauth',
+     'name': 'pCOWeb - Unauth',
+     'severity': 'high',
+     'path': '/config/pw_left_bar.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'pCOWeb - Unauth (ported from nuclei template http/misconfiguration/pcoweb-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'all', 'words': ['System is using', 'pCOWeb', 'Configuration'], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'redmine-config',
+     'name': 'Redmine Configuration File - Detect',
+     'severity': 'high',
+     'path': '/configuration.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Redmine Configuration File - Detect (ported from nuclei template http/exposures/files/redmine-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['user_name', 'password', 'Redmine'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json', 'text/html'], 'condition': 'and', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'jackett-installer',
+     'name': 'Jackett - Installer',
+     'severity': 'high',
+     'path': '/configure',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Jackett - Installer (ported from nuclei template http/misconfiguration/installer/jackett-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Jackett', 'Install</a>'], 'condition': 'and'}, {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aem-explorer-nodetypes',
+     'name': 'Adobe AEM Explorer NodeTypes Exposure',
+     'severity': 'high',
+     'path': '/crx/explorer/nodetypes/index.jsp',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Adobe AEM Explorer NodeTypes Exposure (ported from nuclei template http/misconfiguration/aem/aem-explorer-nodetypes.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['nodetypeadmin', 'Registered Node Types'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'darkstat-detect',
+     'name': 'Detect Darkstat Reports',
+     'severity': 'high',
+     'path': '/darkstat/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Darkstat Reports (ported from nuclei template http/exposures/logs/darkstat-detect.yaml)',
+     'matchers': [{'type': 'regex', 'part': 'header', 'regex': ['[Ss]erver: darkstat.*'], 'condition': 'or'},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['darkstat', '<title>Graphs', 'Measuring for', 'hosts</a>'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'robomongo-credential',
+     'name': 'RoboMongo Credential - Exposure',
+     'severity': 'high',
+     'path': '/db/robomongo.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'RoboMongo Credential - Exposure (ported from nuclei template http/exposures/configs/robomongo-credential.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['databaseName', 'userName', 'userPassword', 'serverHost'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'openbmcs-secret-disclosure',
+     'name': 'OpenBMCS 2.4 - Information Disclosure',
+     'severity': 'high',
+     'path': '/debug/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'OpenBMCS 2.4 - Information Disclosure (ported from nuclei template http/misconfiguration/openbmcs/openbmcs-secret-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['change_password_sqls', 'Index of /debug'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sftp-deployment-config',
+     'name': 'Atom SFTP Configuration File - Detect',
+     'severity': 'high',
+     'path': '/deployment-config.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Atom SFTP Configuration File - Detect (ported from nuclei template http/exposures/configs/sftp-deployment-config.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"host":', '"username":', '"password":', '"remotePath":'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'druid-monitor',
+     'name': 'Alibaba Druid Monitor Unauthorized Access',
+     'severity': 'high',
+     'path': '/druid/index.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Alibaba Druid Monitor Unauthorized Access (ported from nuclei template http/misconfiguration/druid-monitor.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Druid Stat Index</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'spip-install',
+     'name': 'SPIP Install - Exposure',
+     'severity': 'high',
+     'path': '/ecrire/?exec=install',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'SPIP Install - Exposure (ported from nuclei template http/misconfiguration/installer/spip-install.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Installing publication system...', 'SPIP'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'elmah-log-file',
+     'name': 'ELMAH Exposure',
+     'severity': 'high',
+     'path': '/elmah',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ELMAH Exposure (ported from nuclei template http/exposures/logs/elmah-log-file.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Error Log for'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'ftp-credentials-exposure',
+     'name': 'FTP Credentials Exposure',
+     'severity': 'high',
+     'path': '/ftpsync.settings',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'FTP Credentials Exposure (ported from nuclei template http/exposures/configs/ftp-credentials-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['FTPSync', 'overwrite_newer_prevention', 'default_folder_permissions'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'gocd-cruise-configuration',
+     'name': 'GoCd Cruise Configuration disclosure',
+     'severity': 'high',
+     'path': '/go/add-on/business-continuity/api/cruise_config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'GoCd Cruise Configuration disclosure (ported from nuclei template http/misconfiguration/gocd/gocd-cruise-configuration.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['server agentAutoRegisterKey', 'webhookSecret', 'tokenGenerationKey'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'unauth-axyom-network-manager',
+     'name': 'Unauthenticated Axyom Network Manager',
+     'severity': 'high',
+     'path': '/home',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Unauthenticated Axyom Network Manager (ported from nuclei template http/misconfiguration/unauth-axyom-network-manager.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Axyom Network Manager'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'freshrss-unauth',
+     'name': 'Freshrss Admin Dashboard - Exposed',
+     'severity': 'high',
+     'path': '/i/?a=logs',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Freshrss Admin Dashboard - Exposed (ported from nuclei template http/misconfiguration/freshrss-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['a=logout', 'FreshRSS', 'c=user&amp;a=profile'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'freshrss-installer',
+     'name': 'FreshRSS - Installation',
+     'severity': 'high',
+     'path': '/i/?rid',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'FreshRSS - Installation (ported from nuclei template http/misconfiguration/installer/freshrss-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Installation · FreshRSS'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'icinga-installer',
+     'name': 'Icinga Web 2 Installer Exposure',
+     'severity': 'high',
+     'path': '/icingaweb2/setup',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Icinga Web 2 Installer Exposure (ported from nuclei template http/misconfiguration/installer/icinga-installer.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Welcome to the configuration of Icinga Web 2', 'Setup Token'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'concrete-installer',
+     'name': 'Concrete Installer',
+     'severity': 'high',
+     'path': '/index.php/install',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Concrete Installer (ported from nuclei template http/misconfiguration/installer/concrete-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['install concrete', 'choose language'], 'condition': 'and'},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'magento-installer',
+     'name': 'Magento Installation Wizard',
+     'severity': 'high',
+     'path': '/index.php/install/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Magento Installation Wizard (ported from nuclei template http/misconfiguration/installer/magento-installer.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Magento Installation Wizard', "Welcome to Magento's Installation Wizard!"],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'testrail-install',
+     'name': 'TestRail Installation Wizard',
+     'severity': 'high',
+     'path': '/index.php?/installer',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'TestRail Installation Wizard (ported from nuclei template http/misconfiguration/installer/testrail-install.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['TestRail Installation Wizard'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'phpipam-installer',
+     'name': 'PHP IPAM Installation Page - Exposed',
+     'severity': 'high',
+     'path': '/index.php?page=install',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'PHP IPAM Installation Page - Exposed (ported from nuclei template http/misconfiguration/installer/phpipam-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>phpipam installation</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'freescout-installer',
+     'name': 'FreeScout Installer Exposure',
+     'severity': 'high',
+     'path': '/install',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'FreeScout Installer Exposure (ported from nuclei template http/misconfiguration/installer/freescout-installer.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['FreeScout Installer', 'Easy Installation and Setup Wizard'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'adguard-installer',
+     'name': 'AdGuard - Installation',
+     'severity': 'high',
+     'path': '/control/install/get_addresses',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'AdGuard - Installation (ported from nuclei template http/misconfiguration/installer/adguard-installer.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'body', 'words': ['"interfaces"', '"dns_port"'], 'condition': 'and'}],
+    },
+    {
+     'id': 'emlog-installer',
+     'name': 'Emlog Pro - Installation',
+     'severity': 'high',
+     'path': '/install.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Emlog Pro - Installation (ported from nuclei template http/misconfiguration/installer/emlog-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['>MySQL', 'install.php?action=install', 'emlog'], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'drupal-install',
+     'name': 'Drupal Install',
+     'severity': 'high',
+     'path': '/install.php?profile=default',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'Drupal Install (ported from nuclei template http/misconfiguration/installer/drupal-install.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>Choose language | Drupal</title>'], 'condition': 'or', 'case_sensitive': True}],
+    },
+    {
+     'id': 'tasmota-install',
+     'name': 'Tasmota Installer Exposure',
+     'severity': 'high',
+     'path': '/install/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Tasmota Installer Exposure (ported from nuclei template http/misconfiguration/installer/tasmota-install.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Install Tasmota', 'Tasmota Installer'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'phpbb-installer',
+     'name': 'phpBB Installation File Exposure',
+     'severity': 'high',
+     'path': '/install/app.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'phpBB Installation File Exposure (ported from nuclei template http/misconfiguration/installer/phpbb-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Installation Panel', 'Introduction'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'librenms-installer',
+     'name': 'LibreNMS Installation Page - Exposure',
+     'severity': 'high',
+     'path': '/install/checks',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'LibreNMS Installation Page - Exposure (ported from nuclei template http/misconfiguration/installer/librenms-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['LibreNMS Install'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'strongshop-installer',
+     'name': 'StrongShop Installer - Exposure',
+     'severity': 'high',
+     'path': '/install/index.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'StrongShop Installer - Exposure (ported from nuclei template http/misconfiguration/installer/strongshop-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['StrongShop', 'id="install'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'eyoucms-installer',
+     'name': 'EyouCMS - Installation',
+     'severity': 'high',
+     'path': '/install/index.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'EyouCMS - Installation (ported from nuclei template http/misconfiguration/installer/eyoucms-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['EyouCms', '/install/index.php?step=2', '使用协议</p>'], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'easy-wi-installer',
+     'name': 'Easy-WI Installation Page - Exposure',
+     'severity': 'high',
+     'path': '/install/install.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Easy-WI Installation Page - Exposure (ported from nuclei template http/misconfiguration/installer/easy-wi-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Welcome to the Easy-WI installer!'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'growi-installer',
+     'name': 'GROWI Installer - Exposure',
+     'severity': 'high',
+     'path': '/installer',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'GROWI Installer - Exposure (ported from nuclei template http/misconfiguration/installer/growi-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>Installer - GROWI</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'orangehrm-installer',
+     'name': 'OrangeHrm Installer',
+     'severity': 'high',
+     'path': '/installer/installerUI.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'OrangeHrm Installer (ported from nuclei template http/misconfiguration/installer/orangehrm-installer.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['OrangeHRM Web Installation Wizard', 'admin user creation'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'servicenow-title-injection',
+     'name': 'Service Now - Title Injection',
+     'severity': 'high',
+     'path': '/login.do?jvar_page_title=<style><foo>Injected Title</foo></style>',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Service Now - Title Injection (ported from nuclei template http/misconfiguration/servicenow-title-injection.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title><style><foo>Injected Title</foo></style></title>'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'django-secret-key',
+     'name': 'Django Secret Key Exposure',
+     'severity': 'high',
+     'path': '/manage.py',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Django Secret Key Exposure (ported from nuclei template http/exposures/files/django-secret-key.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['SECRET_KEY ='], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unifi-wizard-install',
+     'name': 'UniFi Wizard Installer',
+     'severity': 'high',
+     'path': '/manage/wizard/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'UniFi Wizard Installer (ported from nuclei template http/misconfiguration/installer/unifi-wizard-install.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['UniFi Wizard', 'app-unifi-wizard'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'nagios-logserver-installer',
+     'name': 'Nagios Log Server - Install',
+     'severity': 'high',
+     'path': '/nagioslogserver/install',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Nagios Log Server - Install (ported from nuclei template http/misconfiguration/installer/nagios-logserver-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Nagios Log Server', 'Install</a>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'apache-nifi-unauth',
+     'name': 'Apache NiFi - Unauthenticated Access',
+     'severity': 'high',
+     'path': '/nifi-api/access/config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Apache NiFi - Unauthenticated Access (ported from nuclei template http/misconfiguration/apache/apache-nifi-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"supportsLogin":false}'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'private-key-exposure',
+     'name': 'Private key exposure via helper detector',
+     'severity': 'high',
+     'path': '/node_modules/mqtt/test/helpers/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Private key exposure via helper detector (ported from nuclei template http/misconfiguration/private-key-exposure.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['Index of /node_modules/mqtt/test/helpers', 'Parent Directory'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'laravel-nova-unauth',
+     'name': 'Laravel Nova - Unauthenticated Admin Panel Access',
+     'severity': 'high',
+     'path': '/nova/dashboards/main',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Nova - Unauthenticated Admin Panel Access (ported from nuclei template http/misconfiguration/laravel-nova-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Nova.booting', 'nova-resources'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['nova-login', '/nova/login'], 'condition': 'or', 'case_sensitive': True, 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'parameters-config',
+     'name': 'Parameters.yml - File Discovery',
+     'severity': 'high',
+     'path': '/parameters.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Parameters.yml - File Discovery (ported from nuclei template http/exposures/configs/parameters-config.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['parameters:', 'database_user', 'database_password'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'pmm-installer',
+     'name': 'PMM Installation Wizard',
+     'severity': 'high',
+     'path': '/password-page/ovf/account-credentials-ovf',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'PMM Installation Wizard (ported from nuclei template http/misconfiguration/installer/pmm-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['PMM Installation Wizard'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'shopware-installer',
+     'name': 'Shopware Installer',
+     'severity': 'high',
+     'path': '/public/recovery/install/index.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Shopware Installer (ported from nuclei template http/misconfiguration/installer/shopware-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Setup | Shopware', 'install'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'servicestack-requestlogs',
+     'name': 'ServiceStack Request Logs - Unauthenticated Access',
+     'severity': 'high',
+     'path': '/requestlogs',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ServiceStack Request Logs - Unauthenticated Access (ported from nuclei template http/exposures/logs/servicestack-requestlogs.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"Results":[', '"Usage":{'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sabnzbd-installer',
+     'name': 'SABnzbd Quick-Start Wizard - Exposure',
+     'severity': 'high',
+     'path': '/sabnzbd/wizard/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'SABnzbd Quick-Start Wizard - Exposure (ported from nuclei template http/misconfiguration/installer/sabnzbd-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['SABnzbd Quick-Start Wizard'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'searchreplacedb2-exposure',
+     'name': 'Safe Search Replace Exposure',
+     'severity': 'high',
+     'path': '/searchreplacedb2.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Safe Search Replace Exposure (ported from nuclei template http/misconfiguration/searchreplacedb2-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Database details', 'Safe Search Replace'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unauthenticated-prtg',
+     'name': 'PRTG Traffic Grapher - Unauthenticated Access',
+     'severity': 'high',
+     'path': '/sensorlist.htm',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'PRTG Traffic Grapher - Unauthenticated Access (ported from nuclei template http/misconfiguration/unauthenticated-prtg.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['PRTG Traffic Grapher'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'openemr-setup-installer',
+     'name': 'OpenEMR Setup Installation Page - Exposure',
+     'severity': 'high',
+     'path': '/setup.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'OpenEMR Setup Installation Page - Exposure (ported from nuclei template '
+                    'http/misconfiguration/installer/openemr-setup-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>OpenEMR Setup Tool</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'modx-installer',
+     'name': 'ModX CMS - Unfinished Installation',
+     'severity': 'high',
+     'path': '/setup/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ModX CMS - Unfinished Installation (ported from nuclei template http/misconfiguration/installer/modx-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['ModX Revolution', 'installer-steps'], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'openfire-setup',
+     'name': 'Openfire Setup - Exposure',
+     'severity': 'high',
+     'path': '/setup/index.jsp',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Openfire Setup - Exposure (ported from nuclei template http/misconfiguration/installer/openfire-setup.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Welcome to Openfire Setup'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'phpmyfaq-installer',
+     'name': 'phpMyFAQ Installation - Exposure',
+     'severity': 'high',
+     'path': '/setup/index.php',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'phpMyFAQ Installation - Exposure (ported from nuclei template http/misconfiguration/installer/phpmyfaq-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>phpMyFAQ', 'Setup</title>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['phpmyfaq-setup'], 'condition': 'or'}],
+    },
+    {
+     'id': 'profittrailer-installer',
+     'name': 'ProfitTrailer Setup Page - Exposure',
+     'severity': 'high',
+     'path': '/setup/license',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ProfitTrailer Setup Page - Exposure (ported from nuclei template http/misconfiguration/installer/profittrailer-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['ProfitTrailer Setup'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'azuracast-installer',
+     'name': 'AzuraCast - Unfinished Installation',
+     'severity': 'high',
+     'path': '/setup/register',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'AzuraCast - Unfinished Installation (ported from nuclei template http/misconfiguration/installer/azuracast-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Set Up AzuraCast', 'SetupRegister'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'confluence-installer',
+     'name': 'Confluence Installation Page - Exposure',
+     'severity': 'high',
+     'path': '/setup/setupcluster-start.action',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Confluence Installation Page - Exposure (ported from nuclei template http/misconfiguration/installer/confluence-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Choose your deployment type - Confluence'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sftp-credentials-exposure',
+     'name': 'SFTP Configuration File - Credentials Exposure',
+     'severity': 'high',
+     'path': '/sftp-config.json',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'SFTP Configuration File - Credentials Exposure (ported from nuclei template http/exposures/configs/sftp-credentials-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"host":', '"user":', '"password":', '"remote_path":'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['file_permissions', 'extra_list_connections'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'laravel-sessions-exposure',
+     'name': 'Laravel Sessions Folder Exposure',
+     'severity': 'high',
+     'path': '/storage/framework/sessions/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Sessions Folder Exposure (ported from nuclei template http/misconfiguration/laravel-sessions-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Index of', 'Parent Directory', '<title>Index of', 'Directory listing for'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'laravel-log-file',
+     'name': 'Laravel log file publicly accessible',
+     'severity': 'high',
+     'path': '/storage/logs/laravel.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel log file publicly accessible (ported from nuclei template http/exposures/logs/laravel-log-file.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['InvalidArgumentException', 'local.ERROR', 'ErrorException', 'syntax error'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain', 'text/x-log'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aem-felix-console',
+     'name': 'AEM Felix console open without a login',
+     'severity': 'high',
+     'path': '/system/console/bundles',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Adobe Experience Manager Felix Console - Default Login (ported from nuclei template http/default-logins/aem/aem-felix-console.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Adobe Experience Manager Web Console - Bundles</title>'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'osticket-installer',
+     'name': 'osTicket Installer Panel - Detect',
+     'severity': 'high',
+     'path': '/upload/setup/install.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'osTicket Installer Panel - Detect (ported from nuclei template http/misconfiguration/installer/osticket-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>osTicket Installer'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['already installed'], 'condition': 'or', 'case_sensitive': True, 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'openstack-user-secrets',
+     'name': 'OpenStack User Secrets Exposure',
+     'severity': 'high',
+     'path': '/user_secrets.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'OpenStack User Secrets Exposure (ported from nuclei template http/exposures/files/openstack-user-secrets.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['_password:', 'OpenStack environment'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'gitlab-uninitialized-password',
+     'name': 'Uninitialized GitLab instances',
+     'severity': 'high',
+     'path': '/users/sign_in',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Uninitialized GitLab instances (ported from nuclei template http/misconfiguration/gitlab/gitlab-uninitialized-password.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Change your password', 'New password', 'Confirm new password'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['gitlab_session'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'http-etcd-unauthenticated-api-data-leak',
+     'name': 'etcd Unauthenticated HTTP API Leak',
+     'severity': 'high',
+     'path': '/v2/auth/roles',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'etcd Unauthenticated HTTP API Leak (ported from nuclei template http/misconfiguration/etcd-unauthenticated-api.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"roles"', '"permissions"', '"role"', '"kv"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain', 'application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unauth-etcd-server',
+     'name': 'Etcd Server - Unauthenticated Access',
+     'severity': 'high',
+     'path': '/v2/keys/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Etcd Server - Unauthenticated Access (ported from nuclei template http/misconfiguration/kubernetes/unauth-etcd-server.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"node":', '"key":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'ventrilo-config',
+     'name': 'Ventrilo Configuration File - Detect',
+     'severity': 'high',
+     'path': '/ventrilo_srv.ini',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Ventrilo Configuration File - Detect (ported from nuclei template http/exposures/configs/ventrilo-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['[Server]', 'Name', 'Phonetic'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'selenium-exposure',
+     'name': 'Selenium - Node Exposure',
+     'severity': 'high',
+     'path': '/wd/hub',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Selenium - Node Exposure (ported from nuclei template http/misconfiguration/selenium-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['WebDriverRequest', '<title>WebDriver Hub</title>'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sftpgo-admin-setup',
+     'name': 'SFTPGo Admin - Setup',
+     'severity': 'high',
+     'path': '/web/admin/setup',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'SFTPGo Admin - Setup (ported from nuclei template http/misconfiguration/sftpgo-admin-setup.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['SFTPGo - Setup', 'SFTPGo you need to create an admin user'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'lvmeng-uts-disclosure',
+     'name': 'Lvmeng - UTS Disclosure',
+     'severity': 'high',
+     'path': '/webapi/v1/system/accountmanage/account',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Lvmeng - UTS Disclosure (ported from nuclei template http/exposures/configs/lvmeng-uts-disclosure.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'and'},
+                  {'type': 'word', 'part': 'body', 'words': ['password', 'nsfocus_uts', 'MANAGER_IP'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'tautulli-install',
+     'name': 'Tautulli - Exposed Installation',
+     'severity': 'high',
+     'path': '/welcome',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Tautulli - Exposed Installation (ported from nuclei template http/misconfiguration/installer/tautulli-install.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Tautulli - Welcome', 'Tautulli Setup Wizard'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'invicti-enterprise-installer',
+     'name': 'Invicti Enterprise Installation Page - Exposure',
+     'severity': 'high',
+     'path': '/wizard/database/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Invicti Enterprise Installation Page - Exposure (ported from nuclei template '
+                    'http/misconfiguration/installer/invicti-enterprise-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Invicti Enterprise - Installation Wizard'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'cube-105-install',
+     'name': 'Cube-105 - Exposed Installation',
+     'severity': 'high',
+     'path': '/wizard/wizard.cs',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Cube-105 - Exposed Installation (ported from nuclei template http/misconfiguration/installer/cube-105-install.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Cube-105 Setup Wizard', 'initial setup'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'revive-adserver-installer',
+     'name': 'Revive Adserver - Exposed Installer',
+     'severity': 'high',
+     'path': '/www/admin/install.php?action=welcome',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Revive Adserver - Exposed Installer (ported from nuclei template http/misconfiguration/installer/revive-adserver-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Installing Revive Adserver', 'installer'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'appveyor-configuration-file',
+     'name': 'AppVeyor Configuration Page - Detect',
+     'severity': 'medium',
+     'path': '/.appveyor.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'AppVeyor Configuration Page - Detect (ported from nuclei template http/exposures/configs/appveyor-configuration-file.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['install:', 'test_script:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aws-config',
+     'name': 'AWS Configuration - Detect',
+     'severity': 'medium',
+     'path': '/.aws/config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'AWS Configuration - Detect (ported from nuclei template http/exposures/configs/aws-config.yaml)',
+     'matchers': [{'type': 'regex',
+                   'part': 'body',
+                   'regex': ['aws_access_key_id\\s*=\\s*', 'region\\s*=\\s*'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['[default]'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'azure-pipelines-exposed',
+     'name': 'Azure Pipelines Configuration File Disclosure',
+     'severity': 'medium',
+     'path': '/.azure-pipelines.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Azure Pipelines Configuration File Disclosure (ported from nuclei template http/exposures/files/azure-pipelines-exposed.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['trigger:', 'pool:', 'variables:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'circleci-ssh-config',
+     'name': 'CircleCI SSH Configuration - Detect',
+     'severity': 'medium',
+     'path': '/.circleci/ssh-config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'CircleCI SSH Configuration - Detect (ported from nuclei template http/exposures/configs/circleci-ssh-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Host', 'HostName', 'IdentityFile'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'claude-settings-exposure',
+     'name': 'Claude Code Project Settings Exposure',
+     'severity': 'medium',
+     'path': '/.claude/settings.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Claude Code Project Settings Exposure (ported from nuclei template http/exposures/configs/claude-settings-exposure.yaml)',
+     'matchers': [{'type': 'dsl',
+                   'dsl': ['contains_any(body, "\\"permissions\\"", "\\"hooks\\"", "\\"env\\"", "\\"mcpServers\\"", "\\"additionalDirectories\\"", '
+                           '"\\"enableAllProjectMcpServers\\"", "\\"defaultMode\\"")'],
+                   'condition': 'or'},
+                  {'type': 'word',
+                   'part': 'content_type',
+                   'words': ['application/json', 'text/json', 'text/plain', 'application/octet-stream'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'karma-config-js',
+     'name': 'Karma Configuration File - Detect',
+     'severity': 'medium',
+     'path': '/.config/karma.conf.js',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Karma Configuration File - Detect (ported from nuclei template http/exposures/configs/karma-config-js.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['// Karma configuration', 'module.exports'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'flow-config-exposure',
+     'name': 'Flow Configuration - Exposure',
+     'severity': 'medium',
+     'path': '/.flowconfig',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Flow Configuration - Exposure (ported from nuclei template http/exposures/configs/flow-config-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['[include]', '[ignore]', 'build', 'lib'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'git-credentials-disclosure',
+     'name': 'Git Credentials - Detect',
+     'severity': 'high',
+     'path': '/.git-credentials',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Git Credentials - Detect (ported from nuclei template http/exposures/configs/git-credentials-disclosure.yaml)',
+     'matchers': [{'type': 'regex', 'part': 'body', 'regex': ['(?m)^https?://[^:/\\s]+:[^@\\s]+@[\\w.\\-]+'], 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True}],
+    },
+    {
+     'id': 'git-config-detect',
+     'name': 'Git Configuration - Detect',
+     'severity': 'medium',
+     'path': '/.git/config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Git Configuration - Detect (ported from nuclei template http/exposures/configs/git-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['[credentials]', '[core]'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'dsl', 'dsl': ["not contains(lower(body), '<html')", "not contains(lower(body), '<body')"], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'gitlab-ci-yml',
+     'name': 'GitLab CI YAML - Exposure',
+     'severity': 'medium',
+     'path': '/.gitlab-ci.yml',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'GitLab CI YAML - Exposure (ported from nuclei template http/exposures/files/gitlab-ci-yml.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['variables:', 'before_script:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['stage: build', 'script:', 'image:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['variables:', 'releasePath:', 'sshUser:'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'exposed-hg',
+     'name': 'HG Configuration - Detect',
+     'severity': 'medium',
+     'path': '/.hg/hgrc',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'HG Configuration - Detect (ported from nuclei template http/exposures/configs/exposed-hg.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['[paths]', 'default'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'ssh-authorized-keys',
+     'name': 'SSH Authorized Keys File - Detect',
+     'severity': 'medium',
+     'path': '/.ssh/authorized_keys',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'SSH Authorized Keys File - Detect (ported from nuclei template http/exposures/configs/ssh-authorized-keys.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['ssh-dss', 'ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'svn-wc-db',
+     'name': 'SVN wc.db File Exposure',
+     'severity': 'medium',
+     'path': '/.svn/wc.db',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'SVN wc.db File Exposure (ported from nuclei template http/exposures/files/svn-wc-db.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['SQLite format', 'WCROOT'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'espeasy-installer',
+     'name': 'ESPEasy Installation Exposure',
+     'severity': 'medium',
+     'path': '/ESPEasy',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ESPEasy Installation Exposure (ported from nuclei template http/misconfiguration/installer/espeasy-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Install ESPEasy'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aspnet-launchsettings-exposure',
+     'name': 'ASP.NET Launch Settings - Exposure',
+     'severity': 'medium',
+     'path': '/Properties/launchSettings.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ASP.NET Launch Settings - Exposure (ported from nuclei template http/exposures/files/aspnet-launchsettings-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['profiles', 'iisSettings', 'commandName', 'launchBrowser'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'jellyfin-public-users-exposure',
+     'name': 'Jellyfin Public Users - Exposure',
+     'severity': 'medium',
+     'path': '/Users/Public',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Jellyfin Public Users - Exposure (ported from nuclei template http/misconfiguration/jellyfin-public-users-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"Name"', '"ServerId"', '"Id"', '"Policy"', '"Configuration"'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'laravel-clockwork-exposure',
+     'name': 'Laravel Clockwork - Sensitive Information Exposure',
+     'severity': 'medium',
+     'path': '/__clockwork',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Clockwork - Sensitive Information Exposure (ported from nuclei template '
+                    'http/misconfiguration/laravel-clockwork-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"__meta":', '"toolbar":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'pyramid-debug-toolbar',
+     'name': 'Pyramid Debug Toolbar',
+     'severity': 'medium',
+     'path': '/_debug_toolbar/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Pyramid Debug Toolbar (ported from nuclei template http/exposures/logs/pyramid-debug-toolbar.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Pyramid Debug Toolbar</title>', 'Pyramid DebugToolbar</a>'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'laravel-debugbar-exposure',
+     'name': 'Laravel Debugbar - Sensitive Information Exposure',
+     'severity': 'medium',
+     'path': '/_debugbar/open',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Debugbar - Sensitive Information Exposure (ported from nuclei template '
+                    'http/misconfiguration/laravel-debugbar-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['debugbar'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'laravel-debug-enabled',
+     'name': 'Laravel Debug Enabled',
+     'severity': 'medium',
+     'path': '/_ignition/health-check',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Debug Enabled (ported from nuclei template http/misconfiguration/laravel-debug-enabled.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['can_execute_commands'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'laravel-ignition-log-viewer',
+     'name': 'Laravel Ignition - Log Viewer Information Disclosure',
+     'severity': 'medium',
+     'path': '/_ignition/logs',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Ignition - Log Viewer Information Disclosure (ported from nuclei template '
+                    'http/exposures/logs/laravel-ignition-log-viewer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['{"log_messages"', 'exception'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'vercel-source-exposure',
+     'name': 'Vercel Source Code Exposure',
+     'severity': 'medium',
+     'path': '/_src',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Vercel Source Code Exposure (ported from nuclei template http/misconfiguration/vercel-source-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Deployment Source</title>', 'Deployment Source – Dashboard – Vercel'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Login – Vercel</title>'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True}],
+    },
+    {
+     'id': 'exposed-sharepoint-list',
+     'name': 'Sharepoint List - Detect',
+     'severity': 'medium',
+     'path': '/_vti_bin/lists.asmx?WSDL',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Sharepoint List - Detect (ported from nuclei template http/exposures/configs/exposed-sharepoint-list.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['GetListResponse', 'GetList'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'gcloud-access-token',
+     'name': 'Google Cloud Access Token',
+     'severity': 'medium',
+     'path': '/access_tokens.db',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Google Cloud Access Token (ported from nuclei template http/exposures/files/gcloud-access-token.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['SQLite', 'access_token'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/octet-stream'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'amr-printer-management-unauth',
+     'name': 'AMR Printer Management Dashboard - Exposure',
+     'severity': 'medium',
+     'path': '/amr',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'AMR Printer Management Dashboard - Exposure (ported from nuclei template http/misconfiguration/amr-printer-management-unauth.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['AMR Printer Management', '<span>Basic Setup', '<span>Log'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sonarqube-projects-disclosure',
+     'name': 'SonarQube - Information Disclosure',
+     'severity': 'medium',
+     'path': '/api/components/search_projects',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'SonarQube - Information Disclosure (ported from nuclei template http/misconfiguration/sonarqube-projects-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"visibility":"public"', '{"organization'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'laravel-horizon-unauth',
+     'name': 'Laravel Horizon Dashboard - Unauthenticated',
+     'severity': 'medium',
+     'path': '/api/stats',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Horizon Dashboard - Unauthenticated (ported from nuclei template http/misconfiguration/laravel-horizon-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['queueWithMaxRuntime', 'recentJobs', 'status'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'mailpit-app-info-disclosure',
+     'name': 'Mailpit App - Information Disclosure',
+     'severity': 'medium',
+     'path': '/api/v1/messages',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Mailpit App - Information Disclosure (ported from nuclei template http/misconfiguration/mailpit-app-info-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"messages":', '"messages_count":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'apache-pinot-config',
+     'name': 'Apache Pinot - Exposure',
+     'severity': 'medium',
+     'path': '/appconfigs',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Apache Pinot - Exposure (ported from nuclei template http/exposures/configs/apache-pinot-config.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"systemConfig"', '"pinotConfig"', '"jvmConfig"'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'apollo-adminservice-unauth',
+     'name': 'Apollo Admin Service - Unauthenticated Access',
+     'severity': 'medium',
+     'path': '/apps',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Apollo Admin Service - Unauthenticated Access (ported from nuclei template http/misconfiguration/apollo-adminservice-unauth.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['appId', 'orgName', 'ownerName', 'dataChangeCreatedBy'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'azure-instrumentation-key-exposure',
+     'name': 'Azure Instrumentation Key - Exposure',
+     'severity': 'medium',
+     'path': '/appsettings.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Azure Instrumentation Key - Exposure (ported from nuclei template '
+                    'http/exposures/tokens/azure/azure-instrumentation-key-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['InstrumentationKey', 'instrumentationKey', 'APPINSIGHTS_INSTRUMENTATIONKEY', '<InstrumentationKey>'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'regex',
+                   'part': 'body',
+                   'regex': ['instrumentationKey:"([0-9a-z-]+)"',
+                             '<InstrumentationKey>(.*)</InstrumentationKey>',
+                             'APPINSIGHTS_INSTRUMENTATIONKEY=([a-z0-9-]+)',
+                             'InstrumentationKey": "([0-9a-z-]+)"'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'appspec-yml-disclosure',
+     'name': 'Appspec YML/YAML - Detect',
+     'severity': 'medium',
+     'path': '/appspec.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Appspec YML/YAML - Detect (ported from nuclei template http/exposures/configs/appspec-yml-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['version:', 'os:', 'files:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'jfrog-artifactory-build-exposure',
+     'name': 'JFrog Artifactory Build - Exposure',
+     'severity': 'medium',
+     'path': '/artifactory/api/build',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'JFrog Artifactory Build - Exposure (ported from nuclei template http/exposures/configs/jfrog-artifactory-build-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"builds"', '"uri"', '"lastStarted"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json', 'application/vnd.org.jfrog'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'service-account-credentials',
+     'name': 'Service Account Credentials File Disclosure',
+     'severity': 'medium',
+     'path': '/assets/other/service-account-credentials.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Service Account Credentials File Disclosure (ported from nuclei template http/exposures/files/service-account-credentials.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"private_key_id":', '"private_key":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'behat-config',
+     'name': 'Behat Configuration File - Detect',
+     'severity': 'medium',
+     'path': '/behat.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Behat Configuration File - Detect (ported from nuclei template http/exposures/configs/behat-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['default:', 'paths:', 'suites:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'bitrix-log-file-disclosure',
+     'name': 'Bitrix Site Manager - Log File Disclosure',
+     'severity': 'medium',
+     'path': '/bitrix/modules/updater.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Bitrix Site Manager - Log File Disclosure (ported from nuclei template http/exposures/logs/bitrix-log-file-disclosure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['LICENSE_KEY', 'CUpdateClient', 'UPD_SUCCESS', 'UPD_ERROR', 'SUPD_VER', 'bitm_'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'cacti-log-exposure',
+     'name': 'Cacti Log - Exposure',
+     'severity': 'medium',
+     'path': '/cacti/log/cacti.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Cacti Log - Exposure (ported from nuclei template http/exposures/logs/cacti-log-exposure.yaml)',
+     'matchers': [{'type': 'regex',
+                   'part': 'body',
+                   'regex': ['(?i)SYSTEM STATS: Time:', '(?i)POLLER: Poller\\[', '(?i)Cacti\\[[0-9]+\\]', '(?i)CMDPHP:'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['SYSTEM STATS', 'Method:', 'Processes:', 'Threads:', 'Hosts:'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'oracle-cgi-printenv',
+     'name': 'Oracle CGI printenv - Information Disclosure',
+     'severity': 'medium',
+     'path': '/cgi-bin/printenv',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Oracle CGI printenv - Information Disclosure (ported from nuclei template http/exposures/configs/oracle-cgi-printenv.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['DOCUMENT_ROOT="'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'cgi-printenv',
+     'name': 'Test CGI Script - Detect',
+     'severity': 'medium',
+     'path': '/cgi-bin/printenv.pl',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Test CGI Script - Detect (ported from nuclei template http/exposures/configs/cgi-printenv.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['MYSQL_HOME', 'OPENSSL_CONF', 'REMOTE_ADDR', 'SERVER_ADMIN', 'Environment Variables:'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'cloud-config',
+     'name': 'Cloud Config File Exposure',
+     'severity': 'medium',
+     'path': '/cloud-config.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Cloud Config File Exposure (ported from nuclei template http/exposures/files/cloud-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['ssh_authorized_keys', '#cloud-config'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'cobbler-exposed-directory',
+     'name': 'Exposed Cobbler Directories',
+     'severity': 'medium',
+     'path': '/cobbler/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Exposed Cobbler Directories (ported from nuclei template http/misconfiguration/cobbler-exposed-directory.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['Index of /cobbler', 'Index of /cblr'], 'condition': 'or', 'case_sensitive': True}],
+    },
+    {
+     'id': 'apache-hive-config',
+     'name': 'Apache Hive Configuration - Exposure',
+     'severity': 'medium',
+     'path': '/conf',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Apache Hive Configuration - Exposure (ported from nuclei template http/exposures/configs/apache-hive-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['hive.conf.', '<configuration>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'configuration-listing',
+     'name': 'Sensitive Configuration Files Listing - Detect',
+     'severity': 'medium',
+     'path': '/config/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Sensitive Configuration Files Listing - Detect (ported from nuclei template http/exposures/configs/configuration-listing.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Index of /config', 'Parent Directory'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'rails-secret-token-disclosure',
+     'name': 'Ruby on Rails Secret Token Disclosure',
+     'severity': 'medium',
+     'path': '/config/initializers/secret_token.rb',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Ruby on Rails Secret Token Disclosure (ported from nuclei template http/exposures/files/rails-secret-token-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['secret_key_base =', 'config.secret_token ='], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'pghero-dashboard-exposure',
+     'name': 'PgHero Dashboard Exposure Panel - Detect',
+     'severity': 'medium',
+     'path': '/connections',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'PgHero Dashboard Exposure Panel - Detect (ported from nuclei template http/misconfiguration/pghero-dashboard-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>PgHero / Connections</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aem-dump-contentnode',
+     'name': 'AEM Dump Content Node Properties',
+     'severity': 'medium',
+     'path': '/content.infinity.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'AEM Dump Content Node Properties (ported from nuclei template http/misconfiguration/aem/aem-dump-contentnode.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"rep:privileges":['], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'gcloud-credentials',
+     'name': 'Google Cloud Credentials',
+     'severity': 'medium',
+     'path': '/credentials.db',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Google Cloud Credentials (ported from nuclei template http/exposures/files/gcloud-credentials.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['SQLite', 'client_id'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/octet-stream'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'credentials-json',
+     'name': 'Credentials File Disclosure',
+     'severity': 'medium',
+     'path': '/credentials.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Credentials File Disclosure (ported from nuclei template http/exposures/files/credentials-json.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"client_secret":', '"client_id":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'unauth-fastvue-dashboard',
+     'name': 'Fastvue Dashboard Panel - Unauthenticated Detect',
+     'severity': 'medium',
+     'path': '/dashboard.aspx',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Fastvue Dashboard Panel - Unauthenticated Detect (ported from nuclei template http/misconfiguration/unauth-fastvue-dashboard.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Fastvue Sophos Reporter</title>', '<title>Fastvue Reporter for SonicWall</title>'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['Dashboard'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'lightstreamer-dashboard-exposure',
+     'name': 'Lightstreamer Dashboard Exposure',
+     'severity': 'medium',
+     'path': '/dashboard/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Lightstreamer Dashboard Exposure (ported from nuclei template http/misconfiguration/lightstreamer-dashboard-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Lightstreamer Monitoring Dashboard', 'performance'], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'db-xml-file',
+     'name': 'db.xml File - Detect',
+     'severity': 'medium',
+     'path': '/db.xml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'db.xml File - Detect (ported from nuclei template http/exposures/files/db-xml-file.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<ServerName>', '<DBPASS>', '<DBtype>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'jboss-seam-debug-page',
+     'name': 'Jboss Seam Debug Page Enabled',
+     'severity': 'medium',
+     'path': '/debug.seam',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Jboss Seam Debug Page Enabled (ported from nuclei template http/exposures/logs/jboss-seam-debug-page.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['SeamDebugPage', 'org.jboss.seam'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'netalertx-dashboard',
+     'name': 'NetAlert X Admin Dashboard - Exposed',
+     'severity': 'medium',
+     'path': '/devices.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'NetAlert X Admin Dashboard - Exposed (ported from nuclei template http/misconfiguration/netalertx-dashboard.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>NetAlertX', 'Sign out</a>', 'My Devices'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'mfp-unauth-exposure',
+     'name': 'Multi-function Printer - Unauthorized Access',
+     'severity': 'medium',
+     'path': '/eSCL/ScannerCapabilities',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Multi-function Printer - Unauthorized Access (ported from nuclei template http/misconfiguration/mfp-unauth-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['xmlns:pwg=', '<scan:ScannerCapabilities'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/xml', 'text/xml'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'apache-kyuubi-config',
+     'name': 'Apache Kyuubi - Configuration Exposure',
+     'severity': 'medium',
+     'path': '/engine-ui/0.0.0.0:4040/environment/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Apache Kyuubi - Configuration Exposure (ported from nuclei template http/exposures/configs/apache-kyuubi-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Environment</title>', 'kyuubi'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'environment-rb',
+     'name': 'Environment Ruby File Disclosure',
+     'severity': 'medium',
+     'path': '/environment.rb',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Environment Ruby File Disclosure (ported from nuclei template http/exposures/files/environment-rb.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['# Load the Rails application.'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aem-acs-common',
+     'name': 'Adobe AEM ACS Common Exposure',
+     'severity': 'medium',
+     'path': '/etc/acs-commons/jcr-compare.html',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'Adobe AEM ACS Common Exposure (ported from nuclei template http/misconfiguration/aem/aem-acs-common.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Version Compare | ACS AEM Commons</title>',
+                             '<title>Oak Index Manager | ACS AEM Commons</title>',
+                             '<title>JCR Compare | ACS AEM Commons</title>',
+                             '<title>Workflow Remover | ACS AEM Commons</title>'],
+                   'condition': 'or',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'forgejo-repo-exposure',
+     'name': 'Forgejo Repositories - Exposure',
+     'severity': 'medium',
+     'path': '/explore/repos',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Forgejo Repositories - Exposure (ported from nuclei template http/misconfiguration/forgejo-repo-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Powered by Forgejo', 'Explore</a>', 'Repositories'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'teampass-ldap',
+     'name': 'Teampass LDAP Debug Config - Detect',
+     'severity': 'medium',
+     'path': '/files/ldap.debug.txt',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Teampass LDAP Debug Config - Detect (ported from nuclei template http/exposures/logs/teampass-ldap.yaml)',
+     'matchers': [{'type': 'word', 'part': 'header', 'words': ['base_dn', 'search_base', 'bind_dn', 'bind_passwd'], 'condition': 'and'},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-gateway',
+     'name': 'Detect Spring Gateway Actuator',
+     'severity': 'medium',
+     'path': '/gateway/routes',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Spring Gateway Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-gateway.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['predicate', 'route_id'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'google-api-private-key',
+     'name': 'Google Api Private Key',
+     'severity': 'medium',
+     'path': '/google-api-private-key.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Google Api Private Key (ported from nuclei template http/exposures/files/google-api-private-key.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['private_key_id', 'private_key'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'cacti-guest-access-enabled',
+     'name': 'Cacti - Guest User Access Enabled',
+     'severity': 'medium',
+     'path': '/graph_view.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Cacti - Guest User Access Enabled (ported from nuclei template http/misconfiguration/cacti-guest-access-enabled.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Tree Mode', 'List Mode', 'Preview Mode'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['Login to Cacti', 'Please enter your Cacti'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'haproxy-status',
+     'name': 'HAProxy Statistics Page - Detect',
+     'severity': 'medium',
+     'path': '/haproxy-status',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'HAProxy Statistics Page - Detect (ported from nuclei template http/misconfiguration/haproxy-status.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Statistics Report for HAProxy'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'hazelcast-management-exposure',
+     'name': 'Hazelcast Management Center - Configuration Exposure',
+     'severity': 'medium',
+     'path': '/hazelcast/rest/cluster',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Hazelcast Management Center - Configuration Exposure (ported from nuclei template '
+                    'http/misconfiguration/hazelcast-management-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['memberVersion', 'members'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'azure-functions-hostjson-exposure',
+     'name': 'Azure Functions host.json Configuration Exposure',
+     'severity': 'medium',
+     'path': '/host.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Azure Functions host.json Configuration Exposure (ported from nuclei template '
+                    'http/exposures/configs/azure-functions-hostjson-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"version"'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['"extensionBundle"',
+                             '"functionTimeout"',
+                             '"logging"',
+                             '"extensions"',
+                             '"healthMonitor"',
+                             '"singleton"',
+                             '"concurrency"',
+                             '"Microsoft.Azure.Functions.ExtensionBundle"'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'kyan-credential-exposure',
+     'name': 'Kyan Credential - Exposure',
+     'severity': 'medium',
+     'path': '/hosts',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Kyan Credential - Exposure (ported from nuclei template http/exposures/configs/kyan-credential-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['UserName=', 'Password='], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'hp-laserjet-config',
+     'name': 'HP LaserJet Configuration Exposure',
+     'severity': 'medium',
+     'path': '/hp/device/this.LCDispatcher?nav=hp.Config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'HP LaserJet Configuration Exposure (ported from nuclei template http/exposures/configs/hp-laserjet-config.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Configuration Page', 'Device Configuration', 'set_config_deviceinfo'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'oracle-ebs-sqllog-exposure',
+     'name': 'Oracle EBS SQL Log - Exposure',
+     'severity': 'medium',
+     'path': '/html/bin/sqlnet.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Oracle EBS SQL Log - Exposure (ported from nuclei template http/exposures/logs/oracle-ebs-sqllog-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['DESCRIPTION=', 'USER='], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aws-s3-explorer',
+     'name': 'Amazon Web Services S3 Explorer - Detect',
+     'severity': 'medium',
+     'path': '/index.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Amazon Web Services S3 Explorer - Detect (ported from nuclei template http/misconfiguration/aws/aws-s3-explorer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>AWS S3 Explorer</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'info-cgi-env-leak',
+     'name': 'info.cgi  Environment Variable - Disclosure',
+     'severity': 'medium',
+     'path': '/info.cgi',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'info.cgi  Environment Variable - Disclosure (ported from nuclei template http/misconfiguration/info-cgi-env-leak.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['SERVER_SOFTWARE',
+                             'SERVER_NAME',
+                             'GATEWAY_INTERFACE',
+                             'SERVER_PROTOCOL',
+                             'REQUEST_METHOD',
+                             'QUERY_STRING',
+                             'REMOTE_ADDR',
+                             'HTTP_USER_AGENT'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['PATH=', '/bin:', '/usr/bin:', 'LD_LIBRARY_PATH', 'MYSQL_HOME', 'OPENSSL_CONF', 'DOCUMENT_ROOT', 'SCRIPT_FILENAME'],
+                   'condition': 'or',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'redmine-issues-exposure',
+     'name': 'Redmine Issues - Exposure',
+     'severity': 'medium',
+     'path': '/issues.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Redmine Issues - Exposure (ported from nuclei template http/exposures/files/redmine-issues-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"issues":', '"total_count":', '"project":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'kubernetes-kustomization-disclosure',
+     'name': 'Kubernetes Kustomize Configuration - Detect',
+     'severity': 'medium',
+     'path': '/kustomization.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Kubernetes Kustomize Configuration - Detect (ported from nuclei template '
+                    'http/exposures/configs/kubernetes-kustomization-disclosure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['apiVersion:', 'resources:', 'namespace:', 'commonLabels:', 'Kustomization'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'dsl', 'dsl': ["contains(lower(header), 'application/yaml')"], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'joomla-file-listing',
+     'name': 'Joomla! Database File List',
+     'severity': 'medium',
+     'path': '/libraries/joomla/database/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Joomla! Database File List (ported from nuclei template http/exposures/files/joomla-file-listing.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Index of /libraries/joomla/database', 'Parent Directory'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aem-offloading-browser',
+     'name': 'Adobe AEM Offloading Browser',
+     'severity': 'medium',
+     'path': '/libs/granite/offloading/content/view.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Adobe AEM Offloading Browser (ported from nuclei template http/misconfiguration/aem/aem-offloading-browser.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Offloading Browser', '>CLUSTER</th>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'aem-security-users',
+     'name': 'Adobe AEM Security Users Exposure',
+     'severity': 'medium',
+     'path': '/libs/granite/security/content/useradmin.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Adobe AEM Security Users Exposure (ported from nuclei template http/misconfiguration/aem/aem-security-users.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['AEM Security | Users', 'trackingelement="create user"'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sound4-directory-listing',
+     'name': 'SOUND4 Impact/Pulse/First/Eco <=2.x - Information Disclosure',
+     'severity': 'medium',
+     'path': '/log/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'SOUND4 Impact/Pulse/First/Eco <=2.x - Information Disclosure (ported from nuclei template '
+                    'http/misconfiguration/sound4-directory-listing.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Index of /log</title>', 'Parent Directory'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'zen-cart-log-exposure',
+     'name': 'Zen Cart Log File Exposure',
+     'severity': 'medium',
+     'path': '/logs/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Zen Cart Log File Exposure (ported from nuclei template http/exposures/logs/zen-cart-log-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Index of', 'myDEBUG'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'grafana-loki-api-exposure',
+     'name': 'Grafana Loki - Unauthenticated API Access',
+     'severity': 'medium',
+     'path': '/loki/api/v1/labels',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Grafana Loki - Unauthenticated API Access (ported from nuclei template http/exposures/apis/grafana-loki-api-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"status":"success"'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'prometheus-metrics-detect',
+     'name': 'Prometheus Metrics - Detect',
+     'severity': 'medium',
+     'path': '/metrics',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Prometheus Metrics - Detect (ported from nuclei template http/exposures/configs/prometheus-metrics.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['cpu_seconds_total', 'http_request_duration_seconds', 'process_virtual_memory_bytes', 'process_start_time_seconds'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['lvm_', 'kube', 'namedprocess', 'mysqld', 'collectd_', 'libvirt_', 'mongodb', 'blackbox_', 'haproxy_', 'rabbitmq_'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'putty-private-key-disclosure',
+     'name': 'Putty Private Key Disclosure',
+     'severity': 'medium',
+     'path': '/my.ppk',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Putty Private Key Disclosure (ported from nuclei template http/exposures/files/putty-private-key-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['PuTTY-User-Key-File', 'Encryption:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'opcache-status-exposure',
+     'name': 'OPcache Status Page - Detect',
+     'severity': 'medium',
+     'path': '/opcache-status/',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'OPcache Status Page - Detect (ported from nuclei template http/exposures/configs/opcache-status-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<th>opcache_enabled</th>', '<th>opcache_hit_rate</th>'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'opennms-dashboard-exposure',
+     'name': 'OpenNMS Dashboard - Exposure Detection',
+     'severity': 'medium',
+     'path': '/opennms/index.jsp',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'OpenNMS Dashboard - Exposure Detection (ported from nuclei template http/misconfiguration/opennms-dashboard-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['OpenNMS Web Console', 'OpenNMS'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['Status', 'Dashboard', 'Home', 'Maps'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'redpanda-console',
+     'name': 'Redpanda Console - Exposure',
+     'severity': 'medium',
+     'path': '/overview',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Redpanda Console - Exposure (ported from nuclei template http/misconfiguration/redpanda-console.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Redpanda Console'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'phinx-config',
+     'name': 'Phinx Configuration Exposure',
+     'severity': 'medium',
+     'path': '/phinx.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Phinx Configuration Exposure (ported from nuclei template http/exposures/configs/phinx-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['paths:', 'environments:', 'development:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'plesk-stat',
+     'name': 'Webalizer Log Analyzer Configuration - Detect',
+     'severity': 'medium',
+     'path': '/plesk-stat/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Webalizer Log Analyzer Configuration - Detect (ported from nuclei template http/exposures/configs/plesk-stat.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['Index of /plesk-stat', 'Parent Directory'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['anon_ftpstat', 'ftpstat', 'webstat-ssl', 'webstat'],
+                   'condition': 'or',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'exposed-alps-spring',
+     'name': 'Exposed Spring Data REST Application-Level Profile Semantics (ALPS)',
+     'severity': 'medium',
+     'path': '/profile',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Exposed Spring Data REST Application-Level Profile Semantics (ALPS) (ported from nuclei template '
+                    'http/exposures/files/exposed-alps-spring.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['_links', '/alps/', 'profile'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/hal+json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'firebase-config-exposure',
+     'name': 'Firebase Configuration File - Detect',
+     'severity': 'medium',
+     'path': '/public/config.js',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Firebase Configuration File - Detect (ported from nuclei template http/exposures/configs/firebase-config-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['apiKey:', 'authDomain:', 'databaseURL:', 'storageBucket:'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'laravel-pulse-unauth',
+     'name': 'Laravel Pulse - Unauthenticated Dashboard Access',
+     'severity': 'medium',
+     'path': '/pulse',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Pulse - Unauthenticated Dashboard Access (ported from nuclei template http/misconfiguration/laravel-pulse-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Laravel Pulse', 'livewire'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'apache-polaris-metrics-exposure',
+     'name': 'Apache Polaris - Information Disclosure',
+     'severity': 'medium',
+     'path': '/q/metrics',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Apache Polaris - Information Disclosure (ported from nuclei template http/exposures/configs/apache-polaris-metrics-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['application="Polaris"', 'org.apache.polaris'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'redis-config',
+     'name': 'Redis Configuration File - Detect',
+     'severity': 'medium',
+     'path': '/redis.conf',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Redis Configuration File - Detect (ported from nuclei template http/exposures/configs/redis-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['bind', 'protected-mode', 'port '], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/octet-stream'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'coolify-register-account',
+     'name': 'Coolify Register User Account - Enabled',
+     'severity': 'medium',
+     'path': '/register',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Coolify Register User Account - Enabled (ported from nuclei template http/misconfiguration/coolify-register-account.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Password again', 'Coolify'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'prisma-schema-exposure',
+     'name': 'Exposed Prisma Database Schema - Exposure',
+     'severity': 'medium',
+     'path': '/schema.prisma',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Exposed Prisma Database Schema - Exposure (ported from nuclei template http/exposures/configs/prisma-schema-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['generator', 'datasource ', 'provider =', 'model '],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'secret-token-rb',
+     'name': 'Secret Token Ruby - File Disclosure',
+     'severity': 'medium',
+     'path': '/secret_token.rb',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Secret Token Ruby - File Disclosure (ported from nuclei template http/exposures/files/secret-token-rb.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['::Application.config.secret'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'prometheus-promtail',
+     'name': 'Prometheus Promtail - Exposure',
+     'severity': 'medium',
+     'path': '/service-discovery',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Prometheus Promtail - Exposure (ported from nuclei template http/misconfiguration/prometheus-promtail.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['>Promtail</a>', 'https://github.com/grafana/loki'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'teslamate-unauth-access',
+     'name': 'TeslaMate - Unauthenticated Access',
+     'severity': 'medium',
+     'path': '/settings',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'TeslaMate - Unauthenticated Access (ported from nuclei template http/misconfiguration/teslamate-unauth-access.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Settings · TeslaMate', 'URLs</h2>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'generic-php-files',
+     'name': 'Generic PHP Backup Information Disclosure',
+     'severity': 'medium',
+     'path': '/settings.php.bak',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Generic PHP Backup Information Disclosure (ported from nuclei template http/exposures/backups/generic-php-files.yaml)',
+     'matchers': [{'type': 'regex', 'part': 'body', 'regex': ['<\\?php\\b[\\s\\S]*?\\?>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['DB_NAME', 'DB'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'untangle-admin-setup',
+     'name': 'Untangle Exposed Admin Signup',
+     'severity': 'medium',
+     'path': '/setup/setup.do',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Untangle Exposed Admin Signup (ported from nuclei template http/misconfiguration/untangle-admin-setup.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Setup Wizard</title>', 'java.untangle.com'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'jenkins-openuser-register',
+     'name': 'Jenkins Open User registration',
+     'severity': 'medium',
+     'path': '/signup',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Jenkins Open User registration (ported from nuclei template http/misconfiguration/jenkins/jenkins-openuser-register.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Create an account! [Jenkins]', 'Register [Jenkins]', 'Register - Jenkins'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'slurm-hpc-dashboard',
+     'name': 'Slurm HPC Dashboard - Detect',
+     'severity': 'medium',
+     'path': '/slurm/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Slurm HPC Dashboard - Detect (ported from nuclei template http/misconfiguration/slurm-hpc-dashboard.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Slurm HPC Dashboard</title>', 'content="Slurm HPC dashboard'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sensitive-storage-data-expose',
+     'name': 'Sensitive Storage Data - Detect',
+     'severity': 'medium',
+     'path': '/storage/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Sensitive Storage Data - Detect (ported from nuclei template http/exposures/files/sensitive-storage-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Index of', 'oauth-private.key', 'oauth-private.key'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'craftcms-log-disclosure',
+     'name': 'Craft CMS - Log File Disclosure',
+     'severity': 'medium',
+     'path': '/storage/logs/web.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Craft CMS - Log File Disclosure (ported from nuclei template http/exposures/logs/craftcms-log-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['craft_cms', 'UrlManager', 'schemaVersion'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'opencart-error-log',
+     'name': 'OpenCart Error Log Disclosure',
+     'severity': 'medium',
+     'path': '/system/storage/logs/error.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'OpenCart Error Log Disclosure (ported from nuclei template http/exposures/logs/opencart-error-log.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['PHP Notice',
+                             'PHP Warning',
+                             'PHP Error',
+                             'PHP Fatal error',
+                             'opencart',
+                             'catalog/controller',
+                             'catalog/model',
+                             'system/library',
+                             'Undefined index',
+                             'MySQL',
+                             'mysqli'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'regex',
+                   'part': 'body',
+                   'regex': ['\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}', '\\[error\\]|\\[warning\\]|\\[notice\\]'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'tcpconfig',
+     'name': 'Rockwell Automation TCP/IP Configuration Information - Detect',
+     'severity': 'medium',
+     'path': '/tcpconfig.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Rockwell Automation TCP/IP Configuration Information - Detect (ported from nuclei template http/misconfiguration/tcpconfig.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['TCP/IP Configuration'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'laravel-telescope',
+     'name': 'Laravel Telescope Disclosure',
+     'severity': 'medium',
+     'path': '/telescope/requests',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'Laravel Telescope Disclosure (ported from nuclei template http/exposures/logs/laravel-telescope.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Telescope</title>', 'Requests', 'Commands', 'Schedule'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'perfsonar-toolkit',
+     'name': 'perfSONAR Toolkit - Exposure',
+     'severity': 'medium',
+     'path': '/toolkit/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'perfSONAR Toolkit - Exposure (ported from nuclei template http/misconfiguration/perfsonar-toolkit.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>perfSONAR Toolkit</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'transmission-dashboard',
+     'name': 'Transmission Dashboard - Detect',
+     'severity': 'medium',
+     'path': '/transmission/web/',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'Transmission Dashboard - Detect (ported from nuclei template http/misconfiguration/transmission-dashboard.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['The Transmission Project', 'Transmission Web Interface'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['Transmission'], 'condition': 'or'}],
+    },
+    {
+     'id': 'exposed-nomad',
+     'name': 'Nomad - Exposed Jobs',
+     'severity': 'medium',
+     'path': '/ui/jobs',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Nomad - Exposed Jobs (ported from nuclei template http/misconfiguration/nomad-jobs.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Nomad', 'nomad-ui'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'php-user-ini-disclosure',
+     'name': 'Php User.ini Disclosure',
+     'severity': 'medium',
+     'path': '/user.ini',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Php User.ini Disclosure (ported from nuclei template http/exposures/files/php-user-ini-disclosure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['assert', 'highlight', 'opcache', 'mssql', 'oci8', 'agent'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'docker-registry',
+     'name': 'Docker Registry Listing',
+     'severity': 'medium',
+     'path': '/v2/_catalog',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Docker Registry Listing (ported from nuclei template http/misconfiguration/docker-registry.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"repositories":'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'}],
+    },
+    {
+     'id': 'imprivata-installer',
+     'name': 'Imprivata Appliance Installation Exposure',
+     'severity': 'medium',
+     'path': '/wizard/base.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Imprivata Appliance Installation Exposure (ported from nuclei template http/misconfiguration/installer/imprivata-installer.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>Appliance Setup Wizard', 'Imprivata'], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'nextgen-gallery-pro-error-log',
+     'name': 'WordPress NextGEN Gallery Pro - Error Log Disclosure',
+     'severity': 'medium',
+     'path': '/wp-content/debug.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'WordPress NextGEN Gallery Pro - Error Log Disclosure (ported from nuclei template '
+                    'http/misconfiguration/wordpress/nextgen-gallery-pro-error-log.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['nextgen'], 'condition': 'and'},
+                  {'type': 'regex', 'part': 'body', 'regex': ['\\[\\d{2}-[a-zA-Z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2} [A-Z]{3}\\] PHP']}],
+    },
+    {
+     'id': 'wordfence-config-disclosure',
+     'name': 'WordPress Wordfence - Configuration File Disclosure',
+     'severity': 'medium',
+     'path': '/wp-content/wflogs/config.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'WordPress Wordfence - Configuration File Disclosure (ported from nuclei template '
+                    'http/misconfiguration/wordpress/wordfence-config-disclosure.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'body', 'words': ['authKey"', '{s'], 'condition': 'and'}],
+    },
+    {
+     'id': 'wordfence-rules-disclosure',
+     'name': 'WordPress Wordfence - Rules File Disclosure',
+     'severity': 'medium',
+     'path': '/wp-content/wflogs/rules.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'WordPress Wordfence - Rules File Disclosure (ported from nuclei template '
+                    'http/misconfiguration/wordpress/wordfence-rules-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['wfWAFrule', '$this'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'hp-ilo-serial-key-disclosure',
+     'name': 'HP iLO Serial Key - Detect',
+     'severity': 'medium',
+     'path': '/xmldata?item=CpqKey',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'HP iLO Serial Key - Detect (ported from nuclei template http/exposures/configs/hp-ilo-serial-key-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['LTYPE', 'LNAME', 'KEY'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'xprober-service',
+     'name': 'X Prober Server - Information Disclosure',
+     'severity': 'medium',
+     'path': '/xprober.php',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'X Prober Server - Information Disclosure (ported from nuclei template http/exposures/configs/xprober-service.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"appName":"X Prober"', '<title>X Prober'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'zabbix-dashboards-access',
+     'name': 'zabbix-dashboards-access',
+     'severity': 'medium',
+     'path': '/zabbix/zabbix.php?action=dashboard.list',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'zabbix-dashboards-access (ported from nuclei template http/misconfiguration/zabbix-dashboards-access.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Create dashboard', 'Zabbix SIA'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'editor-exposure',
+     'name': 'Editor Configuration File - Detect',
+     'severity': 'low',
+     'path': '/.editorconfig',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Editor Configuration File - Detect (ported from nuclei template http/exposures/configs/editor-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['= true', 'indent_style'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json', 'text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'firebase-detect',
+     'name': 'firebase detect',
+     'severity': 'low',
+     'path': '/.settings/rules.json?auth=FIREBASE_SECRET',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'firebase detect (ported from nuclei template http/technologies/google/firebase-detect.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Could not parse auth token'], 'condition': 'or', 'case_sensitive': True}],
+    },
+    {
+     'id': 'wordpress-wp-env-exposure',
+     'name': 'WordPress Configuration wp-env - Exposure',
+     'severity': 'low',
+     'path': '/.wp-env.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'WordPress Configuration wp-env - Exposure (ported from nuclei template http/exposures/configs/wordpress-wp-env-exposure.yaml)',
+     'matchers': [{'type': 'dsl', 'dsl': ['status_code == 200', 'len(body) > 10', "contains(content_type, 'application/json')"], 'condition': 'and'},
+                  {'type': 'word', 'part': 'body', 'words': ['"phpVersion"', '"plugins"', '"themes"'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'exposed-bitkeeper',
+     'name': 'BitKeeper Configuration - Detect',
+     'severity': 'low',
+     'path': '/BitKeeper/etc/config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'BitKeeper Configuration - Detect (ported from nuclei template http/exposures/configs/exposed-bitkeeper.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['BitKeeper configuration', 'logging', 'email', 'description'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': '3cx-config',
+     'name': '3CX Config - File Disclosure',
+     'severity': 'low',
+     'path': '/SetupConfig.xml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': '3CX Config - File Disclosure (ported from nuclei template http/exposures/configs/3cx-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['3CX', '<SetupConfig'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/xml'], 'condition': 'or'}],
+    },
+    {
+     'id': 'elasticsearch-detect',
+     'name': 'ElasticSearch Information Disclosure',
+     'severity': 'low',
+     'path': '/_cluster/health?pretty',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ElasticSearch Information Disclosure (ported from nuclei template http/misconfiguration/elasticsearch.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"took":', '"number" :', '"number_of_nodes"'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json', 'application/vnd.api+json', 'text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'ms-front-page-misconfig',
+     'name': 'Microsoft FrontPage Configuration - Exposure',
+     'severity': 'low',
+     'path': '/_vti_inf.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Microsoft FrontPage Configuration - Exposure (ported from nuclei template '
+                    'http/misconfiguration/microsoft/ms-front-page-misconfig.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['vti_extenderversion:', 'FPVersion=', 'PasswordDir:', 'Catalog for database:'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'airflow-debug',
+     'name': 'Airflow Debug Trace',
+     'severity': 'low',
+     'path': '/admin/airflow/login',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Airflow Debug Trace (ported from nuclei template http/misconfiguration/airflow/airflow-debug.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<h1> Ooops. </h1>', 'Traceback (most recent call last)'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [500]}],
+    },
+    {
+     'id': 'keycloak-admin-console-config',
+     'name': 'Keycloak Admin Console Configuration Disclosure',
+     'severity': 'low',
+     'path': '/admin/master/console/config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Keycloak Admin Console Configuration Disclosure (ported from nuclei template '
+                    'http/exposures/configs/keycloak-admin-console-config.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"realm":', '"resource":', '"auth-server-url":'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sonarqube-public-projects',
+     'name': 'Sonarqube with public projects',
+     'severity': 'low',
+     'path': '/api/components/suggestions?recentlyBrowsed=',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Sonarqube with public projects (ported from nuclei template http/misconfiguration/sonarqube-public-projects.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['"results":', '"items":', '"more":'], 'condition': 'and', 'case_sensitive': True}],
+    },
+    {
+     'id': 'librechat-config-exposure',
+     'name': 'librechat - Config Exposure',
+     'severity': 'low',
+     'path': '/api/config',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'librechat - Config Exposure (ported from nuclei template http/exposures/configs/librechat-config-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['LibreChat', 'serverDomain', 'registrationEnabled', 'passwordResetEnabled'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'jfrog-artifactory-exposure',
+     'name': 'JFrog Artifactory Artifacts Exposure',
+     'severity': 'low',
+     'path': '/artifactory/api/repositories',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'JFrog Artifactory Artifacts Exposure (ported from nuclei template http/misconfiguration/jfrog-artifactory-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"key" :', '"type" :', '"url" :', '"packageType" :'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/vnd.org.jfrog.artifactory'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-autoconfig',
+     'name': 'Detect Springboot autoconfig Actuator',
+     'severity': 'low',
+     'path': '/autoconfig',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Springboot autoconfig Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-autoconfig.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['positiveMatches', 'AuditAutoConfiguration#auditListener', 'EndpointAutoConfiguration#beansEndpoint'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-beans',
+     'name': 'Detect Springboot Beans Actuator',
+     'severity': 'low',
+     'path': '/beans',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Springboot Beans Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-beans.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"type"', '"beans"', '"dependencies"', '"scope"'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'],
+                   'condition': 'or'}],
+    },
+    {
+     'id': 'springboot-caches',
+     'name': 'Springboot Actuator Caches',
+     'severity': 'low',
+     'path': '/caches',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Springboot Actuator Caches (ported from nuclei template http/misconfiguration/springboot/springboot-caches.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['cacheManagers'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'codeception-config',
+     'name': 'Codeception YAML Configuration File - Detect',
+     'severity': 'low',
+     'path': '/codeception.yml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Codeception YAML Configuration File - Detect (ported from nuclei template http/exposures/configs/codeception-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['paths:', 'settings:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-conditions',
+     'name': 'Detect Springboot Conditions Actuator',
+     'severity': 'low',
+     'path': '/conditions',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Springboot Conditions Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-conditions.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"positiveMatches":{', '"unconditionalClasses":['],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-configprops',
+     'name': 'Detect Springboot Configprops Actuator',
+     'severity': 'low',
+     'path': '/configprops',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Springboot Configprops Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-configprops.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['org.springframework.boot.actuate', 'beans', 'context'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'],
+                   'condition': 'or'}],
+    },
+    {
+     'id': 'joomla-config-dist-file',
+     'name': 'Joomla! Configuration File - Detect',
+     'severity': 'low',
+     'path': '/configuration.php-dist',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Joomla! Configuration File - Detect (ported from nuclei template http/exposures/configs/joomla-config-dist-file.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Joomla', 'JConfig', '@package'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'yii-debugger',
+     'name': 'View Yii Debugger Information',
+     'severity': 'low',
+     'path': '/debug/default/view.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'View Yii Debugger Information (ported from nuclei template http/exposures/configs/yii-debugger.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<title>Yii Debugger</title>', 'Status', 'Route', 'Log', 'Time', 'Memory', 'DB'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'go-pprof-debug',
+     'name': 'Go pprof Debug Page',
+     'severity': 'low',
+     'path': '/debug/pprof/heap?debug=1',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Go pprof Debug Page (ported from nuclei template http/exposures/logs/go-pprof-debug.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['heap profile:', 'Alloc'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'debug-vars',
+     'name': 'Golang Expvar - Detect',
+     'severity': 'low',
+     'path': '/debug/vars',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Golang Expvar - Detect (ported from nuclei template http/exposures/configs/debug-vars.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"memstats":', '"cmdline":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'domcfg-page',
+     'name': 'Lotus Domino Configuration Page',
+     'severity': 'low',
+     'path': '/domcfg.nsf',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Lotus Domino Configuration Page (ported from nuclei template http/exposures/files/domcfg-page.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Web Server Configuration', 'Mapping', 'Mappings'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-dump',
+     'name': 'Detect Springboot Dump Actuator',
+     'severity': 'low',
+     'path': '/dump',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Springboot Dump Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-dump.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['threadName', 'threadId', 'waitedTime', 'lockName', 'stackTrace', 'methodName'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-env',
+     'name': 'Springboot Env Actuator - Detect',
+     'severity': 'low',
+     'path': '/env',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Springboot Env Actuator - Detect (ported from nuclei template http/misconfiguration/springboot/springboot-env.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['applicationConfig', 'activeProfiles'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['server.port', 'local.server.port'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json',
+                             'application/vnd.spring-boot.actuator.v3+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'javascript-env',
+     'name': 'JavaScript Environment Configuration - Detect',
+     'severity': 'low',
+     'path': '/env.js',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'JavaScript Environment Configuration - Detect (ported from nuclei template http/exposures/files/javascript-env.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ["contains(lower(content_type), 'application/javascript')"], 'condition': 'or'},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['module.exports',
+                             'const audience',
+                             'const domain',
+                             'NODE_ENV',
+                             'LOG_LEVEL',
+                             'TOKEN',
+                             'KEY',
+                             'PASSWORD',
+                             'VERSION',
+                             'window.__ENV ='],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['Bootstrap', 'jQuery', 'CSS TRANSITION SUPPORT', 'is_ad_blocked'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True}],
+    },
+    {
+     'id': 'tomcat-cookie-exposed',
+     'name': 'Tomcat Cookie Exposed',
+     'severity': 'low',
+     'path': '/examples/servlets/servlet/CookieExample',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Tomcat Cookie Exposed (ported from nuclei template http/misconfiguration/tomcat-cookie-exposed.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Cookies Example', 'Your browser is sending the following cookies:'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-features',
+     'name': 'Detects Springboot Features Actuator',
+     'severity': 'low',
+     'path': '/features',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detects Springboot Features Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-features.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"enabled":[', '"disabled":['], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'firebase-debug-log',
+     'name': 'Firebase Debug Log File Exposure',
+     'severity': 'low',
+     'path': '/firebase-debug.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Firebase Debug Log File Exposure (ported from nuclei template http/exposures/logs/firebase-debug-log.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['[debug]', 'firebase', 'googleapis.com'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-flyway',
+     'name': 'Springboot Flyway API',
+     'severity': 'low',
+     'path': '/flyway',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Springboot Flyway API (ported from nuclei template http/misconfiguration/springboot/springboot-flyway.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['flywayBeans'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-httpexchanges',
+     'name': 'Detects Springboot HTTP Exchanges Actuator',
+     'severity': 'low',
+     'path': '/httpexchanges',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detects Springboot HTTP Exchanges Actuator (ported from nuclei template '
+                    'http/misconfiguration/springboot/springboot-httpexchanges.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"exchanges"', '"request"', '"response"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v3+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-httptrace',
+     'name': 'Detect Springboot httptrace',
+     'severity': 'low',
+     'path': '/httptrace',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Springboot httptrace (ported from nuclei template http/misconfiguration/springboot/springboot-httptrace.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"traces"', '"timestamp"', '"principal"', '"session"'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json', 'application/vnd.spring-boot.actuator', 'application/vnd.spring-boot.actuator.v1+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'openstack-config',
+     'name': 'Openstack - Infomation Disclosure',
+     'severity': 'low',
+     'path': '/info',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Openstack - Infomation Disclosure (ported from nuclei template http/misconfiguration/openstack-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['{"formpost"', '"bulk_'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-integrationgraph',
+     'name': 'Springboot Actuator integrationgraph',
+     'severity': 'low',
+     'path': '/integrationgraph',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Springboot Actuator integrationgraph (ported from nuclei template '
+                    'http/misconfiguration/springboot/springboot-integrationgraph.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['provider', 'integrationPatternType'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json',
+                             'application/vnd.spring-boot.actuator.v3+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-jolokia',
+     'name': 'Detects Springboot Jolokia Actuator',
+     'severity': 'low',
+     'path': '/jolokia',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detects Springboot Jolokia Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-jolokia.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"config":{', '"agentId":"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json',
+                             'application/vnd.spring-boot.actuator.v3+json',
+                             'text/plain'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-liquidbase',
+     'name': 'Springboot Liquidbase API',
+     'severity': 'low',
+     'path': '/liquibase',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Springboot Liquidbase API (ported from nuclei template http/misconfiguration/springboot/springboot-liquidbase.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['liquibase', '"FILENAME":"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-logfile',
+     'name': 'Detects Springboot Logfile Actuator',
+     'severity': 'low',
+     'path': '/logfile',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detects Springboot Logfile Actuator (ported from nuclei template http/misconfiguration/springboot/springboot-logfile.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['springframework.web.HttpRequestMethodNotSupportedException', 'INFO'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-loggers',
+     'name': 'Springboot Loggers - Exposure',
+     'severity': 'low',
+     'path': '/loggers',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Springboot Loggers - Exposure (ported from nuclei template http/misconfiguration/springboot/springboot-loggers.yaml)',
+     'matchers': [{'type': 'dsl',
+                   'dsl': ['status_code == 200',
+                           'contains(body, "\\"loggers\\"")',
+                           'contains_any(lower(content_type), "application/json", "application/vnd.spring-boot")'],
+                   'condition': 'and'},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['"levels"', '"configuredLevel"', '"effectiveLevel"'],
+                   'condition': 'or',
+                   'case_sensitive': True}],
+    },
+    {
+     'id': 'vscode-mcp-json',
+     'name': 'Visual Studio Code MCP Configuration ("mcp.json") Exposure',
+     'severity': 'low',
+     'path': '/mcp.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Visual Studio Code MCP Configuration ("mcp.json") Exposure (ported from nuclei template http/exposures/files/vscode-mcp-json.yaml)',
+     'matchers': [{'type': 'regex', 'part': 'body', 'regex': ['"(?:mcpServers|servers)"\\s*:\\s*\\{'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'regex',
+                   'part': 'body',
+                   'regex': ['"(?:command|args)"\\s*:', '"type"\\s*:\\s*"(?:stdio|http|sse)"'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'umbraco-miniprofiler-exposure',
+     'name': 'Umbraco Mini Profiler - Exposure',
+     'severity': 'low',
+     'path': '/mini-profiler-resources/results',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Umbraco Mini Profiler - Exposure (ported from nuclei template http/misconfiguration/umbraco-miniprofiler-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['StartupProfiler', 'var profiler =', '"DurationMilliseconds"'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'npm-debug-log',
+     'name': 'NPM Debug Log Disclosure',
+     'severity': 'low',
+     'path': '/npm-debug.log',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'NPM Debug Log Disclosure (ported from nuclei template http/exposures/logs/npm-debug-log.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['verbose cli', 'verbose stack'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'oauth-credentials-json',
+     'name': 'Oauth Credentials Json',
+     'severity': 'low',
+     'path': '/oauth-credentials.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Oauth Credentials Json (ported from nuclei template http/exposures/files/oauth-credentials-json.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"client_id":', '"client_secret":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'platformio-ini',
+     'name': 'Platformio Config File Disclosure',
+     'severity': 'low',
+     'path': '/platformio.ini',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Platformio Config File Disclosure (ported from nuclei template http/exposures/configs/platformio-ini.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['[platformio]', 'platform =', 'board ='], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'prometheus-log',
+     'name': 'Exposed Prometheus',
+     'severity': 'low',
+     'path': '/prometheus',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Exposed Prometheus (ported from nuclei template http/misconfiguration/prometheus/prometheus-log.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['gateway_request_total', 'logback_events_total'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'protractor-config',
+     'name': 'Protractor Configuration Exposure',
+     'severity': 'low',
+     'path': '/protractor.conf.js',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Protractor Configuration Exposure (ported from nuclei template http/exposures/configs/protractor-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['exports.config', 'capabilities:'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/javascript'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'psalm-config',
+     'name': 'Psalm Configuration Exposure - Detect',
+     'severity': 'low',
+     'path': '/psalm.xml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Psalm Configuration Exposure - Detect (ported from nuclei template http/exposures/configs/psalm-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<psalm', '<projectFiles', 'xmlns:xsi'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/xml'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'imageresizer-debug-exposure',
+     'name': 'ImageResizer Debug - Information Exposure',
+     'severity': 'low',
+     'path': '/resizer.debug.ashx',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'ImageResizer Debug - Information Exposure (ported from nuclei template http/misconfiguration/imageresizer-debug-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['ImageResizer.', 'Diagnostics', 'Configuration:', 'Registered plugins:'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-sbom',
+     'name': 'Spring Boot Actuator SBOM - Exposure',
+     'severity': 'low',
+     'path': '/sbom',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Spring Boot Actuator SBOM - Exposure (ported from nuclei template http/misconfiguration/springboot/springboot-sbom.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json',
+                             'application/vnd.spring-boot.actuator.v3+json',
+                             'application/vnd.cyclonedx+json',
+                             'application/spdx+json',
+                             'application/vnd.syft+json'],
+                   'condition': 'or'},
+                  {'type': 'dsl',
+                   'dsl': ['contains_all(body, "\\"ids\\"", "\\"application\\"")  or  contains_all(body, "\\"bomFormat\\"", "\\"specVersion\\"")  or  '
+                           'contains_all(body, "\\"spdxVersion\\"", "\\"SPDXID\\"")  or  contains_all(body, "\\"artifacts\\"", "\\"source\\"")'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'python-setup-config',
+     'name': 'Python Setup Configuration - Exposure',
+     'severity': 'low',
+     'path': '/setup.py',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Python Setup Configuration - Exposure (ported from nuclei template http/exposures/configs/python-setup-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['import os', 'find_packages', 'setup('], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/octet-stream', 'text/x-python'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'sitecore-debug-page',
+     'name': 'SiteCore Debug Page',
+     'severity': 'low',
+     'path': "/sitecore/'",
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'SiteCore Debug Page (ported from nuclei template http/misconfiguration/sitecore-debug-page.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['extranet\\Anonymous'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [404]}],
+    },
+    {
+     'id': 'drupal-directory-listing',
+     'name': 'Drupal Directory Listing',
+     'severity': 'low',
+     'path': '/sites/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Drupal Directory Listing (ported from nuclei template http/misconfiguration/drupal-directory-listing.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['Index of /', 'Last modified', 'Parent Directory'], 'condition': 'and'}],
+    },
+    {
+     'id': 'springboot-startup',
+     'name': 'Springboot Actuator startup',
+     'severity': 'low',
+     'path': '/startup',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Springboot Actuator startup (ported from nuclei template http/misconfiguration/springboot/springboot-startup.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['springBootVersion', 'startTime'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v1+json',
+                             'application/vnd.spring-boot.actuator.v2+json',
+                             'application/vnd.spring-boot.actuator.v3+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'springboot-threaddump',
+     'name': 'Detect Springboot Thread Dump page',
+     'severity': 'low',
+     'path': '/threaddump',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Detect Springboot Thread Dump page (ported from nuclei template http/misconfiguration/springboot/springboot-threaddump.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"threads":', '"threadName":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'header',
+                   'words': ['application/json',
+                             'application/vnd.spring-boot.actuator',
+                             'application/vnd.spring-boot.actuator.v2+json',
+                             'application/vnd.spring-boot.actuator.v1+json'],
+                   'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'token-json',
+     'name': 'Token Json File Disclosure',
+     'severity': 'low',
+     'path': '/token.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Token Json File Disclosure (ported from nuclei template http/exposures/files/token-json.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"access_token":', '"token_type":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
+    },
+    {
+     'id': 'ruijie-phpinfo',
+     'name': 'Ruijie Phpinfo Configuration - Detect',
+     'severity': 'low',
+     'path': '/tool/view/phpinfo.view.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Ruijie Phpinfo Configuration - Detect (ported from nuclei template http/exposures/configs/ruijie-phpinfo.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['PHP Version', 'PHP Extension'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     # ── Unauthenticated / anonymous access, nuclei templates added 2025-2026 ──
     # Generated by mine_unauth.py and passed through validate_rules.py decoys.
     # WordPress readme.txt version probes excluded on purpose (noise, not access).
     {
-        "id": 'CVE-2026-18072', "name": 'Advanced Responsive Video Embedder 10.8.7/10.8.8 - Hardcoded Backdoor Authentica',
-        "severity": 'critical', "path": '/?_wplogin=35fe7057ffed92ff7bc5a0b90f302a77fb5843ad6c972294d68da0b0553b3900',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-09-10',
-        "description": 'Advanced Responsive Video Embedder 10.8.7/10.8.8 - Hardcoded Backdoor Authentication Bypass (ported from nuclei template http/cves/2026/CVE-2026-18072.yaml)',
-        "matchers": [{'type': 'status', 'status': [200, 302]}, {'type': 'word', 'part': 'all', 'words': ['/wp-admin/'], 'condition': 'or'}],
+     'id': 'CVE-2026-18072',
+     'name': 'Advanced Responsive Video Embedder 10.8.7/10.8.8 - Hardcoded Backdoor Authentica',
+     'severity': 'critical',
+     'path': '/?_wplogin=35fe7057ffed92ff7bc5a0b90f302a77fb5843ad6c972294d68da0b0553b3900',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-09-10',
+     'description': 'Advanced Responsive Video Embedder 10.8.7/10.8.8 - Hardcoded Backdoor Authentication Bypass (ported from nuclei template '
+                    'http/cves/2026/CVE-2026-18072.yaml)',
+     'matchers': [{'type': 'word', 'part': 'header', 'words': ['/wp-admin/'], 'condition': 'or'},
+                  {'type': 'regex', 'part': 'header', 'regex': ['(?i)set-cookie:\\s*wordpress_logged_in_[a-f0-9]{32}='], 'condition': 'or'},
+                  {'type': 'status', 'status': [302]}],
     },
     {
-        "id": 'CVE-2026-21445', "name": 'Langflow - Broken Access Control',
-        "severity": 'critical', "path": '/api/v1/monitor/messages',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-03-25',
-        "description": 'Langflow - Broken Access Control (ported from nuclei template http/cves/2026/CVE-2026-21445.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"text":', '"timestamp":'], 'condition': 'or'}],
+     'id': 'CVE-2026-21445',
+     'name': 'Langflow - Broken Access Control',
+     'severity': 'critical',
+     'path': '/api/v1/monitor/messages',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-03-25',
+     'description': 'Langflow - Broken Access Control (ported from nuclei template http/cves/2026/CVE-2026-21445.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"text":', '"timestamp":', '"sender_name":', '"flow_id":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2026-59774', "name": 'Gitea 1.22.1-1.27.0 - Unauthenticated Arbitrary File Read',
-        "severity": 'critical', "path": '/api/v1/repos/search?limit=1',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-08-10',
-        "description": 'Gitea 1.22.1-1.27.0 - Unauthenticated Arbitrary File Read (ported from nuclei template http/cves/2026/CVE-2026-59774.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['chroma language-bash'], 'condition': 'or'}],
+     'id': 'CVE-2024-40711',
+     'name': 'Veeam Backup & Replication - Unauthenticated',
+     'severity': 'critical',
+     'path': '/api/v1/serverinfo',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2025-09-24',
+     'description': 'Veeam Backup & Replication - Unauthenticated (ported from nuclei template http/cves/2024/CVE-2024-40711.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"databaseVendor":', '"databaseContentVersion":'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'content_type', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2024-40711', "name": 'Veeam Backup & Replication - Unauthenticated',
-        "severity": 'critical', "path": '/api/v1/serverinfo',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2025-09-24',
-        "description": 'Veeam Backup & Replication - Unauthenticated (ported from nuclei template http/cves/2024/CVE-2024-40711.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"databaseVendor":', '"databaseContentVersion":'], 'condition': 'or'}],
+     'id': 'CVE-2026-42281',
+     'name': 'MagicMirror <= 2.35.0 - Server-Side Request Forgery',
+     'severity': 'critical',
+     'path': '/cors?url=http://127.0.0.1:8080/version',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-05-11',
+     'description': 'MagicMirror <= 2.35.0 - Server-Side Request Forgery (ported from nuclei template http/cves/2026/CVE-2026-42281.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'regex', 'part': 'body', 'regex': ['\\A(?:[01]\\.\\d+\\.\\d+|2\\.(?:\\d|[12]\\d|3[0-5])\\.\\d+)\\s*\\Z']}],
     },
     {
-        "id": 'CVE-2026-42281', "name": 'MagicMirror <= 2.35.0 - Server-Side Request Forgery',
-        "severity": 'critical', "path": '/cors?url=http://127.0.0.1:8080/version',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-05-11',
-        "description": 'MagicMirror <= 2.35.0 - Server-Side Request Forgery (ported from nuclei template http/cves/2026/CVE-2026-42281.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['MagicMirror'], 'condition': 'or'}],
+     'id': 'CVE-2026-67208',
+     'name': 'H2 database console exposed',
+     'severity': 'medium',
+     'path': '/h2-console/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-08-08',
+     'description': 'The H2 database console login page is reachable. With the default settings it can run SQL and Java code.',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['<title>H2 Console</title>', 'login.jsp?jsessionid='], 'condition': 'and'}],
     },
     {
-        "id": 'CVE-2025-49001', "name": 'DataEase < 2.10.10 - JWT Authentication Bypass',
-        "severity": 'critical', "path": '/de2api/user/info',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-05-18',
-        "description": 'DataEase < 2.10.10 - JWT Authentication Bypass (ported from nuclei template http/cves/2025/CVE-2025-49001.yaml)',
-        "matchers": [{'type': 'status', 'status': [200, 400]}, {'type': 'word', 'part': 'all', 'words': ['de-gateway-flag', 'hmacsha256', 'getWriter() has already been called'], 'condition': 'or'}],
+     'id': 'CVE-2025-55523',
+     'name': 'Agent-Zero 0.8.0 - 0.9.4 - Arbitrary File Download',
+     'severity': 'high',
+     'path': '/download_work_dir_file?path=/etc/passwd',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2025-11-19',
+     'description': 'Agent-Zero 0.8.0 - 0.9.4 - Arbitrary File Download (ported from nuclei template http/cves/2025/CVE-2025-55523.yaml)',
+     'matchers': [{'type': 'regex', 'part': 'body', 'regex': ['root:.*:0:0:'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['filename=passwd'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2026-67208', "name": 'Juggle <= 1.6.0 - Unauthenticated Exposed H2 Database Console',
-        "severity": 'critical', "path": '/h2-console/',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-08-08',
-        "description": 'Juggle <= 1.6.0 - Unauthenticated Exposed H2 Database Console (ported from nuclei template http/cves/2026/CVE-2026-67208.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>H2 Console</title>', 'login.jsp?jsessionid='], 'condition': 'or'}],
+     'id': 'http-etcd-unauthenticated-raft',
+     'name': 'etcd RAFT Unauthenticated API',
+     'severity': 'high',
+     'path': '/members',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-09-16',
+     'description': 'etcd RAFT Unauthenticated API (ported from nuclei template http/misconfiguration/etcd-unauthenticated-raft.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['peerURLs', 'clientURLs'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2023-49230', "name": 'Peplink Balance Two before 8.4.0 - Unauthenticated Config Upload',
-        "severity": 'high', "path": '/cgi-bin/MANGA/index.cgi',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2025-07-08',
-        "description": 'Peplink Balance Two before 8.4.0 - Unauthenticated Config Upload (ported from nuclei template http/cves/2023/CVE-2023-49230.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Peplink', '"status": "save_success"'], 'condition': 'or'}],
+     'id': 'CVE-2026-4020',
+     'name': 'Gravity SMTP WordPress Plugin - Sensitive Information Exposure',
+     'severity': 'high',
+     'path': '/wp-json/gravitysmtp/v1/tests/mock-data?page=gravitysmtp-settings',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-03-31',
+     'description': 'Gravity SMTP WordPress Plugin - Sensitive Information Exposure (ported from nuclei template http/cves/2026/CVE-2026-4020.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['gravitysmtp_admin_config', 'system_report_clipboard', 'feature_flags'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2025-55523', "name": 'Agent-Zero 0.8.0 - 0.9.4 - Arbitrary File Download',
-        "severity": 'high', "path": '/download_work_dir_file?path=/etc/passwd',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2025-11-19',
-        "description": 'Agent-Zero 0.8.0 - 0.9.4 - Arbitrary File Download (ported from nuclei template http/cves/2025/CVE-2025-55523.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['filename=passwd'], 'condition': 'or'}],
+     'id': 'CVE-2026-27796',
+     'name': 'Homarr < 1.54.0 - Information Disclosure',
+     'severity': 'medium',
+     'path': '/api/trpc/integration.all',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-08-08',
+     'description': 'Homarr < 1.54.0 - Information Disclosure (ported from nuclei template http/cves/2026/CVE-2026-27796.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['"result":{"data":{"json":', '"kind":"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['UNAUTHORIZED'], 'condition': 'or', 'case_sensitive': True, 'negative': True}],
     },
     {
-        "id": 'http-etcd-unauthenticated-raft', "name": 'etcd RAFT Unauthenticated API',
-        "severity": 'high', "path": '/members',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-09-16',
-        "description": 'etcd RAFT Unauthenticated API (ported from nuclei template http/misconfiguration/etcd-unauthenticated-raft.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['peerURLs', 'clientURLs'], 'condition': 'or'}],
+     'id': 'CVE-2026-6826',
+     'name': 'Concrete CMS <9.5.1 - Unauthenticated File Usage Disclosure',
+     'severity': 'medium',
+     'path': '/ccm/system/dialogs/file/usage/1',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-08-09',
+     'description': 'Concrete CMS <9.5.1 - Unauthenticated File Usage Disclosure (ported from nuclei template http/cves/2026/CVE-2026-6826.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['ccm-ui', 'Page ID', 'Handle', 'Location'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2026-4020', "name": 'Gravity SMTP WordPress Plugin - Sensitive Information Exposure',
-        "severity": 'high', "path": '/wp-json/gravitysmtp/v1/tests/mock-data?page=gravitysmtp-settings',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-03-31',
-        "description": 'Gravity SMTP WordPress Plugin - Sensitive Information Exposure (ported from nuclei template http/cves/2026/CVE-2026-4020.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['gravitysmtp_admin_config', 'system_report_clipboard', 'feature_flags'], 'condition': 'or'}],
+     'id': 'CVE-2024-30570',
+     'name': 'Netgear R6850 - Information Disclosure',
+     'severity': 'medium',
+     'path': '/debuginfo.htm',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2025-03-26',
+     'description': 'Netgear R6850 - Information Disclosure (ported from nuclei template http/cves/2024/CVE-2024-30570.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<br>WAN connection type'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2025-1232', "name": 'Site Reviews < 7.2.5 - Unauthenticated Stored XSS',
-        "severity": 'high', "path": '/wp-json/wp/v2/pages?per_page=100',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-02-09',
-        "description": 'Site Reviews < 7.2.5 - Unauthenticated Stored XSS (ported from nuclei template http/cves/2025/CVE-2025-1232.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"success":true', 'javascript:alert(document.domain)'], 'condition': 'or'}],
+     'id': 'CVE-2026-29066',
+     'name': '/etc/passwd readable through the web server (path traversal)',
+     'severity': 'high',
+     'path': '/etc/passwd',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-04-07',
+     'description': 'GET /etc/passwd returns the system account list.',
+     'matchers': [{'type': 'status', 'status': [200]}, {'type': 'regex', 'part': 'body', 'regex': ['(?m)^root:[^:\\n]*:0:0:']}],
     },
     {
-        "id": 'CVE-2026-27796', "name": 'Homarr < 1.54.0 - Information Disclosure',
-        "severity": 'medium', "path": '/api/trpc/integration.all',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-08-08',
-        "description": 'Homarr < 1.54.0 - Information Disclosure (ported from nuclei template http/cves/2026/CVE-2026-27796.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"result":{"data":{"json":', '"kind":"', 'UNAUTHORIZED'], 'condition': 'or'}],
+     'id': 'CVE-2026-8236',
+     'name': 'Concrete CMS <9.5.1 - Unauthenticated File-Usage Internal Metadata Disclosure',
+     'severity': 'medium',
+     'path': '/index.php/ccm/system/dialogs/file/usage/1',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-08-15',
+     'description': 'Concrete CMS <9.5.1 - Unauthenticated File-Usage Internal Metadata Disclosure (ported from nuclei template '
+                    'http/cves/2026/CVE-2026-8236.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<td>Page ID</td>', 'class="ccm-ui"', '<td>Handle</td>'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2026-6826', "name": 'Concrete CMS <9.5.1 - Unauthenticated File Usage Disclosure',
-        "severity": 'medium', "path": '/ccm/system/dialogs/file/usage/1',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-08-09',
-        "description": 'Concrete CMS <9.5.1 - Unauthenticated File Usage Disclosure (ported from nuclei template http/cves/2026/CVE-2026-6826.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['ccm-ui', 'Page ID', 'Handle', 'Location'], 'condition': 'or'}],
+     'id': 'CVE-2024-54764',
+     'name': 'ipTIME A2004 - Unauthorized Access',
+     'severity': 'medium',
+     'path': '/login/hostinfo2.cgi',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2025-03-11',
+     'description': 'ipTIME A2004 - Unauthorized Access (ported from nuclei template http/cves/2024/CVE-2024-54764.yaml)',
+     'matchers': [{'type': 'word', 'part': 'all', 'words': ['product_name=', 'system_type='], 'condition': 'and'},
+                  {'type': 'word', 'part': 'content_type', 'words': ['text/plain'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2024-30570', "name": 'Netgear R6850 - Information Disclosure',
-        "severity": 'medium', "path": '/debuginfo.htm',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2025-03-26',
-        "description": 'Netgear R6850 - Information Disclosure (ported from nuclei template http/cves/2024/CVE-2024-30570.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<br>WAN connection type'], 'condition': 'or'}],
+     'id': 'CVE-2025-58226',
+     'name': 'WordPress 3D FlipBook Plugin <= 1.16.17 - Sensitive Information Exposure',
+     'severity': 'medium',
+     'path': '/wp-admin/admin-ajax.php?action=fb3d_send_posts',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-04-23',
+     'description': 'WordPress 3D FlipBook Plugin <= 1.16.17 - Sensitive Information Exposure (ported from nuclei template '
+                    'http/cves/2025/CVE-2025-58226.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['"code":', '"posts":', '"title":', '"post_type":"3d-flip-book"'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2026-29066', "name": 'TinaCMS - Path Traversal',
-        "severity": 'medium', "path": '/etc/passwd',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-04-07',
-        "description": 'TinaCMS - Path Traversal (ported from nuclei template http/cves/2026/CVE-2026-29066.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['tina-tailwind', 'root:x:0:0'], 'condition': 'or'}],
+     'id': 'CVE-2024-13126',
+     'name': 'WordPress Download Manager < 3.3.07 - Unauthenticated Data Exposure',
+     'severity': 'medium',
+     'path': '/wp-content/uploads/download-manager-files/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2025-04-05',
+     'description': 'WordPress Download Manager < 3.3.07 - Unauthenticated Data Exposure (ported from nuclei template '
+                    'http/cves/2024/CVE-2024-13126.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Index of /wp-content/uploads/download-', 'Last modified'], 'condition': 'and'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2026-8236', "name": 'Concrete CMS <9.5.1 - Unauthenticated File-Usage Internal Metadata Disclosure',
-        "severity": 'medium', "path": '/index.php/ccm/system/dialogs/file/usage/1',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-08-15',
-        "description": 'Concrete CMS <9.5.1 - Unauthenticated File-Usage Internal Metadata Disclosure (ported from nuclei template http/cves/2026/CVE-2026-8236.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<td>Page ID</td>', 'class="ccm-ui"', '<td>Handle</td>'], 'condition': 'or'}],
+     'id': 'CVE-2026-13153',
+     'name': 'Essential Blocks < 6.4.0 - Information Disclosure',
+     'severity': 'medium',
+     'path': '/wp-json/essential-blocks/v1/products?per_page=20',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-09-11',
+     'description': 'Essential Blocks < 6.4.0 - Information Disclosure (ported from nuclei template http/cves/2026/CVE-2026-13153.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"sold_count":', '"title"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2024-54764', "name": 'ipTIME A2004 - Unauthorized Access',
-        "severity": 'medium', "path": '/login/hostinfo2.cgi',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2025-03-11',
-        "description": 'ipTIME A2004 - Unauthorized Access (ported from nuclei template http/cves/2024/CVE-2024-54764.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['product_name=', 'system_type='], 'condition': 'or'}],
+     'id': 'CVE-2026-0717',
+     'name': 'LottieFiles for Gutenberg <= 3.0.0 - Unauthenticated Settings Disclosure',
+     'severity': 'medium',
+     'path': '/wp-json/lottiefiles/v1/settings/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2026-08-15',
+     'description': 'LottieFiles for Gutenberg <= 3.0.0 - Unauthenticated Settings Disclosure (ported from nuclei template '
+                    'http/cves/2026/CVE-2026-0717.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['is_block_logged_in'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'CVE-2025-58226', "name": 'WordPress 3D FlipBook Plugin <= 1.16.17 - Sensitive Information Exposure',
-        "severity": 'medium', "path": '/wp-admin/admin-ajax.php?action=fb3d_send_posts',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-04-23',
-        "description": 'WordPress 3D FlipBook Plugin <= 1.16.17 - Sensitive Information Exposure (ported from nuclei template http/cves/2025/CVE-2025-58226.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"code":', '"posts":', '"title":', '"post_type":"3d-flip-book"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'CVE-2024-13126', "name": 'WordPress Download Manager < 3.3.07 - Unauthenticated Data Exposure',
-        "severity": 'medium', "path": '/wp-content/uploads/download-manager-files/',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2025-04-05',
-        "description": 'WordPress Download Manager < 3.3.07 - Unauthenticated Data Exposure (ported from nuclei template http/cves/2024/CVE-2024-13126.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of /wp-content/uploads/download-', 'Last modified'], 'condition': 'or'}],
-    },
-    {
-        "id": 'CVE-2026-13153', "name": 'Essential Blocks < 6.4.0 - Information Disclosure',
-        "severity": 'medium', "path": '/wp-json/essential-blocks/v1/products?per_page=20',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-09-11',
-        "description": 'Essential Blocks < 6.4.0 - Information Disclosure (ported from nuclei template http/cves/2026/CVE-2026-13153.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"sold_count":', '"title"'], 'condition': 'or'}],
-    },
-    {
-        "id": 'CVE-2026-0717', "name": 'LottieFiles for Gutenberg <= 3.0.0 - Unauthenticated Settings Disclosure',
-        "severity": 'medium', "path": '/wp-json/lottiefiles/v1/settings/',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2026-08-15',
-        "description": 'LottieFiles for Gutenberg <= 3.0.0 - Unauthenticated Settings Disclosure (ported from nuclei template http/cves/2026/CVE-2026-0717.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['is_block_logged_in'], 'condition': 'or'}],
-    },
-    {
-        "id": 'CVE-2024-45591', "name": 'XWiki Platform - Unauthorized Document History Access',
-        "severity": 'medium', "path": '/xwiki/rest/wikis/xwiki/spaces/Main/pages/WebHome/history',
-        "matchers_condition": "and", "origin": "nuclei-unauth",
-        "added": '2025-02-11',
-        "description": 'XWiki Platform - Unauthorized Document History Access (ported from nuclei template http/cves/2024/CVE-2024-45591.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['historySummary', 'pageId', 'comment'], 'condition': 'or'}],
+     'id': 'CVE-2024-45591',
+     'name': 'XWiki Platform - Unauthorized Document History Access',
+     'severity': 'medium',
+     'path': '/xwiki/rest/wikis/xwiki/spaces/Main/pages/WebHome/history',
+     'matchers_condition': 'and',
+     'origin': 'nuclei-unauth',
+     'added': '2025-02-11',
+     'description': 'XWiki Platform - Unauthorized Document History Access (ported from nuclei template http/cves/2024/CVE-2024-45591.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['version', 'historySummary', 'pageId', 'comment'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
 
     # ══ Web shell / backdoor presence + unauthenticated exposure batch ══
@@ -5617,102 +8436,211 @@ VULN_RULES_EXTENDED = [
         "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'body', 'words': ['antproxy', 'antsword', 'AntSword'], 'condition': 'or'}],
     },
     {
-        "id": 'commax-credentials-disclosure', "name": 'COMMAX Smart Home Ruvie CCTV Bridge DVR - RTSP Credentials Disclosure',
-        "severity": 'critical', "path": '/overview.asp',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'COMMAX Smart Home Ruvie CCTV Bridge DVR - RTSP Credentials Disclosure (ported from nuclei template http/vulnerabilities/other/commax-credentials-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['DVR Lists', 'rtsp://', 'login_check.js', 'MAX USER :'], 'condition': 'and'}],
+     'id': 'commax-credentials-disclosure',
+     'name': 'COMMAX Smart Home Ruvie CCTV Bridge DVR - RTSP Credentials Disclosure',
+     'severity': 'critical',
+     'path': '/overview.asp',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'COMMAX Smart Home Ruvie CCTV Bridge DVR - RTSP Credentials Disclosure (ported from nuclei template '
+                    'http/vulnerabilities/other/commax-credentials-disclosure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['DVR Lists', 'rtsp://', 'login_check.js', 'MAX USER :'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
     },
     {
-        "id": 'wp-woocommerce-email-verification', "name": 'Email Verification for WooCommerce < 1.8.2 - Loose Comparison to Authentication ',
-        "severity": 'critical', "path": '/my-account/?alg_wc_ev_verify_email=eyJpZCI6MSwiY29kZSI6MH0=',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Email Verification for WooCommerce < 1.8.2 - Loose Comparison to Authentication Bypass (ported from nuclei template http/vulnerabilities/wordpress/wp-woocommerce-email-verification.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Your account has been activated!', 'From your account dashboard you can view your'], 'condition': 'and'}],
+     'id': 'wp-woocommerce-email-verification',
+     'name': 'Email Verification for WooCommerce < 1.8.2 - Loose Comparison to Authentication ',
+     'severity': 'critical',
+     'path': '/my-account/?alg_wc_ev_verify_email=eyJpZCI6MSwiY29kZSI6MH0=',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Email Verification for WooCommerce < 1.8.2 - Loose Comparison to Authentication Bypass (ported from nuclei template '
+                    'http/vulnerabilities/wordpress/wp-woocommerce-email-verification.yaml)',
+     'matchers': [{'type': 'regex', 'part': 'header', 'regex': ['wordpress_logged_in_[a-z0-9]{32}'], 'condition': 'or'},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['Your account has been activated!', 'From your account dashboard you can view your'],
+                   'condition': 'and',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'dot-credentials-exposure', "name": 'Dot Credentials - Exposure',
-        "severity": 'high', "path": '/.credentials',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Dot Credentials - Exposure (ported from nuclei template http/exposures/files/dot-credentials-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['client_id', 'client_secret', 'access_token', 'refresh_token', 'aws_access_key_id'], 'condition': 'or'}, {'type': 'word', 'part': 'all', 'words': ['<body', '<!DOCTYPE', '<script', '<?php'], 'condition': 'or'}, {'type': 'dsl', 'dsl': ['not_html']}],
+     'id': 'dot-credentials-exposure',
+     'name': 'Dot Credentials - Exposure',
+     'severity': 'high',
+     'path': '/.credentials',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Dot Credentials - Exposure (ported from nuclei template http/exposures/files/dot-credentials-exposure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['client_id', 'client_secret', 'access_token', 'refresh_token', 'password', 'aws_access_key_id'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['<html', '<body', '<!DOCTYPE', '<script', '<?php'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ['not_html']}],
     },
     {
-        "id": 'easyimage-downphp-lfi', "name": 'EasyImage down.php - Arbitrary File Read',
-        "severity": 'high', "path": '/application/down.php?dw=config/config.php',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'EasyImage down.php - Arbitrary File Read (ported from nuclei template http/vulnerabilities/other/easyimage-downphp-lfi.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['EasyImage'], 'condition': 'and'}],
+     'id': 'easyimage-downphp-lfi',
+     'name': 'EasyImage down.php - Arbitrary File Read',
+     'severity': 'high',
+     'path': '/application/down.php?dw=config/config.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'EasyImage down.php - Arbitrary File Read (ported from nuclei template http/vulnerabilities/other/easyimage-downphp-lfi.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ["'user'=>", "'password'=>", 'EasyImage'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'laravel-passport-keys-exposed', "name": 'Laravel Passport - OAuth2 Keys Exposed',
-        "severity": 'high', "path": '/storage/oauth-private.key',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Laravel Passport - OAuth2 Keys Exposed (ported from nuclei template http/misconfiguration/laravel-passport-keys-exposed.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['-----BEGIN RSA PRIVATE KEY-----', '-----BEGIN PUBLIC KEY-----'], 'condition': 'or'}, {'type': 'word', 'part': 'all', 'words': ['<!DOCTYPE'], 'condition': 'or'}, {'type': 'dsl', 'dsl': ['not_html']}],
+     'id': 'laravel-passport-keys-exposed',
+     'name': 'Laravel Passport - OAuth2 Keys Exposed',
+     'severity': 'high',
+     'path': '/storage/oauth-private.key',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Laravel Passport - OAuth2 Keys Exposed (ported from nuclei template http/misconfiguration/laravel-passport-keys-exposed.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['-----BEGIN RSA PRIVATE KEY-----', '-----BEGIN PUBLIC KEY-----'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['<html', '<!DOCTYPE'], 'condition': 'or', 'case_sensitive': True, 'negative': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ['not_html']}],
     },
     {
-        "id": 'lucee-unset-credentials', "name": 'Lucee - Unset Credentials',
-        "severity": 'high', "path": '/lucee/admin/web.cfm',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Lucee - Unset Credentials (ported from nuclei template http/vulnerabilities/other/lucee-unset-credentials.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Lucee', 'box">New Password</div>'], 'condition': 'and'}],
+     'id': 'lucee-unset-credentials',
+     'name': 'Lucee - Unset Credentials',
+     'severity': 'high',
+     'path': '/lucee/admin/web.cfm',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Lucee - Unset Credentials (ported from nuclei template http/vulnerabilities/other/lucee-unset-credentials.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Lucee', 'box">New Password</div>'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'msmtp-config', "name": 'Msmtp - Config Exposure',
-        "severity": 'high', "path": '/.msmtprc',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Msmtp - Config Exposure (ported from nuclei template http/exposures/configs/msmtp-config.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['account', 'host', 'from', 'auth'], 'condition': 'and'}, {'type': 'word', 'part': 'all', 'words': ['octet-stream'], 'condition': 'or'}, {'type': 'dsl', 'dsl': ['not_html']}],
+     'id': 'msmtp-config',
+     'name': 'Msmtp - Config Exposure',
+     'severity': 'high',
+     'path': '/.msmtprc',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Msmtp - Config Exposure (ported from nuclei template http/exposures/configs/msmtp-config.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['account', 'host', 'from', 'auth', 'tls'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/plain', 'octet-stream'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ['not_html']}],
     },
     {
-        "id": 'qihang-media-disclosure', "name": 'QiHang Media Web Digital Signage 3.0.9 - Cleartext Credentials Disclosure',
-        "severity": 'high', "path": '/xml/User/User.xml',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'QiHang Media Web Digital Signage 3.0.9 - Cleartext Credentials Disclosure (ported from nuclei template http/vulnerabilities/other/qihang-media-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<?xml version', 'account='], 'condition': 'and'}],
+     'id': 'qihang-media-disclosure',
+     'name': 'QiHang Media Web Digital Signage 3.0.9 - Cleartext Credentials Disclosure',
+     'severity': 'high',
+     'path': '/xml/User/User.xml',
+     'matchers_condition': 'or',
+     'origin': 'nuclei',
+     'description': 'QiHang Media Web Digital Signage 3.0.9 - Cleartext Credentials Disclosure (ported from nuclei template '
+                    'http/vulnerabilities/other/qihang-media-disclosure.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['<?xml version', '<Users>', 'account=', 'password='],
+                   'condition': 'and',
+                   'case_sensitive': True}],
     },
     {
-        "id": 'rubygems-credentials-exposure', "name": 'Ruby Gem::ConfigFile Credential - Exposure',
-        "severity": 'high', "path": '/.gem/credentials',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Ruby Gem::ConfigFile Credential - Exposure (ported from nuclei template http/exposures/files/rubygems-credentials-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': [':rubygems_api_key:'], 'condition': 'or'}, {'type': 'word', 'part': 'all', 'words': ['<body', '<!DOCTYPE', '<script', '<?php'], 'condition': 'or'}],
+     'id': 'rubygems-credentials-exposure',
+     'name': 'Ruby Gem::ConfigFile Credential - Exposure',
+     'severity': 'high',
+     'path': '/.gem/credentials',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Ruby Gem::ConfigFile Credential - Exposure (ported from nuclei template http/exposures/files/rubygems-credentials-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': [':rubygems_api_key:'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['<html', '<body', '<!DOCTYPE', '<script', '<?php'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'sick-beard-xss', "name": 'Sickbeard - Cross-Site Scripting',
-        "severity": 'high', "path": '/config/postProcessing/testNaming?pattern=%3Csvg/onload=alert(document.domain)%3E',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Sickbeard - Cross-Site Scripting (ported from nuclei template http/vulnerabilities/other/sick-beard-xss.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<svg/onload=alert(document.domain)>'], 'condition': 'or'}],
+     'id': 'sick-beard-xss',
+     'name': 'Sickbeard - Cross-Site Scripting',
+     'severity': 'high',
+     'path': '/config/postProcessing/testNaming?pattern=%3Csvg/onload=alert(document.domain)%3E',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Sickbeard - Cross-Site Scripting (ported from nuclei template http/vulnerabilities/other/sick-beard-xss.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'body', 'words': ['<svg/onload=alert(document.domain)>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'}],
     },
     {
-        "id": 'solar-log-authbypass', "name": 'Solar-Log 500 2.8.2 - Incorrect Access Control',
-        "severity": 'high', "path": '/lan.html',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Solar-Log 500 2.8.2 - Incorrect Access Control (ported from nuclei template http/vulnerabilities/other/solar-log-authbypass.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['IPC@CHIP'], 'condition': 'and'}, {'type': 'word', 'part': 'all', 'words': ['Solare Datensysteme GmbH', 'mailto:info@solar-log.com'], 'condition': 'and'}],
+     'id': 'solar-log-authbypass',
+     'name': 'Solar-Log 500 2.8.2 - Incorrect Access Control',
+     'severity': 'high',
+     'path': '/lan.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Solar-Log 500 2.8.2 - Incorrect Access Control (ported from nuclei template http/vulnerabilities/other/solar-log-authbypass.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word', 'part': 'header', 'words': ['IPC@CHIP'], 'condition': 'or'},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': [' Solare Datensysteme GmbH', 'mailto:info@solar-log.com'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
     },
     {
-        "id": 'terraform-tfstate-exposure', "name": 'Terraform State - File Exposure',
-        "severity": 'high', "path": '/terraform.tfstate',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Terraform State - File Exposure (ported from nuclei template http/exposures/files/terraform-tfstate-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"outputs"', '"resources"'], 'condition': 'and'}],
+     'id': 'terraform-tfstate-exposure',
+     'name': 'Terraform State - File Exposure',
+     'severity': 'high',
+     'path': '/terraform.tfstate',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Terraform State - File Exposure (ported from nuclei template http/exposures/files/terraform-tfstate-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"outputs"', '"version"', '"resources"'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or', 'negative': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'unauth-hoteldruid-panel', "name": 'Hoteldruid Management Panel Access',
-        "severity": 'high', "path": '/hoteldruid/inizio.php',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Hoteldruid Management Panel Access (ported from nuclei template http/vulnerabilities/other/unauth-hoteldruid-panel.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title> HotelDruid </title>', '<b>INSERT:</b>', '<b>TABLES:</b>'], 'condition': 'and'}],
+     'id': 'unauth-hoteldruid-panel',
+     'name': 'Hoteldruid Management Panel Access',
+     'severity': 'high',
+     'path': '/hoteldruid/inizio.php',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Hoteldruid Management Panel Access (ported from nuclei template http/vulnerabilities/other/unauth-hoteldruid-panel.yaml)',
+     'matchers': [{'type': 'status', 'status': [200]},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['<title> HotelDruid </title>', '<b>INSERT:</b>', '<b>TABLES:</b>'],
+                   'condition': 'and',
+                   'case_sensitive': True}],
     },
     {
-        "id": 'unauth-wavink-panel', "name": 'Wavlink Panel - Unauthenticated Access',
-        "severity": 'high', "path": '/wifi_base.shtml',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Wavlink Panel - Unauthenticated Access (ported from nuclei template http/misconfiguration/unauth-wavink-panel.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['<title>APP</title>'], 'condition': 'or'}, {'type': 'word', 'part': 'all', 'words': ['var passphraseKey12="";'], 'condition': 'or'}],
+     'id': 'unauth-wavink-panel',
+     'name': 'Wavlink Panel - Unauthenticated Access',
+     'severity': 'high',
+     'path': '/wifi_base.shtml',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Wavlink Panel - Unauthenticated Access (ported from nuclei template http/misconfiguration/unauth-wavink-panel.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['<title>APP</title>'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'regex', 'part': 'body', 'regex': ['var passphraseKey12="(.*)";'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['var passphraseKey12="";'], 'condition': 'or', 'case_sensitive': True, 'negative': True},
+                  {'type': 'status', 'status': [200]}],
     },
     # REMOVED: wordpress-click2shell. It matched a line of WordPress core's own
     # wp-admin/js/theme.js, which ships with every install, so it fired on
@@ -5721,81 +8649,155 @@ VULN_RULES_EXTENDED = [
     # the real issue is version-bound in a way this rule never expressed.
 
     {
-        "id": 'wordpress-total-upkeep-backup-download', "name": 'WordPress Total Upkeep Database and Files Backup Download',
-        "severity": 'high', "path": '/wp-content/plugins/boldgrid-backup/cron/restore-info.json',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'WordPress Total Upkeep Database and Files Backup Download (ported from nuclei template http/vulnerabilities/wordpress/wordpress-total-upkeep-backup-download.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"filepath"', '/wp-content/boldgrid_backup_'], 'condition': 'and'}, {'type': 'dsl', 'dsl': ['not_html']}],
+     'id': 'wordpress-total-upkeep-backup-download',
+     'name': 'WordPress Total Upkeep Database and Files Backup Download',
+     'severity': 'high',
+     'path': '/wp-content/plugins/boldgrid-backup/cron/restore-info.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'WordPress Total Upkeep Database and Files Backup Download (ported from nuclei template '
+                    'http/vulnerabilities/wordpress/wordpress-total-upkeep-backup-download.yaml)',
+     'matchers': [{'type': 'word', 'part': 'header', 'words': ['application/json'], 'condition': 'or'},
+                  {'type': 'word', 'part': 'body', 'words': ['"filepath"', '/wp-content/boldgrid_backup_'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ['not_html']}],
     },
     {
-        "id": 'wp-config-setup', "name": 'WordPress Setup Configuration',
-        "severity": 'high', "path": '/wp-admin/setup-config.php?step=1',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'WordPress Setup Configuration (ported from nuclei template http/vulnerabilities/wordpress/wp-config-setup.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Below you should enter your database connection details.'], 'condition': 'or'}],
+     'id': 'wp-config-setup',
+     'name': 'WordPress Setup Configuration',
+     'severity': 'high',
+     'path': '/wp-admin/setup-config.php?step=1',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'WordPress Setup Configuration (ported from nuclei template http/vulnerabilities/wordpress/wp-config-setup.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['Below you should enter your database connection details.'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'hashicorp-consul-unauth', "name": 'Hashicorp Consul API Unauthenticated',
-        "severity": 'medium', "path": '/v1/health/service/consul',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Hashicorp Consul API Unauthenticated (ported from nuclei template http/misconfiguration/hashicorp-consul-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Node', 'Service', 'consul-network-segment'], 'condition': 'and'}],
+     'id': 'hashicorp-consul-unauth',
+     'name': 'Hashicorp Consul API Unauthenticated',
+     'severity': 'medium',
+     'path': '/v1/health/service/consul',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Hashicorp Consul API Unauthenticated (ported from nuclei template http/misconfiguration/hashicorp-consul-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Node', 'Service', 'consul-network-segment'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'unauthenticated-duplicator-disclosure', "name": 'WordPress Duplicator Plugin - Information disclosure',
-        "severity": 'medium', "path": '/wp-content/backups-dup-lite/tmp/',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'WordPress Duplicator Plugin - Information disclosure (ported from nuclei template http/vulnerabilities/wordpress/unauthenticated-duplicator-disclosure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Index of /wp-content/backups-dup-lite/'], 'condition': 'or'}],
+     'id': 'unauthenticated-duplicator-disclosure',
+     'name': 'WordPress Duplicator Plugin - Information disclosure',
+     'severity': 'medium',
+     'path': '/wp-content/backups-dup-lite/tmp/',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'WordPress Duplicator Plugin - Information disclosure (ported from nuclei template '
+                    'http/vulnerabilities/wordpress/unauthenticated-duplicator-disclosure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Index of /wp-content/backups-dup-lite/'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['text/html'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'aem-osgi-bundles', "name": 'Adobe AEM Installed OSGI Bundles',
-        "severity": 'low', "path": '/bin.tidy.infinity.json',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Adobe AEM Installed OSGI Bundles (ported from nuclei template http/misconfiguration/aem/aem-osgi-bundles.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"jcr:primaryType":', '"jcr:uuid":'], 'condition': 'and'}, {'type': 'dsl', 'dsl': ['not_html']}],
+     'id': 'aem-osgi-bundles',
+     'name': 'Adobe AEM Installed OSGI Bundles',
+     'severity': 'low',
+     'path': '/bin.tidy.infinity.json',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Adobe AEM Installed OSGI Bundles (ported from nuclei template http/misconfiguration/aem/aem-osgi-bundles.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"jcr:primaryType":', '"jcr:uuid":'], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ['not_html']}],
     },
     {
-        "id": 'database-credentials', "name": 'Database Credentials File Exposure',
-        "severity": 'low', "path": '/database_credentials.inc',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Database Credentials File Exposure (ported from nuclei template http/exposures/files/database-credentials.yaml)',
-        "matchers": [{'type': 'status', 'status': [200, 401, 403]}, {'type': 'word', 'part': 'all', 'words': ['DATABASE_USER', 'DB_USER'], 'condition': 'or'}, {'type': 'word', 'part': 'all', 'words': ['DATABASE_PASS', 'DB_PASS', 'PASS'], 'condition': 'or'}, {'type': 'word', 'part': 'all', 'words': ['Access denied', 'Unauthorized'], 'condition': 'or'}],
+     'id': 'database-credentials',
+     'name': 'Database Credentials File Exposure',
+     'severity': 'low',
+     'path': '/database_credentials.inc',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Database Credentials File Exposure (ported from nuclei template http/exposures/files/database-credentials.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['DATABASE_USER', 'DB_USER', 'USERNAME', 'USER'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'body', 'words': ['DATABASE_PASS', 'DB_PASS', 'PASSWORD', 'PASS'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200, 401, 403]},
+                  {'type': 'word',
+                   'part': 'body',
+                   'words': ['Access denied', 'Unauthorized'],
+                   'condition': 'or',
+                   'case_sensitive': True,
+                   'negative': True},
+                  {'type': 'word', 'part': 'header', 'words': ['Content-Type: text/plain', 'Content-Type: application/json'], 'condition': 'or'}],
     },
     {
-        "id": 'dlink-unauth-cgi-script', "name": 'D-Link DNS Series  CGI Script - Unauthenticated',
-        "severity": 'low', "path": '/cgi-bin/info.cgi',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'D-Link DNS Series  CGI Script - Unauthenticated (ported from nuclei template http/misconfiguration/dlink-unauth-cgi-script.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Product=', 'Model='], 'condition': 'and'}],
+     'id': 'dlink-unauth-cgi-script',
+     'name': 'D-Link DNS Series  CGI Script - Unauthenticated',
+     'severity': 'low',
+     'path': '/cgi-bin/info.cgi',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'D-Link DNS Series  CGI Script - Unauthenticated (ported from nuclei template http/misconfiguration/dlink-unauth-cgi-script.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Product=', 'Version=', 'Model='], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'intelbras-dvr-unauth', "name": 'Intelbras DVR - Unrestricted Access',
-        "severity": 'low', "path": '/cap.js',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Intelbras DVR - Unrestricted Access (ported from nuclei template http/misconfiguration/intelbras-dvr-unauth.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['var talkTypes=', 'var userInfo='], 'condition': 'and'}],
+     'id': 'intelbras-dvr-unauth',
+     'name': 'Intelbras DVR - Unrestricted Access',
+     'severity': 'low',
+     'path': '/cap.js',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Intelbras DVR - Unrestricted Access (ported from nuclei template http/misconfiguration/intelbras-dvr-unauth.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['var talkTypes=', 'var userInfo='], 'condition': 'and', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'shell-history', "name": 'Shell History',
-        "severity": 'low', "path": '/.bash_history',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Shell History (ported from nuclei template http/misconfiguration/shell-history.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['mkdir', 'chmod', 'nano', 'pico', 'sudo', 'ps aux', 'logout'], 'condition': 'or'}, {'type': 'word', 'part': 'all', 'words': ['<?xml', '<env', 'application/javascript', 'image/'], 'condition': 'or'}, {'type': 'dsl', 'dsl': ['not_html']}],
+     'id': 'shell-history',
+     'name': 'Shell History',
+     'severity': 'low',
+     'path': '/.bash_history',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Shell History (ported from nuclei template http/misconfiguration/shell-history.yaml)',
+     'matchers': [{'type': 'word',
+                   'part': 'body',
+                   'words': ['mkdir ', 'chmod ', 'mv ', 'nano ', 'vim ', 'pico ', 'sudo ', 'cd ', 'cp ', 'ps aux', 'ls ', 'logout'],
+                   'condition': 'or',
+                   'case_sensitive': True},
+                  {'type': 'word',
+                   'part': 'all',
+                   'words': ['<?xml', '<env', 'application/javascript', 'application/json', 'application/xml', 'html>', 'text/html', 'image/'],
+                   'condition': 'or',
+                   'negative': True},
+                  {'type': 'status', 'status': [200]},
+                  {'type': 'dsl', 'dsl': ['not_html']}],
     },
     {
-        "id": 'unauthenticated-nginx-dashboard', "name": 'Nginx Dashboard',
-        "severity": 'low', "path": '/dashboard.html',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'Nginx Dashboard (ported from nuclei template http/misconfiguration/unauthenticated-nginx-dashboard.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['Nginx+ Dashboard'], 'condition': 'or'}],
+     'id': 'unauthenticated-nginx-dashboard',
+     'name': 'Nginx Dashboard',
+     'severity': 'low',
+     'path': '/dashboard.html',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'Nginx Dashboard (ported from nuclei template http/misconfiguration/unauthenticated-nginx-dashboard.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['Nginx+ Dashboard'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'status', 'status': [200]}],
     },
     {
-        "id": 'victoriametrics-vmagent-api-exposure', "name": 'VictoriaMetrics vmagent - Unauthenticated Targets Exposure',
-        "severity": 'low', "path": '/api/v1/targets',
-        "matchers_condition": 'and', "origin": 'nuclei',
-        "description": 'VictoriaMetrics vmagent - Unauthenticated Targets Exposure (ported from nuclei template http/exposures/apis/victoriametrics-vmagent-api-exposure.yaml)',
-        "matchers": [{'type': 'status', 'status': [200]}, {'type': 'word', 'part': 'all', 'words': ['"activeTargets"'], 'condition': 'or'}, {'type': 'word', 'part': 'all', 'words': ['X-Server-Hostname'], 'condition': 'or'}],
+     'id': 'victoriametrics-vmagent-api-exposure',
+     'name': 'VictoriaMetrics vmagent - Unauthenticated Targets Exposure',
+     'severity': 'low',
+     'path': '/api/v1/targets',
+     'matchers_condition': 'and',
+     'origin': 'nuclei',
+     'description': 'VictoriaMetrics vmagent - Unauthenticated Targets Exposure (ported from nuclei template '
+                    'http/exposures/apis/victoriametrics-vmagent-api-exposure.yaml)',
+     'matchers': [{'type': 'word', 'part': 'body', 'words': ['"activeTargets"'], 'condition': 'or', 'case_sensitive': True},
+                  {'type': 'word', 'part': 'header', 'words': ['X-Server-Hostname'], 'condition': 'or'},
+                  {'type': 'status', 'status': [200]}],
     },
 ]
 
@@ -5824,188 +8826,251 @@ VULN_RULES_EXTENDED = [
 #                 that fires wins, so path fallbacks report once
 #   on_blocked    "demote": a 401/403 becomes an info/low "path may exist"
 #                 finding, after a budgeted 403-bypass attempt
-#   on_5xx        a 500 becomes a low "server error" finding
 #   fp            attach a body fingerprint (used to drop uniform answers)
 
-EXPOSURE_PATHS = [
-    # ── Environment & Secrets ──
-    ("/.env",                         "Environment File Exposed",             "critical"),
-    ("/.env.local",                   ".env.local Exposed",                   "critical"),
-    ("/.env.production",              ".env.production Exposed",              "critical"),
-    ("/.env.backup",                  ".env Backup Exposed",                  "critical"),
-    ("/.env.dev",                     ".env.dev Exposed",                     "critical"),
-    ("/.env.staging",                 ".env.staging Exposed",                 "critical"),
-    ("/.env.example",                 ".env.example Exposed",                 "medium"),
-    ("/config.env",                   "config.env Exposed",                   "critical"),
-    ("/.npmrc",                       ".npmrc (npm credentials) Exposed",     "high"),
-    ("/.pyc",                         "Python compiled file Exposed",         "medium"),
-    ("/config.yaml",                  "config.yaml Exposed",                  "high"),
-    ("/config.yml",                   "config.yml Exposed",                   "high"),
-    ("/application.properties",       "Spring Properties Exposed",            "high"),
-    ("/application.yml",              "Spring YAML Config Exposed",           "high"),
-    ("/settings.py",                  "Django Settings Exposed",              "high"),
-    ("/local_settings.py",            "Django Local Settings Exposed",        "critical"),
-    ("/secrets.yaml",                 "Secrets YAML Exposed",                 "critical"),
-    ("/credentials.json",             "Credentials JSON Exposed",             "critical"),
-    ("/service-account.json",         "GCP Service Account Key Exposed",      "critical"),
-    ("/firebase.json",                "Firebase Config Exposed",              "high"),
-    ("/.firebase",                    ".firebase Config Exposed",             "high"),
-    # ── Git / Source Control ──
-    ("/.git/config",                  ".git Config Exposed",                  "critical"),
-    ("/.git/HEAD",                    ".git HEAD Exposed",                    "critical"),
-    ("/.git/COMMIT_EDITMSG",          ".git Commit Message Exposed",          "high"),
-    ("/.git/index",                   ".git Index Exposed",                   "high"),
-    ("/.git/logs/HEAD",               ".git Log Exposed",                     "high"),
-    ("/.gitignore",                   ".gitignore Exposed",                   "low"),
-    ("/.svn/entries",                 "SVN Entries Exposed",                  "high"),
-    ("/.svn/wc.db",                   "SVN Database Exposed",                 "high"),
-    ("/.hg/hgrc",                     "Mercurial Config Exposed",             "high"),
-    # ── Database Backups ──
-    ("/backup.sql",                   "SQL Backup Exposed",                   "critical"),
-    ("/dump.sql",                     "SQL Dump Exposed",                     "critical"),
-    ("/database.sql",                 "Database SQL Exposed",                 "critical"),
-    ("/db.sql",                       "DB SQL Backup Exposed",                "critical"),
-    ("/backup.zip",                   "Backup ZIP Exposed",                   "critical"),
-    ("/backup.tar.gz",                "Backup TAR Exposed",                   "critical"),
-    ("/site.tar.gz",                  "Site Archive Exposed",                 "critical"),
-    ("/www.tar.gz",                   "www Archive Exposed",                  "critical"),
-    ("/db.sqlite",                    "SQLite Database Exposed",              "critical"),
-    ("/db.sqlite3",                   "SQLite3 Database Exposed",             "critical"),
-    ("/data.db",                      "Data Database Exposed",                "critical"),
-    # ── WordPress ──
-    ("/wp-admin/",                    "WordPress Admin Panel",                "medium"),
-    ("/wp-login.php",                 "WordPress Login Page",                 "low"),
-    ("/wp-config.php.bak",            "WP Config Backup Exposed",             "critical"),
-    ("/wp-config.php~",               "WP Config Backup (~) Exposed",         "critical"),
-    ("/wp-config.php.orig",           "WP Config Orig Exposed",               "critical"),
-    ("/wp-content/debug.log",         "WordPress Debug Log Exposed",          "high"),
-    ("/wp-content/uploads/",          "WordPress Uploads Accessible",         "medium"),
-    ("/wp-json/wp/v2/users",          "WordPress Users API (REST)",           "medium"),
-    ("/wp-json/wp/v2/posts",          "WordPress Posts API (REST)",           "info"),
-    ("/xmlrpc.php",                   "WordPress XMLRPC Enabled",             "medium"),
-    ("/wp-cron.php",                  "WordPress Cron Exposed",               "low"),
-    ("/readme.html",                  "WordPress Readme (version leak)",      "info"),
-    ("/license.txt",                  "WordPress License (version leak)",     "info"),
-    ("/wp-includes/version.php",      "WordPress Version File Exposed",       "medium"),
-    # ── Admin & Control Panels ──
-    ("/admin/",                       "Admin Panel",                          "medium"),
-    ("/administrator/",               "Administrator Panel",                  "medium"),
-    ("/admin/login",                  "Admin Login Page",                     "medium"),
-    ("/phpmyadmin/",                  "phpMyAdmin Exposed",                   "critical"),
-    ("/pma/",                         "phpMyAdmin (pma) Exposed",             "critical"),
-    ("/phpmyadmin/index.php",         "phpMyAdmin Index",                     "critical"),
-    ("/adminer.php",                  "Adminer DB Tool Exposed",              "critical"),
-    ("/adminer/",                     "Adminer Directory Exposed",            "critical"),
-    ("/manager/html",                 "Tomcat Manager Exposed",               "critical"),
-    ("/manager/status",               "Tomcat Status Exposed",                "high"),
-    ("/jenkins/",                     "Jenkins CI Exposed",                   "high"),
-    ("/jenkins/login",                "Jenkins Login",                        "high"),
-    ("/grafana/login",                "Grafana Login",                        "high"),
-    ("/kibana/",                      "Kibana Dashboard Exposed",             "high"),
-    ("/solr/",                        "Apache Solr Admin Exposed",            "high"),
-    ("/console",                      "Console Exposed",                      "high"),
-    ("/cpanel/",                      "cPanel Exposed",                       "high"),
-    ("/webmin/",                      "Webmin Exposed",                       "critical"),
-    ("/_profiler/",                   "Symfony Profiler Exposed",             "high"),
-    # ── Debug & Information Disclosure ──
-    ("/phpinfo.php",                  "phpinfo() Exposed",                    "high"),
-    ("/info.php",                     "phpinfo (info.php) Exposed",           "high"),
-    ("/test.php",                     "test.php Exposed",                     "medium"),
-    ("/server-status",                "Apache server-status Exposed",         "medium"),
-    ("/server-info",                  "Apache server-info Exposed",           "medium"),
-    ("/trace",                        "HTTP TRACE Enabled",                   "medium"),
-    ("/debug",                        "Debug Endpoint Exposed",               "high"),
-    ("/debug/vars",                   "Go debug/vars Exposed",                "high"),
-    ("/debug/pprof",                  "Go pprof Exposed",                     "high"),
-    ("/error_log",                    "Error Log Exposed",                    "high"),
-    ("/logs/error.log",               "Error Log File Exposed",               "high"),
-    ("/log/error.log",                "Error Log Exposed",                    "high"),
-    ("/storage/logs/laravel.log",     "Laravel Log Exposed",                  "high"),
-    ("/_/metrics",                    "Metrics Endpoint Exposed",             "medium"),
-    # ── Spring Boot Actuator ──
-    ("/actuator",                     "Spring Actuator Root Exposed",         "high"),
-    ("/actuator/env",                 "Spring Actuator /env (secrets!)",      "critical"),
-    ("/actuator/health",              "Spring Actuator /health",              "medium"),
-    ("/actuator/metrics",             "Spring Actuator /metrics",             "medium"),
-    ("/actuator/mappings",            "Spring Actuator /mappings",            "medium"),
-    ("/actuator/beans",               "Spring Actuator /beans",               "medium"),
-    ("/actuator/dump",                "Spring Actuator /dump",                "high"),
-    ("/actuator/trace",               "Spring Actuator /trace",               "high"),
-    ("/actuator/shutdown",            "Spring Actuator /shutdown (!)",        "critical"),
-    # ── API & Documentation ──
-    ("/graphql",                      "GraphQL Endpoint",                     "medium"),
-    ("/graphiql",                     "GraphiQL IDE Exposed",                 "high"),
-    ("/playground",                   "GraphQL Playground Exposed",           "high"),
-    ("/swagger-ui.html",              "Swagger UI Exposed",                   "medium"),
-    ("/swagger-ui/",                  "Swagger UI (alt) Exposed",             "medium"),
-    ("/swagger.json",                 "Swagger JSON Exposed",                 "medium"),
-    ("/swagger.yaml",                 "Swagger YAML Exposed",                 "medium"),
-    ("/api-docs",                     "OpenAPI Docs Exposed",                 "medium"),
-    ("/api-docs.json",                "OpenAPI JSON Exposed",                 "medium"),
-    ("/openapi.json",                 "OpenAPI Spec Exposed",                 "medium"),
-    ("/openapi.yaml",                 "OpenAPI YAML Exposed",                 "medium"),
-    ("/.well-known/openid-configuration", "OIDC Config Exposed",             "low"),
-    ("/.well-known/jwks.json",        "JWKS (JWT Keys) Exposed",              "medium"),
-    # ── Cloud & Infrastructure ──
-    ("/docker-compose.yml",           "Docker Compose File Exposed",          "high"),
-    ("/docker-compose.yaml",          "Docker Compose YAML Exposed",          "high"),
-    ("/Dockerfile",                   "Dockerfile Exposed",                   "medium"),
-    ("/.dockerenv",                   "Docker Environment File",              "medium"),
-    ("/kubernetes.yml",               "Kubernetes Config Exposed",            "high"),
-    ("/.kube/config",                 "Kubernetes Config File Exposed",       "critical"),
-    ("/terraform.tfvars",             "Terraform Vars Exposed",               "critical"),
-    ("/terraform.tfstate",            "Terraform State Exposed",              "critical"),
-    ("/ansible.cfg",                  "Ansible Config Exposed",               "high"),
-    # ── Sensitive Files & Configs ──
-    ("/.htpasswd",                    ".htpasswd Credentials Exposed",        "critical"),
-    ("/.htaccess",                    ".htaccess Exposed",                    "medium"),
-    ("/web.config",                   "IIS web.config Exposed",               "high"),
-    ("/WEB-INF/web.xml",              "Java WEB-INF/web.xml Exposed",         "critical"),
-    ("/WEB-INF/classes/",             "Java Classes Directory Exposed",       "critical"),
-    ("/.DS_Store",                    ".DS_Store (macOS) Exposed",            "medium"),
-    ("/Thumbs.db",                    "Thumbs.db Exposed",                    "low"),
-    ("/crossdomain.xml",              "crossdomain.xml Present",              "low"),
-    ("/clientaccesspolicy.xml",       "Silverlight Policy Exposed",           "low"),
-    ("/package.json",                 "package.json Exposed",                 "medium"),
-    ("/composer.json",                "composer.json Exposed",                "low"),
-    ("/Gemfile",                      "Gemfile Exposed",                      "low"),
-    ("/requirements.txt",             "requirements.txt Exposed",             "low"),
-    # ── Security & Disclosure ──
-    ("/.well-known/security.txt",     "security.txt Present",                 "info"),
-    ("/security.txt",                 "security.txt (alt) Present",           "info"),
-    ("/robots.txt",                   "robots.txt Present",                   "info"),
-    ("/sitemap.xml",                  "sitemap.xml Present",                  "info"),
-    # ── CI/CD & DevOps ──
-    ("/.travis.yml",                  "Travis CI Config Exposed",             "medium"),
-    ("/.circleci/config.yml",         "CircleCI Config Exposed",              "medium"),
-    ("/.github/workflows/",           "GitHub Actions Workflows",             "low"),
-    ("/Jenkinsfile",                  "Jenkinsfile Exposed",                  "medium"),
-    ("/.gitlab-ci.yml",               "GitLab CI Config Exposed",             "medium"),
-    # ── Misc ──
-    ("/humans.txt",                   "humans.txt Present",                   "info"),
-    ("/CHANGELOG.md",                 "Changelog Exposed (version leak)",     "info"),
-    ("/README.md",                    "README Exposed",                       "info"),
-    ("/INSTALL.md",                   "Install Guide Exposed",                "low"),
+# Every path names the content that proves it. "200 and some bytes" is what any
+# single-page app, blog or custom error page answers, so a path alone is never a
+# finding. All patterns of an entry must match, case-sensitive unless (?i).
+_KV = r'(?m)^\s*(?:export\s+)?[A-Z][A-Z0-9_]{2,}\s*=.*(?:\r?\n.*)*?\r?\n\s*(?:export\s+)?[A-Z][A-Z0-9_]{2,}\s*='
+_KVSECRET = r'(?m)^\s*(?:export\s+)?[A-Z0-9_]*(?:PASS|SECRET|TOKEN|_KEY|DATABASE_URL|DB_|_DSN)[A-Z0-9_]*\s*=\s*\S'
+_LISTING = r'(?i)<title>\s*(?:Index of|listing directory|Directory listing for) /|<h1>\s*Index of /|\[To Parent Directory\]'
+_APPLOG = r'(?m)^\[(?:\w{3} \w{3} \d{2} |\d{2}-\w{3}-\d{4} |\d{4}-\d{2}-\d{2}[ T]\d{2}:)|PHP (?:Warning|Notice|Fatal error|Parse error|Deprecated):|^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[(?:error|crit|alert|emerg|warn)\]'
+_SQL = r'(?i)\b(?:CREATE TABLE|INSERT INTO|DROP TABLE)\b|-- MySQL dump|PostgreSQL database dump'
+_PHPINFO = r'<title>[^<]*phpinfo\(\)|<h1 class="p">PHP Version '
+_SPECJSON = (r'"(?:swagger|openapi)"\s*:\s*"[\d.]+"', r'"paths"\s*:')
+_SPECYAML = (r'''(?m)^["']?(?:swagger|openapi)["']?\s*:\s*["']?\d''', r'(?m)^["\']?paths["\']?\s*:')
+_SWAGGERUI = (r'SwaggerUIBundle|swagger-ui(?:-bundle|-standalone-preset)?(?:\.min)?\.(?:js|css)',)
+_PMA = (r'name=["\']pma_username|PMA_commonParams|CommonParams\.setAll',)
+_ADMINERLOGIN = (r'''name=["']?auth\[driver\]''',)
+_LOGINFORM = (r'''(?i)<input[^>]+type=["']?password''',)
+_ARCH = (r'\A(?:PK\x03\x04|\x1f\x8b)',)
+_SQLITE = (r'\ASQLite format 3\x00',)
+_WPCFG = (r'''define\(\s*['"]DB_PASSWORD['"]''',)
+
+# Prometheus text format: a TYPE line and a sample
+_PROM = (r'(?m)^# TYPE [\w:]+ (?:counter|gauge|histogram|summary|untyped|unknown)', r'(?m)^[A-Za-z_:][\w:]*(?:\{[^\n]*\})? [-+\dNI]')
+
+EXPOSURE_CHECKS = [
+    ("/.env", "Environment File Exposed", "critical", (_KV, _KVSECRET)),
+    ("/.env.local", ".env.local Exposed", "critical", (_KV, _KVSECRET)),
+    ("/.env.production", ".env.production Exposed", "critical", (_KV, _KVSECRET)),
+    ("/.env.backup", ".env Backup Exposed", "critical", (_KV, _KVSECRET)),
+    ("/.env.dev", ".env.dev Exposed", "high", (_KV, _KVSECRET)),
+    ("/.env.staging", ".env.staging Exposed", "critical", (_KV, _KVSECRET)),
+    ("/.env.example", ".env.example (template, usually no real values)", "info", (_KV,)),
+    ("/config.env", "config.env Exposed", "critical", (_KV, _KVSECRET)),
+    ("/.npmrc", ".npmrc with a registry token Exposed", "high", (r'(?m)(?:_authToken|_password|_auth)\s*=\s*(?!\$\{)\S{8,}',)),
+    ("/config.yaml", "config.yaml with credentials Exposed", "high", (r'(?im)^\s*[\w.\-]*(?:password|passwd|secret|api_?key|token)[\w.\-]*\s*:\s*[^\s#]',)),
+    ("/config.yml", "config.yml with credentials Exposed", "high", (r'(?im)^\s*[\w.\-]*(?:password|passwd|secret|api_?key|token)[\w.\-]*\s*:\s*[^\s#]',)),
+    ("/application.properties", "Spring Properties Exposed", "high", (r'(?m)^(?:spring|server|management|logging|jdbc|datasource)\.[\w.\-]+\s*[=:]',)),
+    ("/application.yml", "Spring YAML Config Exposed", "high", (r'(?m)^(?:spring|server|management|logging)\s*:\s*$',)),
+    ("/settings.py", "Django Settings Exposed", "high", (r'(?m)^(?:SECRET_KEY|DATABASES|INSTALLED_APPS)\s*=',)),
+    ("/local_settings.py", "Django Local Settings Exposed", "critical", (r'(?m)^(?:SECRET_KEY|DATABASES|INSTALLED_APPS)\s*=',)),
+    ("/secrets.yaml", "Secrets YAML Exposed", "critical", (r'(?im)^\s*[\w.\-]*(?:password|passwd|secret|key|token)[\w.\-]*\s*:\s*[^\s#]',)),
+    ("/credentials.json", "Credentials JSON Exposed", "critical", (r'"(?:client_secret|private_key|access_token|refresh_token|password|aws_secret_access_key)"\s*:\s*"[^"]{6,}"',)),
+    ("/service-account.json", "GCP Service Account Key Exposed", "critical", (r'"type"\s*:\s*"service_account"', r'"private_key"\s*:')),
+    ("/firebase.json", "Firebase Hosting Config Exposed", "info", (r'"(?:hosting|firestore|functions|database)"\s*:\s*[\[{]',)),
+    ("/.git/config", ".git Config Exposed", "high", (r'(?m)^\[core\]',)),
+    ("/.git/index", ".git Index Exposed", "high", (r'\ADIRC',)),
+    ("/.git/logs/HEAD", ".git Log Exposed", "high", (r'(?m)^[0-9a-f]{40} [0-9a-f]{40} ',)),
+    ("/.gitignore", ".gitignore Exposed", "info", (r'(?m)^/?(?:node_modules|vendor|dist|build|\.env|\.idea|\.vscode|__pycache__|\.DS_Store|\*\.(?:log|pyc|sql|swp))/?\s*$',)),
+    ("/.svn/entries", "SVN Entries Exposed", "high", (r'\A(?:\d{1,2}\s*\r?\n|<\?xml[^>]+>\s*<wc-entries)',)),
+    ("/.svn/wc.db", "SVN Database Exposed", "high", _SQLITE),
+    ("/.hg/hgrc", "Mercurial Config Exposed", "high", (r'(?m)^\[(?:paths|ui|auth)\]',)),
+    ("/backup.sql", "SQL Backup Exposed", "critical", (_SQL,)),
+    ("/dump.sql", "SQL Dump Exposed", "critical", (_SQL,)),
+    ("/database.sql", "Database SQL Exposed", "critical", (_SQL,)),
+    ("/db.sql", "DB SQL Backup Exposed", "critical", (_SQL,)),
+    ("/backup.zip", "Backup ZIP Exposed", "critical", _ARCH),
+    ("/backup.tar.gz", "Backup TAR Exposed", "critical", _ARCH),
+    ("/site.tar.gz", "Site Archive Exposed", "critical", _ARCH),
+    ("/www.tar.gz", "www Archive Exposed", "critical", _ARCH),
+    ("/db.sqlite", "SQLite Database Exposed", "critical", _SQLITE),
+    ("/db.sqlite3", "SQLite3 Database Exposed", "critical", _SQLITE),
+    ("/data.db", "Data Database Exposed", "critical", _SQLITE),
+    ("/wp-config.php.bak", "WP Config Backup Exposed", "critical", _WPCFG),
+    ("/wp-config.php~", "WP Config Backup (~) Exposed", "critical", _WPCFG),
+    ("/wp-config.php.orig", "WP Config Orig Exposed", "critical", _WPCFG),
+    ("/wp-content/debug.log", "WordPress Debug Log Exposed", "high", (r'(?m)^\[\d{2}-\w{3}-\d{4} \d{2}:\d{2}:\d{2}[^\]]*\] PHP ',)),
+    ("/wp-content/uploads/", "WordPress Uploads Directory Listing", "low", (_LISTING,)),
+    ("/wp-json/wp/v2/users", "WordPress Usernames via REST API", "low", (r'(?s)\A\s*\[\s*\{.*"id"\s*:\s*\d+.*"slug"\s*:\s*"',)),
+    ("/readme.html", "WordPress readme.html Present", "info", (r'<title>WordPress[^<]*ReadMe</title>',)),
+    ("/wp-includes/version.php", "WordPress PHP Source Served as Text", "high", (r'(?m)^\s*\$wp_version\s*=',)),
+    ("/admin/", "Admin Login Page", "info", _LOGINFORM),
+    ("/administrator/", "Administrator Login Page", "info", _LOGINFORM),
+    ("/admin/login", "Admin Login Page", "info", _LOGINFORM),
+    ("/phpmyadmin/", "phpMyAdmin Reachable", "medium", _PMA),
+    ("/pma/", "phpMyAdmin (pma) Reachable", "medium", _PMA),
+    ("/phpmyadmin/index.php", "phpMyAdmin Reachable", "medium", _PMA),
+    ("/adminer.php", "Adminer Reachable", "medium", _ADMINERLOGIN),
+    ("/adminer/", "Adminer Reachable", "medium", _ADMINERLOGIN),
+    ("/manager/html", "Tomcat Manager Open Without a Login", "critical", (r'Tomcat Web Application Manager', r'/manager/(?:html/|text/)?(?:upload|deploy|undeploy|stop)')),
+    ("/manager/status", "Tomcat Status Open Without a Login", "medium", (r'<title>/manager</title>|Server Status', r'(?:Max threads|JVM)')),
+    ("/jenkins/login", "Jenkins Login Page", "info", (r'(?i)name=["\']?j_username', r'(?i)jenkins')),
+    ("/grafana/login", "Grafana Login Page", "info", (r'grafanaBootData\s*=',)),
+    ("/kibana/", "Kibana Reachable", "info", (r'kbn-injected-metadata|kbnVersion',)),
+    ("/solr/", "Apache Solr Admin Open", "high", (r'<title>Solr Admin</title>',)),
+    ("/_profiler/", "Symfony Profiler Exposed", "high", (r'<title>\s*Symfony Profiler\s*</title>|/_profiler/[0-9a-f]{6}',)),
+    ("/phpinfo.php", "phpinfo() Exposed", "medium", (_PHPINFO,)),
+    ("/info.php", "phpinfo (info.php) Exposed", "medium", (_PHPINFO,)),
+    ("/test.php", "phpinfo (test.php) Exposed", "medium", (_PHPINFO,)),
+    ("/server-status", "Apache server-status Exposed", "medium", (r'<title>Apache Status</title>|<h1>Apache Server Status for',)),
+    ("/server-info", "Apache server-info Exposed", "medium", (r'<title>Server Information</title>', r'(?i)Apache')),
+    ("/debug/vars", "Go debug/vars Exposed", "medium", (r'"cmdline"\s*:\s*\[', r'"memstats"\s*:')),
+    ("/debug/pprof/", "Go pprof Exposed", "medium", (r'<title>/debug/pprof/</title>|Types of profiles available',)),
+    ("/error_log", "Error Log Exposed", "medium", (_APPLOG,)),
+    ("/logs/error.log", "Error Log File Exposed", "medium", (_APPLOG,)),
+    ("/log/error.log", "Error Log Exposed", "medium", (_APPLOG,)),
+    ("/storage/logs/laravel.log", "Laravel Log Exposed", "high", (r'(?m)^\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[^\]]*\] \w+\.(?:ERROR|INFO|DEBUG|WARNING|CRITICAL|NOTICE|ALERT|EMERGENCY)',)),
+    ("/_/metrics", "Metrics Endpoint Exposed", "low", (r'(?m)^# (?:HELP|TYPE) \w+',)),
+    ("/actuator", "Spring Actuator Index Exposed", "low", (r'"_links"\s*:', r'"self"\s*:', r'/actuator[/"]')),
+    ("/actuator/env", "Spring Actuator /env (configuration)", "high", (r'"propertySources"\s*:',)),
+    ("/actuator/health", "Spring Actuator /health", "info", (r'\A\s*\{\s*(?:"groups"\s*:\s*\[[^\]]*\]\s*,\s*)?"status"\s*:\s*"(?:UP|DOWN|OUT_OF_SERVICE|UNKNOWN)"',)),
+    ("/actuator/metrics", "Spring Actuator /metrics", "low", (r'"names"\s*:\s*\[', r'"jvm\.')),
+    ("/actuator/mappings", "Spring Actuator /mappings", "low", (r'"dispatcherServlets?"|"dispatcherHandlers"',)),
+    ("/actuator/beans", "Spring Actuator /beans", "low", (r'"contexts"\s*:\s*\{', r'"beans"\s*:\s*\{')),
+    ("/actuator/dump", "Spring Actuator Thread Dump", "medium", (r'"threadName"\s*:\s*"',)),
+    ("/actuator/trace", "Spring Actuator /trace (requests of other users)", "high", (r'"(?:timestamp|timeTaken)"\s*:', r'"headers"\s*:\s*\{')),
+    ("/actuator/prometheus", "Spring Actuator /prometheus (metrics)", "medium", _PROM),
+    # JHipster and many Spring Boot apps move the actuator from /actuator to /management
+    ("/management/prometheus", "Spring /management/prometheus (metrics)", "medium", _PROM),
+    ("/management", "Spring /management Index Exposed", "low", (r'"_links"\s*:', r'"self"\s*:', r'/management[/"]')),
+    ("/management/env", "Spring /management/env (configuration)", "high", (r'"propertySources"\s*:',)),
+    ("/management/configprops", "Spring /management/configprops (configuration)", "high", (r'"contexts"\s*:\s*\{', r'"prefix"\s*:\s*"')),
+    ("/management/health", "Spring /management/health", "info", (r'\A\s*\{\s*(?:"groups"\s*:\s*\[[^\]]*\]\s*,\s*)?"status"\s*:\s*"(?:UP|DOWN|OUT_OF_SERVICE|UNKNOWN)"',)),
+    ("/management/info", "Spring /management/info (build, git, profiles)", "low", (r'\A\s*\{', r'"(?:git|build|activeProfiles|display-ribbon-on-profiles)"\s*:')),
+    ("/management/metrics", "Spring /management/metrics", "low", (r'"names"\s*:\s*\[', r'"jvm\.')),
+    ("/management/jhimetrics", "JHipster /management/jhimetrics", "low", (r'"jvm"\s*:\s*\{', r'"http\.server\.requests"')),
+    ("/management/mappings", "Spring /management/mappings", "low", (r'"dispatcherServlets?"|"dispatcherHandlers"',)),
+    ("/management/beans", "Spring /management/beans", "low", (r'"contexts"\s*:\s*\{', r'"beans"\s*:\s*\{')),
+    ("/management/loggers", "Spring /management/loggers", "low", (r'"levels"\s*:\s*\[', r'"loggers"\s*:\s*\{')),
+    ("/management/threaddump", "Spring /management/threaddump", "medium", (r'"threads"\s*:\s*\[', r'"threadName"\s*:\s*"')),
+    ("/management/httpexchanges", "Spring /management/httpexchanges (requests of other users)", "high", (r'"exchanges"\s*:\s*\[\s*\{', r'"headers"\s*:\s*\{')),
+    ("/management/httptrace", "Spring /management/httptrace (requests of other users)", "high", (r'"traces"\s*:\s*\[\s*\{', r'"headers"\s*:\s*\{')),
+    ("/management/logfile", "Spring /management/logfile (application log)", "high", (r'(?m)^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\S*\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\b',)),
+    ("/graphiql", "GraphiQL IDE Exposed", "low", (r'(?i)graphiql(?:\.min)?\.(?:js|css)|GraphiQL\.createFetcher|React\.createElement\(\s*GraphiQL',)),
+    ("/playground", "GraphQL Playground Exposed", "low", (r'GraphQLPlayground\.init|graphql-playground(?:-react)?[/@]',)),
+    ("/swagger-ui.html", "Swagger UI Exposed", "low", _SWAGGERUI),
+    ("/swagger-ui/", "Swagger UI (alt) Exposed", "low", _SWAGGERUI),
+    ("/swagger.json", "Swagger JSON Exposed", "low", _SPECJSON),
+    ("/swagger.yaml", "Swagger YAML Exposed", "low", _SPECYAML),
+    ("/api-docs", "OpenAPI Docs Exposed", "low", _SPECJSON),
+    ("/api-docs.json", "OpenAPI JSON Exposed", "low", _SPECJSON),
+    ("/api-docs/", "Swagger UI Exposed", "low", _SWAGGERUI),
+    ("/ftp/", "Directory Listing: /ftp/", "medium", (_LISTING,)),
+    ("/backup/", "Directory Listing: /backup/", "medium", (_LISTING,)),
+    ("/backups/", "Directory Listing: /backups/", "medium", (_LISTING,)),
+    ("/logs/", "Directory Listing: /logs/", "medium", (_LISTING,)),
+    ("/support/logs/", "Directory Listing: /support/logs/", "medium", (_LISTING,)),
+    ("/encryptionkeys/", "Directory Listing: /encryptionkeys/", "medium", (_LISTING,)),
+    ("/uploads/", "Directory Listing: /uploads/", "low", (_LISTING,)),
+    ("/files/", "Directory Listing: /files/", "low", (_LISTING,)),
+    ("/openapi.json", "OpenAPI Spec Exposed", "low", _SPECJSON),
+    ("/openapi.yaml", "OpenAPI YAML Exposed", "low", _SPECYAML),
+    ("/docker-compose.yml", "Docker Compose File Exposed", "high", (r'(?m)^services\s*:', r'(?m)^\s+(?:image|build)\s*:')),
+    ("/docker-compose.yaml", "Docker Compose YAML Exposed", "high", (r'(?m)^services\s*:', r'(?m)^\s+(?:image|build)\s*:')),
+    ("/Dockerfile", "Dockerfile Exposed", "low", (r'(?m)^FROM\s+\S+', r'(?m)^(?:RUN|CMD|COPY|ADD|ENTRYPOINT|WORKDIR|ENV)\s')),
+    ("/kubernetes.yml", "Kubernetes Config Exposed", "medium", (r'(?m)^apiVersion\s*:', r'(?m)^kind\s*:')),
+    ("/.kube/config", "Kubernetes Config File Exposed", "critical", (r'(?m)^kind\s*:\s*Config', r'(?m)^clusters\s*:')),
+    ("/terraform.tfvars", "Terraform Vars Exposed", "high", (r'(?m)^\s*[a-z_][\w\-]*\s*=\s*["\[{]',)),
+    ("/terraform.tfstate", "Terraform State Exposed", "critical", (r'"terraform_version"\s*:',)),
+    ("/ansible.cfg", "Ansible Config Exposed", "low", (r'(?m)^\[defaults\]',)),
+    ("/.htpasswd", ".htpasswd Credentials Exposed", "critical", (r'(?m)^[\w.@\-]+:(?:\$apr1\$|\$2[aby]\$|\{SHA\}|\$[156]\$|[./0-9A-Za-z]{13}\s*$)',)),
+    ("/.htaccess", ".htaccess Exposed", "low", (r'(?im)^\s*(?:RewriteEngine|RewriteRule|Options\s|AuthType|AuthUserFile|<IfModule|Order\s|Deny from|Require\s|ErrorDocument)',)),
+    ("/web.config", "IIS web.config Exposed", "high", (r'(?i)<configuration', r'(?i)<(?:system\.web|system\.webServer|appSettings|connectionStrings)\b')),
+    ("/WEB-INF/web.xml", "Java WEB-INF/web.xml Exposed", "high", (r'<web-app\b',)),
+    ("/WEB-INF/classes/", "Java Classes Directory Listing", "high", (_LISTING,)),
+    ("/.DS_Store", ".DS_Store (macOS) Exposed", "low", (r'\A\x00\x00\x00\x01Bud1',)),
+    ("/crossdomain.xml", "crossdomain.xml Allows Every Site", "low", (r'(?i)<allow-access-from[^>]+domain=["\']\*["\']',)),
+    ("/clientaccesspolicy.xml", "Silverlight Policy Allows Every Site", "low", (r'(?i)<domain[^>]+uri=["\'](?:http://)?\*["\']',)),
+    ("/package.json", "package.json Exposed", "low", (r'(?s)\A(?!.*"dist-tags")', r'"(?:dependencies|devDependencies|scripts)"\s*:\s*\{',)),
+    ("/composer.json", "composer.json Exposed", "low", (r'"require(?:-dev)?"\s*:\s*\{',)),
+    ("/Gemfile", "Gemfile Exposed", "low", (r'''(?m)^\s*source\s+["']https?://''', r'''(?m)^\s*gem\s+["']''')),
+    ("/requirements.txt", "requirements.txt Exposed", "low", (r'(?m)^[A-Za-z][\w.\-]*(?:\[[\w,\-]+\])?\s*(?:==|>=|~=|<=)\s*\d',)),
+    ("/.travis.yml", "Travis CI Config Exposed", "low", (r'(?m)^(?:language|script|install|before_install|jobs|matrix)\s*:',)),
+    ("/.circleci/config.yml", "CircleCI Config Exposed", "low", (r'(?m)^version\s*:', r'(?m)^(?:jobs|workflows|orbs)\s*:')),
+    ("/.github/workflows/", "GitHub Actions Workflows Listing", "low", (_LISTING,)),
+    ("/Jenkinsfile", "Jenkinsfile Exposed", "low", (r'(?m)^\s*(?:pipeline\s*\{|node\s*(?:\([^)]*\)\s*)?\{)',)),
+    ("/.gitlab-ci.yml", "GitLab CI Config Exposed", "low", (r'(?m)^(?:stages|image|before_script|variables|include|default)\s*:', r'(?m)^\s+(?:script|stage|template|local|project)\s*:|^\s+-\s')),
+    ("/CHANGELOG.md", "Changelog Exposed (version leak)", "info", (r'(?m)^#{1,3}\s*(?:\[|v|Version |Release )?\d+\.\d+',)),
 ]
 
+# Kept for code that wants the plain list.
+EXPOSURE_PATHS = [(p, n, s) for p, n, s, _pats in EXPOSURE_CHECKS]
 
-def _exposure_rule(path, name, severity):
+# These answer with an HTML page. Everything else on the list is a file, and an
+# HTML answer for it is the site's own page.
+_EXPOSURE_HTML = {p for p, _n, _s, pats in EXPOSURE_CHECKS
+                  if p.endswith("/") or pats in (_SWAGGERUI, _PMA, _ADMINERLOGIN, _LOGINFORM, (_PHPINFO,))
+                  or p in ("/manager/html", "/manager/status", "/jenkins/login", "/grafana/login", "/readme.html",
+                           "/server-status", "/server-info", "/graphiql", "/playground")}
+
+
+def _exposure_rule(path, name, severity, patterns):
     m = [{"type": "status", "status": [200]},
-         {"type": "size", "min_size": 50},
-         {"type": "rawfile", "path": path},
-         {"type": "not_echo", "path": path}]
-    if path in ("/admin/", "/wp-admin/"):
-        # an admin path must answer with a login page, not the homepage
-        m.append({"type": "dsl", "dsl": [
-            "contains(body[:500], 'login') or contains(body[:500], 'password') or "
-            "contains(body[:500], 'admin') or contains(body[:500], 'sign in')"]})
+         {"type": "regex", "part": "body", "regex": list(patterns), "condition": "and", "case_sensitive": True}]
+    # a page has to be a page: an npm registry answers /graphiql with the JSON of
+    # the package called graphiql
+    m.append({"type": "dsl", "dsl": ["not not_html" if path in _EXPOSURE_HTML else "not_html"]})
     return {"id": "exposure:" + path, "name": name, "severity": severity, "path": path,
             "matchers_condition": "and", "matchers": m, "source": "exposure_list",
-            "description": "HTTP 200 — {size} bytes", "on_blocked": "demote", "on_5xx": "low",
-            "fp": True}
+            "description": "HTTP 200 — {size} bytes, and the content matches this file or page",
+            "on_blocked": "demote", "fp": True, "own_page_ok": path in _EXPOSURE_HTML, "no_scrub": True}
 
 
-VULN_RULES_EXPOSURE = [_exposure_rule(p, n, s) for p, n, s in EXPOSURE_PATHS]
+VULN_RULES_EXPOSURE = [_exposure_rule(*c) for c in EXPOSURE_CHECKS]
+
+
+# ── web shells ──
+# A finding here means "you were hacked", so a page that merely talks about web
+# shells must not trigger it. Each shell is recognised by its own page title or by
+# a control only its interface has (checked against a public sample collection).
+_SHELL_SIGNS = {
+    "c99": r"(?i)<title>[^<]*\bc99(?:mad)?shell\b|!C99(?:mad)?Shell v",
+    "r57": r"(?i)<title>[^<]*\br57 ?(?:bypass )?shell\b|r57shell \d\.\d",
+    "wso": r"<title>[^<]* - WSO [\d.]+|value=['\"]?FilesMan|g\('FilesMan'",
+    "b374k": r"(?i)<title>[^<]*\bb374k\b|\bb374k(?:-shell)? \d\.\d",
+    "indoxploit": r"(?i)<title>[^<]*\bIndoXploit\b",
+    "alfa": r"(?i)<title>[^<]*\bALFA TEaM Shell\b|alfa_canruncmd|name=['\"]alfa\d+['\"]",
+    "p0wny": r"<title>p0wny@shell",
+    "mini": r"(?i)<title>[^<]*\bmini ?shell\b",
+    "marijuana": r"(?i)<title>[^<]*\bmarijuana\b",
+    "priv8": r"(?i)<title>[^<]*\bpriv8\b",
+    "phpshell": r"(?i)<title>[^<]*\bphp ?shell\b",
+    "uploader": r"(?i)<title>[^<]*\b(?:mass|simple|priv8|shell) uploader\b|>\s*Uploader by \w+",
+    "symlink": r"(?i)<title>[^<]*\b(?:symlink|bypass shell)\b",
+    "aspx": r"(?i)<title>[^<]*\b(?:ASPXSpy|ASPX Shell)\b",
+    "jsp": r"(?i)<title>[^<]*\b(?:Jsp ?Spy|JspWebShell|JSP Shell)\b",
+    "antsword": r"(?i)\bantproxy\b.*\bantsword\b",
+    "source": r"(?s)\A\s*<\?php.*(?:eval\s*\(\s*(?:base64_decode|gzinflate|str_rot13|\$_(?:POST|GET|REQUEST))|(?:system|passthru|shell_exec)\s*\(\s*\$_(?:POST|GET|REQUEST))",
+}
+_SHELL_ANY = "|".join("(?:" + (v if not v.startswith("(?i)") else "(?i:" + v[4:] + ")") + ")"
+                      for k, v in _SHELL_SIGNS.items() if k not in ("source", "antsword", "symlink", "uploader"))
+_SHELL_FORM = r"(?i)<(?:form|input|textarea)\b"
+_SHELL_CMDUI = r"""(?is)<form\b.*<input[^>]+name\s*=\s*["']?(?:cmd|command|exec|c|e)["'\s>].*<input[^>]+value\s*=\s*["']?(?:execute|run|exec|go|send|submit|ok)\b"""
+
+
+def _tighten_webshell_rules(rules):
+    for r in rules:
+        rid = r["id"]
+        if not rid.startswith("webshell-") or rid == "webshell-adminer-drop":
+            continue
+        kind = rid.split("-")[1]
+        if rid == "webshell-alfa-data":          # the folder the shell writes, seen as a listing
+            pats = [r"(?i)<title>\s*Index of [^<]*ALFA_DATA"]
+        elif rid in ("webshell-cmd-php",):
+            pats = [_SHELL_CMDUI, _SHELL_ANY]
+        elif rid in ("webshell-bypass", "webshell-uploader", "webshell-antsword-proxy"):
+            pats = [_SHELL_SIGNS[{"bypass": "symlink", "uploader": "uploader", "antsword": "antsword"}[kind]]]
+        elif kind in ("generic", "wordpress", "404", "wp"):
+            pats = [_SHELL_ANY, _SHELL_SIGNS["source"]]
+        elif kind == "filesman":
+            pats = [_SHELL_SIGNS["wso"]]
+        else:
+            pats = [_SHELL_SIGNS[kind]]
+        r["matchers"] = [_st(200), {"type": "regex", "part": "body", "regex": pats, "condition": "or", "case_sensitive": True},
+                         {"type": "regex", "part": "body", "regex": [_SHELL_FORM, r"\A\s*<\?php", r"(?i)<title>\s*Index of"]},
+                         ] + ([{"type": "not_echo", "path": r["path"]}] if kind in ("marijuana", "priv8", "phpshell", "uploader", "bypass") else [])
 
 
 def _tpl(id_, name, severity, path, matchers, description, cve=None, source="exploit_template", **kw):
@@ -6030,7 +9095,7 @@ def _rx(*pats, part="all", cond="or"):
     return {"type": "regex", "part": part, "regex": list(pats), "condition": cond}
 
 
-_RECENT = dict(source="recent_cve", usable=True, scrub_base=True, confidence="fingerprint")
+_NOTHTML = {"type": "dsl", "dsl": ["not_html"]}
 
 VULN_RULES_TEMPLATES = [
     # ── version leaks ──
@@ -6043,33 +9108,35 @@ VULN_RULES_TEMPLATES = [
          [_st(200), _rx(r"[Vv]ersion\s+\d+\.\d+", part="body"), _w("wordpress", part="body")],
          "WordPress version {v} exposed in readme.html", source="version_detection",
          extract={"regex": r"[Vv]ersion\s+(\d+\.\d+(?:\.\d+)?)", "part": "body"}),
-    _tpl("tpl-drupal-changelog", "Drupal {v} Changelog Exposed", "medium", "/CHANGELOG.txt",
-         [_st(200), _w("Drupal", part="body")], "Drupal version {v} revealed via CHANGELOG.txt",
-         extract={"regex": r"Drupal ([\d.]+)", "part": "body", "default": "unknown"}),
-    _tpl("tpl-drupal-core-changelog", "Drupal {v} Core Changelog", "medium", "/core/CHANGELOG.txt",
-         [_st(200), _w("Drupal", part="body")], "Drupal version {v} via core/CHANGELOG.txt",
-         extract={"regex": r"Drupal ([\d.]+)", "part": "body", "default": "unknown"}),
-    _tpl("tpl-joomla-manifest", "Joomla {v} Version Exposed", "medium", "/administrator/manifests/files/joomla.xml",
-         [_st(200), _rx(r"<version>[\d.]+</version>", part="body")], "Joomla version {v} exposed in manifest file",
+    _tpl("tpl-drupal-changelog", "Drupal {v} Changelog Exposed", "info", "/CHANGELOG.txt",
+         [_st(200), _rx(r"(?m)^Drupal \d+\.\d+", part="body"), _NOTHTML], "Drupal version {v} revealed via CHANGELOG.txt",
+         extract={"regex": r"(?m)^Drupal ([\d.]+)", "part": "body"}),
+    _tpl("tpl-drupal-core-changelog", "Drupal {v} Core Changelog", "info", "/core/CHANGELOG.txt",
+         [_st(200), _rx(r"(?m)^Drupal \d+\.\d+", part="body"), _NOTHTML], "Drupal version {v} via core/CHANGELOG.txt",
+         extract={"regex": r"(?m)^Drupal ([\d.]+)", "part": "body"}),
+    _tpl("tpl-joomla-manifest", "Joomla {v} Version Exposed", "info", "/administrator/manifests/files/joomla.xml",
+         [_st(200), _rx(r"<version>[\d.]+</version>", part="body"), _rx(r"(?i)joomla", part="body")], "Joomla version {v} exposed in its manifest file",
          extract={"regex": r"<version>([\d.]+)</version>", "part": "body"}, group="joomla-version"),
-    _tpl("tpl-joomla-lang", "Joomla {v} Version Exposed", "medium", "/language/en-GB/en-GB.xml",
-         [_st(200), _rx(r"<version>[\d.]+</version>", part="body")], "Joomla version {v} exposed in manifest file",
+    _tpl("tpl-joomla-lang", "Joomla {v} Version Exposed", "info", "/language/en-GB/en-GB.xml",
+         [_st(200), _rx(r"<version>[\d.]+</version>", part="body"), _rx(r"(?i)joomla", part="body")], "Joomla version {v} exposed in its language file",
          extract={"regex": r"<version>([\d.]+)</version>", "part": "body"}, group="joomla-version"),
-    _tpl("tpl-magento-version", "Magento Version Exposed", "medium", "/magento_version",
-         [_st(200), _w("magento", part="body")], "Magento version info: {body100}"),
-    _tpl("tpl-magento-release-notes", "Magento Release Notes Exposed", "medium", "/RELEASE_NOTES.txt",
-         [_st(200), _w("Magento", part="body")], "Magento version leaked via RELEASE_NOTES.txt"),
+    _tpl("tpl-magento-version", "Magento Version Exposed", "info", "/magento_version",
+         [_st(200), _rx(r"\A\s*Magento/\d", part="body")], "Magento version info: {body100}"),
+    _tpl("tpl-magento-release-notes", "Magento Release Notes Exposed", "info", "/RELEASE_NOTES.txt",
+         [_st(200), _NOTHTML, _rx(r"(?im)^.{0,20}\b(?:Magento|Release Notes)\b.{0,40}\d+\.\d+", part="body"), _w("Magento", part="body")],
+         "Magento version leaked via RELEASE_NOTES.txt"),
     _tpl("tpl-laravel-ignition-health", "Laravel Ignition Health Check", "high", "/_ignition/health-check",
-         [_st(200), _w("laravel", "ignition", part="body")], "Laravel Ignition debug endpoint is exposed"),
-    _tpl("tpl-laravel-ignition-rce", "Laravel Ignition RCE Endpoint", "critical", "/_ignition/execute-solution",
-         [_st(200, 405, 500), _w("ignition", part="body")],
-         "Laravel Ignition /_ignition/execute-solution potentially exposed (CVE-2021-3129)", cve="CVE-2021-3129"),
-    _tpl("tpl-spring-info", "Spring Boot /info Exposed (v{v})", "medium", "/info",
-         [_st(200), _rx(r'^\s*\{', part="body"), _rx(r'"build"\s*:', r'spring', part="body")],
-         "Spring Boot /info endpoint exposes version: {v}",
+         [_st(200), _rx(r'"can_execute_commands"\s*:', part="body")], "The Laravel Ignition debug endpoint is exposed (debug mode is on)"),
+    _tpl("tpl-laravel-ignition-rce", "Laravel Ignition execute-solution Reachable", "high", "/_ignition/execute-solution",
+         [_st(405, 500), _w("MethodNotAllowedHttpException", part="body"), _rx(r"window\.ignite|window\.data\s*=|flareapp\.io|Ignition", part="body")],
+         "The Ignition route that CVE-2021-3129 abuses exists here and debug mode is on. Ignition before 2.5.2 is "
+         "vulnerable: check the installed version", confidence="fingerprint", own_page_ok=True),
+    _tpl("tpl-spring-info", "Spring Boot /info Exposed (v{v})", "low", "/info",
+         [_st(200), _rx(r'^\s*\{', part="body"), _rx(r'"build"\s*:\s*\{[^}]*"(?:artifact|group|time)"\s*:', part="body")],
+         "The Spring Boot /info endpoint exposes the build and its version: {v}",
          extract={"regex": r'"version"\s*:\s*"([^"]+)"', "part": "body", "default": "unknown"}),
     _tpl("tpl-struts-webconsole", "Apache Struts Webconsole Exposed", "critical", "/struts/webconsole.html",
-         [_st(200), _w("struts", "ognl", part="body")], "Apache Struts developer console is accessible"),
+         [_st(200), _w("Welcome to the OGNL console!", "wc-command", part="body")], "The Apache Struts developer console is accessible"),
     # ── CVE checks ──
     _tpl("tpl-struts-ognl-rce", "Apache Struts RCE (CVE-2017-5638)", "critical", "/",
          [{"type": "status", "status": [400], "negative": True}, _rx(r"uid=\d+\(", part="body")],
@@ -6079,239 +9146,277 @@ VULN_RULES_TEMPLATES = [
          "/cgi-bin/.%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd",
          [_st(200), _rx(r"root:.*:0:0:", part="body")], "Apache 2.4.49 path traversal - /etc/passwd readable",
          cve="CVE-2021-41773", raw=True),
-    _tpl("tpl-log4j-java", "Log4j / Java Server Detected (CVE-2021-44228 Risk)", "high", "/",
-         [_rx(r"(?im)^(server|x-powered-by):.*\b(java|spring|tomcat|jetty|wildfly|jboss)\b", part="header")],
-         "Java-based server detected — verify Log4Shell (CVE-2021-44228) is patched", cve="CVE-2021-44228"),
-    _tpl("tpl-php-fpm-rce", "PHP-FPM Nginx RCE (CVE-2019-11043)", "critical", "/index.php%0a",
-         [_st(200), _rx(r"(?im)^content-type:.*php", part="header")], "PHP-FPM Nginx path info bug may allow RCE",
-         cve="CVE-2019-11043"),
+    _tpl("tpl-log4j-java", "Java Application Server in Use", "info", "/",
+         [_rx(r"(?im)^(server|x-powered-by):.*\b(tomcat|coyote|jetty|wildfly|jboss|servlet|undertow)\b", part="header")],
+         "A Java application server answers here. Its header says nothing about Log4j: if the app logs through Log4j 2, "
+         "make sure it runs 2.17.1 or later", confidence="fingerprint"),
     _tpl("tpl-drupalgeddon2", "Drupalgeddon2 RCE (CVE-2018-7600)", "critical",
          "/user/register?element_parents=account/mail/%23value&ajax_form=1&_wrapper_format=drupal_ajax",
-         [_st(200, 500), _w("PWNED", "drupalgeddon", part="body")], "Drupal 6/7/8 remote code execution via form API",
+         # the marker is split in the command, so an echoed request body can't match
+         [_st(200, 500), _w("KUMO-PWNED-7600", part="body")], "Drupal 8 remote code execution via the form API",
          cve="CVE-2018-7600", method="POST", report_path="/user/register",
          headers={"Content-Type": "application/x-www-form-urlencoded"},
-         body="form_id=user_register_form&_drupal_ajax=1&mail%5B%23post_render%5D%5B%5D=exec&mail%5B%23type%5D=markup&mail%5B%23markup%5D=echo+PWNED"),
+         body="form_id=user_register_form&_drupal_ajax=1&mail%5B%23post_render%5D%5B%5D=exec&mail%5B%23type%5D=markup&mail%5B%23markup%5D=echo+KUMO-PWNED-%24%28%287000%2B600%29%29"),
     _tpl("tpl-weblogic-console-bypass", "Oracle WebLogic Console Bypass (CVE-2020-14882)", "critical",
          "/console/images/%252E%252E%252Fconsole.portal",
-         [_st(200), _w("WebLogic", part="body")], "Oracle WebLogic Server unauthenticated admin console access",
-         cve="CVE-2020-14882"),
-    _tpl("tpl-confluence-ognl", "Confluence OGNL RCE (CVE-2022-26134)", "critical",
-         "/%24%7B%40java.lang.Runtime%40getRuntime%28%29.exec%28%22id%22%29%7D/",
-         [_st(200, 400), _w("Confluence", "Atlassian", part="body")], "Atlassian Confluence OGNL injection RCE",
-         cve="CVE-2022-26134"),
-    _tpl("tpl-confluence-26084", "Confluence Server Exposed (CVE-2021-26084 Risk)", "high",
-         "/pages/doenterpagevariables.action",
-         [_st(200, 302), _w("confluence", "atlassian", part="body")],
-         "Confluence Server detected — check for CVE-2021-26084 OGNL injection", cve="CVE-2021-26084"),
+         [_st(200), _w("ADMINCONSOLESESSION", part="header"), _rx(r"WebLogic Server Administration Console|console\.portal\?_nfpb", part="body"),
+          {"type": "word", "part": "body", "words": ["j_security_check", 'name="j_password"'], "condition": "or", "negative": True}],
+         "The Oracle WebLogic admin console opens without a login", cve="CVE-2020-14882", raw=True),
+    _tpl("tpl-confluence-ognl", "Confluence OGNL RCE (CVE-2022-26134)", "critical", "/login.action",
+         [_st(200), _rx(r'name="ajs-version-number"', part="body"),
+          {"type": "version", "part": "body", "regex": r'name="ajs-version-number"\s+content="([\d.]+)"',
+           "affected": [("1.3.0", "7.4.17"), ("7.13.0", "7.13.7"), ("7.14.0", "7.14.3"), ("7.15.0", "7.15.2"),
+                        ("7.16.0", "7.16.4"), ("7.17.0", "7.17.4"), ("7.18.0", "7.18.1")]}],
+         "Confluence {v} is in the affected range of the unauthenticated OGNL injection", cve="CVE-2022-26134",
+         extract={"regex": r'name="ajs-version-number"\s+content="([\d.]+)"', "part": "body"},
+         confidence="version-inference", own_page_ok=True),
+    _tpl("tpl-confluence-26084", "Confluence Login Page ({v})", "info", "/login.action",
+         [_st(200), _rx(r'name="ajs-version-number"', part="body")], "Atlassian Confluence {v} answers here",
+         extract={"regex": r'name="ajs-version-number"\s+content="([\d.]+)"', "part": "body", "default": "unknown"},
+         confidence="fingerprint", own_page_ok=True),
     _tpl("tpl-tomcat-cgi-rce", "Tomcat CGI RCE (CVE-2019-0232)", "critical", "/cgi-bin/test.bat?&dir",
-         [_st(200), _w("Directory of", "Volume in drive", part="body")], "Apache Tomcat CGI enableCmdLineArguments RCE",
-         cve="CVE-2019-0232"),
+         [_st(200), _rx(r"Volume in drive \w", part="body"), _rx(r"Directory of \w:\\", part="body")],
+         "Apache Tomcat CGI enableCmdLineArguments RCE", cve="CVE-2019-0232"),
     # ── unauthenticated admin APIs ──
-    _tpl("tpl-jenkins-api", "Jenkins Unauthenticated API Access", "critical", "/jenkins/api/json",
-         [_st(200), _w("hudson", "jenkins", part="body")],
-         "Jenkins API accessible without authentication — full system compromise risk"),
-    _tpl("tpl-jenkins-root-api", "Jenkins Root API Anonymous Access", "critical", "/api/json",
-         [_st(200), _w("Jenkins", "hudson", part="body")], "Jenkins root API accessible without auth"),
-    _tpl("tpl-grafana-health", "Grafana API Accessible (v{v})", "high", "/api/health",
-         [_st(200), _rx(r'^\s*\{', part="body"), _rx(r'"database"\s*:', r'grafana', part="body")],
-         "Grafana health endpoint accessible — version {v}",
-         extract={"regex": r'"version"\s*:\s*"([^"]+)"', "part": "body", "default": "unknown"}),
-    _tpl("tpl-kibana", "Kibana Dashboard Exposed", "high", "/app/kibana",
-         [_st(200), _w("kibana", part="body")], "Kibana is accessible — may expose Elasticsearch data"),
+    _tpl("tpl-jenkins-api", "Jenkins Anonymous Read Access", "high", "/jenkins/api/json", [_st(200), _rx(r'"_class"\s*:\s*"hudson\.model\.Hudson"', part="body"), _rx(r'"jobs"\s*:\s*\[', part="body")],
+         "The Jenkins API lists jobs without a login", group="jenkins-anon"),
+    _tpl("tpl-jenkins-root-api", "Jenkins Anonymous Read Access", "high", "/api/json", [_st(200), _rx(r'"_class"\s*:\s*"hudson\.model\.Hudson"', part="body"), _rx(r'"jobs"\s*:\s*\[', part="body")],
+         "The Jenkins API lists jobs without a login", group="jenkins-anon"),
     _tpl("tpl-elasticsearch", "Elasticsearch Exposed (v{v})", "critical", "/",
-         [_st(200), _rx(r'"cluster_name"\s*:', part="body")],
-         "Elasticsearch {v} cluster accessible without auth — full data exposure", port=9200, schemes=("http",),
+         [_st(200), _rx(r'"cluster_name"\s*:', part="body"), _rx(r'"lucene_version"\s*:|You Know, for Search', part="body")],
+         "Elasticsearch {v} answers without a login", port=9200, schemes=("http",),
          extract={"regex": r'"number"\s*:\s*"([^"]+)"', "part": "body", "default": "unknown"}),
-    _tpl("tpl-mongo-express", "Mongo Express Exposed", "critical", "/db/admin/",
-         [_st(200), _w("mongo", part="body")], "Mongo Express web interface is accessible — full database access"),
-    _tpl("tpl-hadoop-yarn", "Hadoop YARN REST API Exposed", "critical", "/ws/v1/cluster/info",
-         [_st(200), _w("hadoop", "yarn", "clusterInfo", part="body")],
-         "Hadoop YARN ResourceManager API is accessible — potential RCE via app submission", schemes=("http",)),
-    _tpl("tpl-consul-agent", "Consul Agent API Exposed", "critical", "/v1/agent/self",
-         [_st(200), _w("consul", "NodeName", part="body")],
-         "HashiCorp Consul agent API is accessible without authentication", schemes=("http",)),
+    _tpl("tpl-mongo-express", "Mongo Express Open Without a Login", "critical", "/db/admin/",
+         [_st(200), _rx(r"<title>[^<]*[Mm]ongo.?[Ee]xpress[^<]*</title>", part="body")], "Mongo Express gives full database access"),
+    _tpl("tpl-hadoop-yarn", "Hadoop YARN REST API Exposed", "high", "/ws/v1/cluster/info",
+         [_st(200), _rx(r'"clusterInfo"\s*:|<clusterInfo>', part="body"), _rx(r"resourceManagerVersion|hadoopVersion", part="body")],
+         "The Hadoop YARN ResourceManager API answers without a login. If it also accepts applications, that is code execution",
+         schemes=("http",)),
+    _tpl("tpl-consul-agent", "Consul Agent API Exposed", "high", "/v1/agent/self",
+         [_st(200), _w('"Datacenter":', '"NodeName":', part="body", cond="and"), _rx(r'"(?:Revision|PrimaryDatacenter)"\s*:', part="body")],
+         "The HashiCorp Consul agent API answers without a token", schemes=("http",)),
     # ── misconfiguration ──
-    _tpl("tpl-cors-wildcard-creds", "CORS Wildcard + Credentials (Critical)", "critical", "/api/",
+    _tpl("tpl-cors-wildcard-creds", "CORS Wildcard With Credentials", "low", "/api/",
          [_rx(r"(?im)^access-control-allow-origin:\s*\*\s*$", part="header"),
           _rx(r"(?im)^access-control-allow-credentials:\s*true", part="header")],
-         "Access-Control-Allow-Origin: * with Credentials: true — authentication bypass risk",
-         headers={"Origin": "https://evil.com"}, group="cors-api", root_ok=True),
-    _tpl("tpl-cors-reflect", "CORS Arbitrary Origin Reflected", "high", "/api/",
-         [_rx(r"(?im)^access-control-allow-origin:\s*https://evil\.com", part="header")],
-         "CORS reflects arbitrary Origin: https://evil.com — potential credential theft",
-         headers={"Origin": "https://evil.com"}, group="cors-api", root_ok=True),
-    _tpl("tpl-http-trace", "HTTP TRACE Method Enabled", "medium", "/",
-         [_st(200), _w("trace-test-kumo", part="body")],
-         "TRACE method enabled — XST (Cross-Site Tracing) attack possible", method="TRACE",
+         "Access-Control-Allow-Origin: * together with Credentials: true. Browsers refuse that pair, so nothing is readable "
+         "with a login, but it shows a policy that was not thought through",
+         headers={"Origin": "https://evil.com"}, group="cors-api", root_ok=True, own_page_ok=True, any_status=True),
+    _tpl("tpl-cors-reflect-creds", "CORS Trusts Any Origin With Credentials", "high", "/api/",
+         [_rx(r"(?im)^access-control-allow-origin:\s*https://evil\.com\s*$", part="header"),
+          _rx(r"(?im)^access-control-allow-credentials:\s*true", part="header")],
+         "The server repeats any Origin and allows credentials: another site can read a logged-in user's answers",
+         headers={"Origin": "https://evil.com"}, group="cors-api", root_ok=True, own_page_ok=True, any_status=True),
+    _tpl("tpl-cors-reflect", "CORS Repeats Any Origin (no credentials)", "low", "/api/",
+         [_rx(r"(?im)^access-control-allow-origin:\s*https://evil\.com\s*$", part="header")],
+         "The server repeats any Origin but doesn't allow credentials, so other sites only read what is public",
+         headers={"Origin": "https://evil.com"}, group="cors-api", root_ok=True, own_page_ok=True, any_status=True),
+    _tpl("tpl-http-trace", "HTTP TRACE Method Enabled", "low", "/",
+         [_st(200), _rx(r"(?i)\ATRACE / HTTP/1", part="body"), _w("trace-test-kumo", part="body")],
+         "TRACE answers with the request it received. Modern browsers can't send it, so the risk is low", method="TRACE",
          headers={"X-Custom-Header": "trace-test-kumo"}),
-    _tpl("tpl-host-header-injection", "Host Header Injection", "high", "/",
-         [_st(200), _w("kumo-evil.example", part="body")],
-         "Server reflects arbitrary Host header value — password reset poisoning risk",
+    # A redirect to https://$host is what every nginx does, so only links in a page count
+    _tpl("tpl-host-header-injection", "Host Header Used in Links", "low", "/",
+         [_st(200),
+          _rx(r"""(?i)(?:href|src|action|content)\s*=\s*["']?(?:https?:)?//kumo-evil\.example""")],
+         "The server builds links from the Host header it receives. If password reset mails or a cache use it, that is poisoning",
          headers={"Host": "kumo-evil.example"}),
     _tpl("tpl-werkzeug-console", "Werkzeug Debugger Console Exposed", "high", "/console",
          [_st(200), _w("Werkzeug Debugger", part="body"), _rx(r"EVALEX\s*=\s*true", r"CONSOLE_MODE\s*=\s*true", part="body")],
          "The Werkzeug interactive debugger is reachable (Flask or Werkzeug running with debug=True). It runs Python "
          "code once its PIN is known, and the PIN can often be derived from information the app leaks. Turn debug off "
          "in production", own_page_ok=True, root_ok=True),
-    _tpl("tpl-clickjacking", "Clickjacking — No X-Frame-Options", "medium", "/",
-         [_st(200), {"type": "regex", "part": "header", "regex": [r"(?im)^x-frame-options:", r"frame-ancestors"],
-                     "negative": True}],
-         "No X-Frame-Options or CSP frame-ancestors — site can be embedded in iframes"),
+    _tpl("tpl-clickjacking", "Clickjacking: No X-Frame-Options", "low", "/",
+         [_st(200), {"type": "word", "part": "content_type", "words": ["text/html"]},
+          {"type": "regex", "part": "header", "regex": [r"(?im)^x-frame-options:", r"frame-ancestors"], "negative": True},
+          {"type": "regex", "part": "body", "regex": [r"(?i)<(?:form|input|button)\b"]}],
+         "No X-Frame-Options and no CSP frame-ancestors on a page with a form or button: it can be framed"),
 ]
 
-# WordPress plugins with a history of mass exploitation: the plugin's own
-# readme.txt proves it is installed (a directory answer alone proves nothing).
+# WordPress plugins with a history of mass exploitation. Being installed is not a
+# vulnerability: the CVE is only reported when the "Stable tag" in the plugin's
+# readme is inside the affected range (ranges from NVD). Otherwise it's an info line.
+#   slug, name, severity, CVE, [(first affected or None, first fixed)], what it is
 _WP_PLUGIN_CHECKS = [
-    ("all-in-one-seo-pack", "All-in-One SEO", "medium", "AIOSEO plugin detected — check for SQLi CVEs", "CVE-2022-0422"),
-    ("contact-form-7", "Contact Form 7", "medium", "CF7 detected — check for file upload bypass", "CVE-2020-35489"),
-    ("wp-file-manager", "WP File Manager", "critical", "WP File Manager plugin detected — unauthenticated file upload (CVE-2020-25213)", "CVE-2020-25213"),
-    ("duplicator/installer", "Duplicator Installer", "critical", "Duplicator installer left accessible — info disclosure", "CVE-2020-11738"),
-    ("woocommerce", "WooCommerce", "info", "WooCommerce detected — ensure updated to latest version", None),
-    ("elementor", "Elementor", "info", "Elementor detected — check for stored XSS CVEs", None),
-    ("revslider", "Revolution Slider", "critical", "Revolution Slider detected — LFI/arbitrary file read", "CVE-2014-9734"),
-    ("gravityforms", "Gravity Forms", "medium", "Gravity Forms detected — check for unauthenticated file upload", None),
-    ("backup-backup", "Backup Migration", "high", "Backup plugin detected — path traversal vulnerability", "CVE-2023-6553"),
-    ("wp-automatic", "WP Automatic", "critical", "WP Automatic plugin detected — SQLi vulnerability", "CVE-2024-27956"),
-    ("litespeed-cache", "LiteSpeed Cache", "high", "LiteSpeed Cache detected — unauthenticated account takeover", "CVE-2024-28000"),
-    ("really-simple-ssl", "Really Simple SSL", "critical", "Really Simple SSL detected — auth bypass (2FA bypass)", "CVE-2024-10924"),
-    ("the-events-calendar", "The Events Calendar", "medium", "Events Calendar detected — SQLi vulnerability", "CVE-2024-8275"),
-    ("anti-spam", "Formidable Forms/Anti-Spam", "high", "Plugin detected — check for privilege escalation", None),
-    ("wpforms-lite", "WPForms", "medium", "WPForms detected — check for email injection", None),
+    ("all-in-one-seo-pack", "All in One SEO", "medium", "CVE-2021-25036", [(None, "4.1.5.3")], "privilege escalation for any logged-in user"),
+    ("contact-form-7", "Contact Form 7", "medium", "CVE-2020-35489", [(None, "5.3.2")], "file name check bypass in uploads"),
+    ("wp-file-manager", "WP File Manager", "critical", "CVE-2020-25213", [(None, "6.9")], "unauthenticated file upload and code execution"),
+    ("duplicator", "Duplicator", "high", "CVE-2020-11738", [(None, "1.3.28")], "unauthenticated file read"),
+    ("woocommerce", "WooCommerce", None, None, [], ""),
+    ("elementor", "Elementor", None, None, [], ""),
+    ("revslider", "Slider Revolution", "high", "CVE-2014-9734", [(None, "4.2")], "unauthenticated file read"),
+    ("gravityforms", "Gravity Forms", None, None, [], ""),
+    ("backup-backup", "Backup Migration", "critical", "CVE-2023-6553", [(None, "1.3.8")], "unauthenticated code execution"),
+    ("wp-automatic", "WP Automatic", "critical", "CVE-2024-27956", [(None, "3.92.1")], "unauthenticated SQL injection"),
+    ("litespeed-cache", "LiteSpeed Cache", "critical", "CVE-2024-28000", [("1.9", "6.4")], "unauthenticated takeover of an admin account"),
+    ("really-simple-ssl", "Really Simple Security", "high", "CVE-2024-10924", [("9.0.0", "9.1.2")], "login bypass when two-factor login is on"),
+    ("the-events-calendar", "The Events Calendar", "medium", "CVE-2024-8275", [(None, "6.6.4.1")], "SQL injection on sites whose code calls tribe_has_next_event()"),
+    ("wpforms-lite", "WPForms", None, None, [], ""),
 ]
-for _slug, _pname, _sev, _desc, _cve in _WP_PLUGIN_CHECKS:
+_WP_STABLE_TAG = r"(?im)^\s*\**\s*Stable tag:\**\s*v?(\d[\d.]*)"
+for _slug, _pname, _sev, _cve, _aff, _what in _WP_PLUGIN_CHECKS:
     _base = f"/wp-content/plugins/{_slug}/"
+    _isreadme = [_st(200), _NOTHTML, _rx(r"(?m)^=== .+ ===", part="body"),
+                 _rx(r"(?im)^\W*(?:stable tag|contributors|requires at least)\W*:", part="body")]
+    if _cve:
+        VULN_RULES_TEMPLATES.append(_tpl(
+            f"tpl-wp-plugin-{_slug}", _pname + " {v}: vulnerable version", _sev, _base + "readme.txt",
+            _isreadme + [{"type": "version", "part": "body", "regex": _WP_STABLE_TAG, "affected": _aff}],
+            f"{_pname} {{v}} is below {_aff[-1][1]}, the release that fixed {_what}. The version comes from readme.txt",
+            cve=_cve, source="wp_plugin_cve", group=f"wp-plugin-{_slug}", report_path=_base,
+            confidence="version-inference", extract={"regex": _WP_STABLE_TAG, "part": "body"}))
     VULN_RULES_TEMPLATES.append(_tpl(
-        f"tpl-wp-plugin-{_slug.replace('/', '-')}", f"{_pname} Plugin Detected", _sev, _base + "readme.txt",
-        [_st(200), {"type": "dsl", "dsl": ["not_html"]},
-         _rx(r"(?i)(stable tag:|=== .+ ===|contributors:|plugin name:)", part="body")],
-        _desc, cve=_cve, source="wp_plugin_cve", group=f"wp-plugin-{_slug}", report_path=_base))
+        f"tpl-wp-plugin-{_slug}-installed", _pname + " Plugin Installed ({v})", "info", _base + "readme.txt", _isreadme,
+        f"{_pname} {{v}} is installed. No known-vulnerable version was matched", source="wp_plugin_cve",
+        group=f"wp-plugin-{_slug}", report_path=_base,
+        extract={"regex": _WP_STABLE_TAG, "part": "body", "default": "version not shown"}))
     VULN_RULES_TEMPLATES.append(_tpl(
-        f"tpl-wp-plugin-{_slug.replace('/', '-')}-index", f"{_pname} Plugin Detected", _sev, _base,
-        [_st(200), _rx(r"(?i)index of .*/wp-content/plugins", part="body")],
-        _desc, cve=_cve, source="wp_plugin_cve", group=f"wp-plugin-{_slug}"))
+        f"tpl-wp-plugin-{_slug}-index", f"{_pname} Plugin Directory Listing", "info", _base,
+        [_st(200), _rx(r"(?i)<title>\s*index of [^<]*/wp-content/plugins/", part="body")],
+        f"The plugin directory of {_pname} is listed, so the plugin is installed", source="wp_plugin_cve",
+        group=f"wp-plugin-{_slug}", own_page_ok=True, no_scrub=True))
 
-# ── recent, actively exploited CVEs (2024-2026): fingerprint the product ──
+# ── recent, actively exploited CVEs (2024-2026) ──
+# Seeing the product is not seeing the bug. With a readable version these compare
+# it with the affected range; without one they are info lines that name the CVE
+# worth checking, and never carry its severity.
+_PANEL = dict(source="recent_cve", usable=True, scrub_base=True, confidence="fingerprint", own_page_ok=True)
+_VERSIONED = dict(source="recent_cve", confidence="version-inference", own_page_ok=True)
+
+
+def _ver(regex, affected, part="body"):
+    return {"type": "version", "part": part, "regex": regex, "affected": affected}
+
+
+_RC_JSONVER = r'"version"\s*:\s*"v?([\d.]+)'
+_JENKINS_HDR = r"(?im)^x-jenkins:\s*([\d.]+)"
+_AEM = _rx(r"""(?:href|src)=["']/(?:etc\.clientlibs|libs/(?:granite|cq))/""", r"<title>[^<]*(?:AEM Sign In|Adobe Experience Manager)",
+           r"(?i)Adobe Experience Manager Web Console", part="body")
+_CPANEL_NOTE = ("CVE-2026-41940 (login bypass, exploited) is fixed in 86.0.41, 110.0.97, 118.0.63, 124.0.35, 126.0.54, "
+                "130.0.19, 132.0.29, 134.0.20 and 136.0.5. The build isn't visible from here: check it with "
+                "/usr/local/cpanel/cpanel -V")
+
 VULN_RULES_TEMPLATES += [
-    _tpl("rc-cpanel-2083", "cPanel Login Panel Exposed", "high", "/login/",
-         [_w("cpsrvd", "cpanel", "whostmgr", "whm login")],
-         "cPanel exposed on port 2083. All builds after 11.40 are affected by a pre-auth authentication bypass "
-         "actively exploited in the wild — verify the host runs a patched cPanel build (>= 11.130 / 110.0.114 for EOL OSes)",
-         cve="CVE-2026-41940", port=2083, schemes=("https",), group="cpanel-login", **{**_RECENT, "usable": False}),
-    _tpl("rc-cpanel-2087", "WHM Login Panel Exposed", "high", "/login/",
-         [_w("cpsrvd", "cpanel", "whostmgr", "whm login")],
-         "WHM exposed on port 2087. All builds after 11.40 are affected by a pre-auth authentication bypass "
-         "actively exploited in the wild — verify the host runs a patched cPanel build (>= 11.130 / 110.0.114 for EOL OSes)",
-         cve="CVE-2026-41940", port=2087, schemes=("https",), group="cpanel-login", **{**_RECENT, "usable": False}),
-    _tpl("rc-fortiweb", "FortiWeb Management Exposed", "high", "/remote/login", [_w("fortiweb")],
-         "FortiWeb interface exposed. Verify patch for the actively-exploited authentication bypass / path traversal (CISA KEV)",
-         cve="CVE-2025-64446", group="fortinet", **_RECENT),
-    _tpl("rc-fortinet", "Fortinet Portal Exposed", "medium", "/remote/login", [_w("fortigate", "fortios", "fortinet")],
-         "Fortinet SSL-VPN / management portal exposed. Review against recent FortiOS KEVs and confirm current firmware",
-         group="fortinet", **_RECENT),
-    _tpl("rc-fortiweb-login", "FortiWeb Management Exposed", "high", "/login", [_w("fortiweb")],
-         "FortiWeb interface exposed. Verify patch for the actively-exploited authentication bypass / path traversal (CISA KEV)",
-         cve="CVE-2025-64446", group="fortinet", **_RECENT),
-    _tpl("rc-fortinet-login", "Fortinet Portal Exposed", "medium", "/login", [_w("fortigate", "fortios", "fortinet")],
-         "Fortinet SSL-VPN / management portal exposed. Review against recent FortiOS KEVs and confirm current firmware",
-         group="fortinet", **_RECENT),
-    _tpl("rc-ivanti-epmm", "Ivanti EPMM (MobileIron) Exposed", "high", "/mifs/login.jsp",
-         [_w("ivanti", "mobileiron")],
-         "Ivanti EPMM (MobileIron) endpoint reachable. Verify patch level — recent Ivanti RCE/auth chains are on CISA KEV",
-         cve="CVE-2025-4427", group="ivanti", **_RECENT),
-    _tpl("rc-ivanti-ics", "Ivanti Connect Secure Exposed", "high", "/dana-na/auth/url_default/welcome.cgi",
-         [_w("ivanti", "pulse secure", "connect secure")],
-         "Ivanti Connect Secure endpoint reachable. Verify patch level — recent Ivanti RCE/auth chains are on CISA KEV",
-         cve="CVE-2025-22457", group="ivanti", **_RECENT),
-    _tpl("rc-paloalto-gp", "Palo Alto PAN-OS / GlobalProtect Exposed", "high", "/global-protect/login.esp",
-         [_w("globalprotect", "pan-os", "palo alto")],
-         "PAN-OS management / GlobalProtect portal exposed. Verify patch for the management-interface authentication bypass (CISA KEV)",
-         cve="CVE-2025-0108", group="paloalto", **_RECENT),
-    _tpl("rc-paloalto-mgmt", "Palo Alto PAN-OS / GlobalProtect Exposed", "high", "/php/login.php",
-         [_w("globalprotect", "pan-os", "palo alto")],
-         "PAN-OS management / GlobalProtect portal exposed. Verify patch for the management-interface authentication bypass (CISA KEV)",
-         cve="CVE-2025-0108", group="paloalto", **_RECENT),
-    _tpl("rc-crushftp", "CrushFTP Web Interface Exposed", "high", "/WebInterface/login.html", [_w("crushftp")],
-         "CrushFTP admin interface exposed. Verify patch for the unauthenticated auth-bypass / account-takeover flaw (CISA KEV)",
-         cve="CVE-2025-31161", **_RECENT),
-    _tpl("rc-craftcms", "Craft CMS Detected", "high", "/", [_w("craft cms", "craftcms", part="header")],
-         "Craft CMS fingerprinted via headers. Verify patch for the unauthenticated RCE in the asset-transform / image endpoint",
-         cve="CVE-2025-32432", source="recent_cve", confidence="fingerprint"),
-    _tpl("rc-sap-netweaver", "SAP NetWeaver Visual Composer Endpoint Exposed", "critical",
-         "/developmentserver/metadatauploader",
-         [_st(200, 405), _w("netweaver", "visual composer", "com.sap", "sap ")],
-         "The Visual Composer metadata-uploader endpoint is reachable. This is the vector for an unauthenticated "
-         "file-upload RCE actively exploited in the wild (CISA KEV) — confirm the SAP note is applied",
-         cve="CVE-2025-31324", **_RECENT),
-    _tpl("rc-tomcat", "Apache Tomcat Detected ({v})", "medium", "/docs/",
-         [_w("Apache Tomcat", "Apache-Coyote")],
-         "Tomcat fingerprinted. If the default servlet allows writes, versions before 9.0.99 / 10.1.35 / 11.0.3 "
-         "are vulnerable to a partial-PUT deserialization RCE", cve="CVE-2025-24813",
-         extract={"regex": r"Apache Tomcat/?[ ]?([\d.]+)", "part": "all", "default": "unknown"},
+    _tpl("rc-cpanel-2083", "cPanel Login Reachable", "info", "/login/",
+         [_w("<title>cPanel Login</title>", part="body")], _CPANEL_NOTE,
+         port=2083, schemes=("https",), group="cpanel-login", **{**_PANEL, "usable": False}),
+    _tpl("rc-cpanel-2087", "WHM Login Reachable", "low", "/login/",
+         [_w("<title>WHM Login</title>", part="body")], "WHM is the server's root panel. " + _CPANEL_NOTE,
+         port=2087, schemes=("https",), group="cpanel-login", **{**_PANEL, "usable": False}),
+    _tpl("rc-fortiweb-login", "FortiWeb Management Login Reachable", "low", "/login",
+         [_st(200), _w("Please login", "ftnt-fortinet-grid", part="body", cond="and")],
+         "A FortiWeb admin login faces the internet. Check its firmware against CVE-2025-64446 (exploited)",
+         group="fortinet", **_PANEL),
+    _tpl("rc-fortinet", "Fortinet SSL-VPN Portal Reachable", "info", "/remote/login",
+         [_st(200), _rx(r"/remote/logincheck|/remote/fgt_lang|sslvpn_login|fgt_lang\b", part="body")],
+         "A FortiGate SSL-VPN portal answers here. Keep FortiOS current", group="fortinet", **_PANEL),
+    _tpl("rc-ivanti-epmm", "Ivanti EPMM (MobileIron) Reachable", "info", "/mifs/login.jsp",
+         [_st(200), _w("MobileIron Admin Portal", "MobileIron User Portal", "whitelabel/mobileiron/img/favicon.ico",
+                       "Ivanti Endpoint Manager Mobile", "Ivanti EPMM", part="body")],
+         "Ivanti EPMM answers here. Check its version against CVE-2025-4427 and CVE-2025-4428 (exploited)", group="ivanti", **_PANEL),
+    _tpl("rc-ivanti-ics-old", "Ivanti Connect Secure {v}: vulnerable version", "critical", "/dana-na/auth/url_admin/welcome.cgi?type=inter",
+         [_st(200), _ver(r'(?i)name="productversion"\s+value="([\d.]+)"', [(None, "22.7.2.3981")])],
+         "Ivanti Connect Secure {v} is below 22.7.2.3981, the build that fixed an unauthenticated buffer overflow (exploited)",
+         cve="CVE-2025-22457", group="ivanti",
+         extract={"regex": r'(?i)name="productversion"\s+value="([\d.]+)"', "part": "body"}, **_VERSIONED),
+    _tpl("rc-ivanti-ics", "Ivanti Connect Secure Reachable", "info", "/dana-na/auth/url_default/welcome.cgi",
+         [_st(200), _rx(r"<title>\s*(?:Ivanti|Pulse) Connect Secure\s*</title>|/dana-na/css/ds\.js|dana-na/imgs/", part="body")],
+         "An Ivanti Connect Secure VPN answers here. Check its version against CVE-2025-22457 (exploited)", group="ivanti", **_PANEL),
+    _tpl("rc-paloalto-gp", "GlobalProtect Portal Reachable", "info", "/global-protect/login.esp",
+         [_st(200), _rx(r"(?i)<title>\s*GlobalProtect Portal\s*</title>", part="body")],
+         "A Palo Alto GlobalProtect portal answers here. It is meant to be public; keep PAN-OS current", group="paloalto", **_PANEL),
+    _tpl("rc-paloalto-mgmt", "PAN-OS Management Login Reachable", "medium", "/php/login.php",
+         [_st(200), _rx(r"(?i)Pan\.base|/js/Pan\.js|PanWeb|<title>\s*Login\s*</title>.*?(?:pan-?os|palo ?alto)", part="body")],
+         "The PAN-OS admin login faces the internet. It should not: CVE-2025-0108 (login bypass, exploited) needs only that. "
+         "Check the PAN-OS version", group="paloalto", **_PANEL),
+    _tpl("rc-crushftp", "CrushFTP Web Interface Reachable", "info", "/WebInterface/login.html",
+         [_st(200), _rx(r"<title>CrushFTP[^<]*</title>", r"/WebInterface/Resources/js/crushftp", r"(?im)^server:\s*CrushFTP", part="all")],
+         "CrushFTP answers here. Check its version against CVE-2025-31161 (login bypass, exploited), fixed in 10.8.4 and 11.3.1", **_PANEL),
+    _tpl("rc-craftcms", "Craft CMS Detected", "info", "/",
+         [_rx(r"(?im)^x-powered-by:.*\bCraft CMS\b", r"(?im)^set-cookie:.*\bCRAFT_CSRF_TOKEN=", part="header")],
+         "Craft CMS runs here. CVE-2025-32432 (unauthenticated code execution) is fixed in 3.9.15, 4.14.15 and 5.6.17: check the version",
          source="recent_cve", confidence="fingerprint"),
-    _tpl("rc-roundcube-changelog", "Roundcube Webmail Detected ({v})", "high", "/CHANGELOG.md", [_w("roundcube")],
-         "Roundcube fingerprinted. Versions before 1.5.10 / 1.6.11 are vulnerable to a post-auth object-injection RCE — verify patch level",
-         cve="CVE-2025-49113", group="roundcube",
-         extract={"regex": r"([\d]+\.[\d]+\.[\d]+)", "part": "body", "default": "unknown"}, **_RECENT),
-    _tpl("rc-roundcube-home", "Roundcube Webmail Detected ({v})", "high", "/", [_w("roundcube")],
-         "Roundcube fingerprinted. Versions before 1.5.10 / 1.6.11 are vulnerable to a post-auth object-injection RCE — verify patch level",
-         cve="CVE-2025-49113", group="roundcube",
-         extract={"regex": r"([\d]+\.[\d]+\.[\d]+)", "part": "body", "default": "unknown"},
-         source="recent_cve", scrub_base=True, confidence="fingerprint"),
-    _tpl("rc-php-cgi-windows", "PHP {v} on Windows", "medium", "/",
-         [_rx(r"PHP/[\d.]+", part="header"), _rx(r"(?i)win|microsoft-iis", part="header")],
-         "PHP on a Windows stack. If PHP runs in CGI mode, it may be vulnerable to the argument-injection RCE (CISA KEV) — verify configuration and patch",
-         cve="CVE-2024-4577", extract={"regex": r"PHP/([\d.]+)", "part": "header"},
-         source="recent_cve", confidence="fingerprint"),
-    _tpl("rc-aem-clientlibs", "Adobe Experience Manager Exposed", "high", "/etc.clientlibs/",
-         [_w("adobe experience manager", "granite.csrf", "cq-editor", "day-servlet", "/libs/granite", "adobedtm")],
-         "AEM fingerprinted. Verify patch for the AEM Forms misconfiguration / deserialization chain (CISA KEV)",
-         cve="CVE-2025-54253", group="aem", **_RECENT),
-    _tpl("rc-aem-console", "Adobe Experience Manager Exposed", "high", "/system/console",
-         [_w("adobe experience manager", "granite.csrf", "cq-editor", "day-servlet", "/libs/granite", "adobedtm")],
-         "AEM fingerprinted. Verify patch for the AEM Forms misconfiguration / deserialization chain (CISA KEV)",
-         cve="CVE-2025-54253", group="aem", **_RECENT),
-    _tpl("rc-aem-login", "Adobe Experience Manager Exposed", "high", "/libs/granite/core/content/login.html",
-         [_w("adobe experience manager", "granite.csrf", "cq-editor", "day-servlet", "/libs/granite", "adobedtm")],
-         "AEM fingerprinted. Verify patch for the AEM Forms misconfiguration / deserialization chain (CISA KEV)",
-         cve="CVE-2025-54253", group="aem", **_RECENT),
-    _tpl("rc-oracle-ebs", "Oracle E-Business Suite Exposed", "critical", "/OA_HTML/AppsLogin",
-         [_st(200, 302), _w("e-business suite", "oracle applications", "oracle e-business")],
-         "Oracle EBS login exposed. Verify the October 2025 emergency patch for the unauthenticated RCE actively exploited in the wild (CISA KEV)",
-         cve="CVE-2025-61882", group="oracle-ebs", **_RECENT),
-    _tpl("rc-oracle-ebs-local", "Oracle E-Business Suite Exposed", "critical", "/OA_HTML/AppsLocalLogin.jsp",
-         [_st(200, 302), _w("e-business suite", "oracle applications", "oracle e-business")],
-         "Oracle EBS login exposed. Verify the October 2025 emergency patch for the unauthenticated RCE actively exploited in the wild (CISA KEV)",
-         cve="CVE-2025-61882", group="oracle-ebs", **_RECENT),
-    _tpl("rc-jenkins-version-login", "Jenkins Detected ({v})", "medium", "/login",
-         [_rx(r"(?im)^x-jenkins:\s*[\d.]+", part="header")],
-         "Jenkins version leaked via X-Jenkins header. Correlate against advisories — e.g. CVE-2024-23897 (arbitrary file read) affects older LTS lines",
-         group="jenkins-version", extract={"regex": r"(?im)^x-jenkins:\s*([\d.]+)", "part": "header"},
-         source="recent_cve", confidence="fingerprint"),
-    _tpl("rc-jenkins-version-home", "Jenkins Detected ({v})", "medium", "/",
-         [_rx(r"(?im)^x-jenkins:\s*[\d.]+", part="header")],
-         "Jenkins version leaked via X-Jenkins header. Correlate against advisories — e.g. CVE-2024-23897 (arbitrary file read) affects older LTS lines",
-         group="jenkins-version", extract={"regex": r"(?im)^x-jenkins:\s*([\d.]+)", "part": "header"},
-         source="recent_cve", confidence="fingerprint"),
-    _tpl("rc-grafana-version", "Grafana Detected ({v})", "low", "/api/health",
-         [_st(200), _rx(r'"version"\s*:\s*"[\d.]+"', part="body"), _rx(r'"database"\s*:', r"grafana", part="body")],
-         "Grafana version exposed via /api/health. Correlate against advisories (e.g. CVE-2021-43798 path traversal on older builds)",
-         extract={"regex": r'"version"\s*:\s*"([\d.]+)"', "part": "body"}, source="recent_cve", confidence="fingerprint"),
+    _tpl("rc-sap-netweaver", "SAP Visual Composer Uploader Reachable", "high", "/developmentserver/metadatauploader",
+         [_st(200, 405), _rx(r"(?im)^server:.*SAP NetWeaver", part="header"),
+          {"type": "regex", "part": "header", "regex": [r"(?im)^www-authenticate:"], "negative": True}],
+         "The Visual Composer metadata uploader answers without a login. That is where CVE-2025-31324 (unauthenticated upload, "
+         "exploited) lives: confirm that SAP note 3594142 is applied", **{**_PANEL, "usable": False}),
+    _tpl("rc-tomcat", "Apache Tomcat {v} Below the CVE-2025-24813 Fix", "low", "/docs/",
+         [_st(200), _w("Apache Tomcat", part="body"),
+          _ver(r"<title>[^<]*Apache Tomcat[^<]*Version (\d+\.\d+\.\d+)", [("8.5.0", "9.0.99"), ("10.1.0", "10.1.35"), ("11.0.0", "11.0.3")])],
+         "Tomcat {v} predates the fix. The flaw also needs a default servlet that accepts writes, which is off by default, "
+         "so this is a patching note and not a confirmed hole", cve="CVE-2025-24813",
+         extract={"regex": r"<title>[^<]*Apache Tomcat[^<]*Version (\d+\.\d+\.\d+)", "part": "body"}, group="tomcat", **_VERSIONED),
+    _tpl("rc-tomcat-docs", "Apache Tomcat Docs Reachable", "info", "/docs/",
+         [_st(200), _rx(r"<title>\s*Apache Tomcat \d+[^<]*Documentation", part="body")],
+         "The bundled Tomcat documentation is public and shows the version", group="tomcat", **_PANEL),
+    _tpl("rc-roundcube-changelog", "Roundcube {v}: vulnerable version", "high", "/CHANGELOG.md",
+         [_st(200), _NOTHTML, _rx(r"(?i)roundcube", part="body"), _ver(r"(?m)^## (?:Release )?(\d+\.\d+\.\d+)", [(None, "1.5.10"), ("1.6.0", "1.6.11")])],
+         "Roundcube {v} is below 1.5.10 / 1.6.11: a logged-in user can run code on the server (exploited)",
+         cve="CVE-2025-49113", group="roundcube", extract={"regex": r"(?m)^## (?:Release )?(\d+\.\d+\.\d+)", "part": "body"}, **_VERSIONED),
+    _tpl("rc-roundcube-home", "Roundcube Webmail Detected", "info", "/",
+         [_st(200), _rx(r'"rcversion"\s*:\s*\d+', part="body"), _rx(r"(?i)roundcube", part="body")],
+         "Roundcube webmail answers here. Check that it is 1.5.10 / 1.6.11 or later (CVE-2025-49113)",
+         group="roundcube", source="recent_cve", confidence="fingerprint"),
+    _tpl("rc-php-cgi-windows", "PHP {v} on Windows Below the CVE-2024-4577 Fix", "low", "/",
+         [_rx(r"(?i)\(win(?:32|64)\)|microsoft-iis", part="header"),
+          _ver(r"PHP/(\d+\.\d+\.\d+)", [("5.0.0", "8.1.29"), ("8.2.0", "8.2.20"), ("8.3.0", "8.3.8")], part="header")],
+         "PHP {v} on Windows predates the fix. Only PHP in CGI mode (XAMPP's default) is affected, and that can't be seen from here",
+         cve="CVE-2024-4577", extract={"regex": r"PHP/([\d.]+)", "part": "header"}, **_VERSIONED),
+    _tpl("rc-aem-login", "Adobe Experience Manager Login Reachable", "low", "/libs/granite/core/content/login.html",
+         [_st(200), _AEM], "The AEM author login faces the internet. Check AEM Forms against CVE-2025-54253 (exploited)", group="aem", **_PANEL),
+    _tpl("rc-aem-console", "AEM Web Console Open Without a Login", "high", "/system/console",
+         [_st(200), _w("Adobe Experience Manager Web Console", part="body")], "The AEM OSGi console opens without a login", group="aem-console", **_PANEL),
+    _tpl("rc-oracle-ebs", "Oracle E-Business Suite Login Reachable", "low", "/OA_HTML/AppsLogin",
+         [_st(200), _rx(r"(?i)/OA_HTML/OA\.jsp|/OA_HTML/cabo/|oracle uix", part="body")],
+         "Oracle EBS answers here. Check that the October 2025 patch for CVE-2025-61882 (exploited) is applied",
+         group="oracle-ebs", follow_redirects=True, **{**_PANEL, "scrub_base": False}),
+    _tpl("rc-oracle-ebs-local", "Oracle E-Business Suite Login Reachable", "low", "/OA_HTML/AppsLocalLogin.jsp",
+         [_st(200), _rx(r"(?i)/OA_HTML/OA\.jsp|/OA_HTML/cabo/|oracle uix", part="body")],
+         "Oracle EBS answers here. Check that the October 2025 patch for CVE-2025-61882 (exploited) is applied", group="oracle-ebs", **_PANEL),
+    _tpl("rc-jenkins-login-old", "Jenkins {v}: vulnerable version", "critical", "/login",
+         [_ver(_JENKINS_HDR, [(None, "2.426.3"), ("2.427", "2.442")], part="header")],
+         "Jenkins {v} is in the affected range of the CLI file read (exploited), fixed in 2.442 and LTS 2.426.3",
+         cve="CVE-2024-23897", group="jenkins-version", extract={"regex": _JENKINS_HDR, "part": "header"}, **_VERSIONED),
+    _tpl("rc-jenkins-version-login", "Jenkins Detected ({v})", "info", "/login",
+         [_rx(_JENKINS_HDR, part="header")], "Jenkins {v} shows its version in the X-Jenkins header",
+         group="jenkins-version", extract={"regex": _JENKINS_HDR, "part": "header"}, source="recent_cve",
+         confidence="fingerprint", own_page_ok=True),
+    _tpl("rc-jenkins-home-old", "Jenkins {v}: vulnerable version", "critical", "/",
+         [_ver(_JENKINS_HDR, [(None, "2.426.3"), ("2.427", "2.442")], part="header")],
+         "Jenkins {v} is in the affected range of the CLI file read (exploited), fixed in 2.442 and LTS 2.426.3",
+         cve="CVE-2024-23897", group="jenkins-version", extract={"regex": _JENKINS_HDR, "part": "header"}, **_VERSIONED),
+    _tpl("rc-jenkins-version-home", "Jenkins Detected ({v})", "info", "/",
+         [_rx(_JENKINS_HDR, part="header")], "Jenkins {v} shows its version in the X-Jenkins header",
+         group="jenkins-version", extract={"regex": _JENKINS_HDR, "part": "header"}, source="recent_cve",
+         confidence="fingerprint", own_page_ok=True),
+    _tpl("rc-grafana-old", "Grafana {v}: vulnerable version", "high", "/api/health",
+         [_st(200), _rx(r'"database"\s*:\s*"', part="body"),
+          _ver(_RC_JSONVER, [("8.0.0", "8.0.7"), ("8.1.0", "8.1.8"), ("8.2.0", "8.2.7"), ("8.3.0", "8.3.1")])],
+         "Grafana {v} is in the affected range of an unauthenticated file read (exploited)", cve="CVE-2021-43798",
+         group="grafana-version", extract={"regex": _RC_JSONVER, "part": "body"}, **_VERSIONED),
+    _tpl("rc-grafana-version", "Grafana Detected ({v})", "info", "/api/health",
+         [_st(200), _rx(r'"database"\s*:\s*"', part="body"), _rx(r'"commit"\s*:\s*"', _RC_JSONVER, part="body", cond="and")],
+         "Grafana {v} shows its version in /api/health", group="grafana-version",
+         extract={"regex": _RC_JSONVER, "part": "body"}, source="recent_cve", confidence="fingerprint"),
     _tpl("rc-vite-dev", "Vite Dev Server Exposed", "high", "/@vite/client",
-         [_st(200), _w("vite", part="body"), _w("hmr", "createhotcontext", "__vite", part="body")],
-         "A Vite development server is exposed publicly. Dev servers before the fix are vulnerable to arbitrary file read "
-         "via crafted query strings — it should never be internet-facing", cve="CVE-2025-30208", **_RECENT),
-    _tpl("rc-langflow-version", "Langflow Exposed", "critical", "/api/v1/version", [_w("langflow")],
-         "Langflow instance exposed. Versions before 1.3.0 have an unauthenticated code-execution flaw in the /validate/code endpoint (CISA KEV)",
-         cve="CVE-2025-3248", group="langflow", **_RECENT),
-    _tpl("rc-langflow-health", "Langflow Exposed", "critical", "/health", [_w("langflow")],
-         "Langflow instance exposed. Versions before 1.3.0 have an unauthenticated code-execution flaw in the /validate/code endpoint (CISA KEV)",
-         cve="CVE-2025-3248", group="langflow", **_RECENT),
-    _tpl("rc-wazuh", "Wazuh Dashboard Exposed", "high", "/app/wazuh",
-         [_w("wazuh"), _w("kibana", "opensearch", "elastic", "wazuh-app", "wzd", "security information")],
-         "Wazuh fingerprinted. Versions 4.4.0–4.9.0 are affected by an unsafe deserialization RCE in the server API — verify patch level",
-         cve="CVE-2025-24016", **_RECENT),
+         [_st(200), _NOTHTML, _w("vite", part="body"), _rx(r"createHotContext|__HMR_|import\.meta\.hot|vite-error-overlay", part="body")],
+         "A Vite development server faces the internet. It serves the source code, and versions before 6.2.3 / 5.4.15 / 4.5.10 "
+         "also read any file on the server (CVE-2025-30208)", **{**_PANEL, "usable": False}),
+    _tpl("rc-langflow-version-old", "Langflow {v}: vulnerable version", "critical", "/api/v1/version",
+         [_st(200), _rx(r'"package"\s*:\s*"Langflow', part="body"), _ver(_RC_JSONVER, [(None, "1.3.0")])],
+         "Langflow {v} is below 1.3.0: anyone can run code through /api/v1/validate/code (exploited)",
+         cve="CVE-2025-3248", group="langflow", extract={"regex": _RC_JSONVER, "part": "body"}, **_VERSIONED),
+    _tpl("rc-langflow-version", "Langflow Reachable ({v})", "low", "/api/v1/version",
+         [_st(200), _rx(r'"package"\s*:\s*"Langflow', part="body")], "Langflow {v} answers here. It should sit behind a login or a VPN",
+         group="langflow", extract={"regex": _RC_JSONVER, "part": "body", "default": "version not shown"}, **_PANEL),
+    _tpl("rc-wazuh", "Wazuh Dashboard Login Reachable", "info", "/app/login",
+         [_st(200), _rx(r'(?:&quot;|")(?:id|title)(?:&quot;|")\s*:\s*(?:&quot;|")[Ww]azuh(?:&quot;|")|(?:&quot;|")wazuhVersion', part="body")],
+         "A Wazuh dashboard answers here. The server API flaw CVE-2025-24016 is fixed in 4.9.1: check the version", **_PANEL),
 ]
 
+
+_tighten_webshell_rules(VULN_RULES_EXTENDED)
 
 _ALPN_CACHE = {}
 
@@ -6329,12 +9434,13 @@ def _supports_alpn(host, port=443, proto="h2", timeout=6):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         ctx.set_alpn_protocols([proto, "http/1.1"])
-        with socket.create_connection((h, p), timeout=timeout) as s:
+        with _create_connection((h, p), timeout=timeout) as s:
             with ctx.wrap_socket(s, server_hostname=h) as t:
                 ok = t.selected_alpn_protocol() == proto
     except Exception:
         ok = False
-    _ALPN_CACHE[key] = ok
+    if not _scan_stopped():
+        _ALPN_CACHE[key] = ok
     return ok
 
 
@@ -6364,17 +9470,52 @@ def _rule_request_key(rule):
 
 
 def _raw_request(method, url, headers=None, body=None, timeout=6, follow=False):
-    """Send a request with the path exactly as written (no dot-segment or %2e normalising)."""
+    """
+    Send a request with the path exactly as written (no dot-segment or %2e
+    normalising). It does not go through Session.request, so the scope check,
+    the custom headers and the proxy / rate / timeout are applied here.
+    """
+    _check_scope(url)
+    host = urlsplit(url).hostname
+    if http_profile(host):
+        headers = dict(_merge_profile_headers(host, headers))
     s = requests.Session()
     try:
         kw = {"timeout": timeout, "verify": False}
-        _apply_network_options(url, kw)
+        _ready(url, kw)
         prep = requests.Request(method, url.split("?")[0].rsplit("/", 1)[0] + "/x",
                                 headers=headers or {}, data=body or None).prepare()
         prep.url = url
         return s.send(prep, allow_redirects=follow, **kw)
     finally:
         s.close()
+
+
+def _control_path(path):
+    """A made-up path with the same shape: /.env -> /.kumoq7x, /a/b.sql -> /a/kumoq7x.sql, /x/ -> /kumoq7x/."""
+    p = path.split("?")[0]
+    segs = p.strip("/").split("/")
+    for n, seg in enumerate(segs):
+        if seg.startswith("."):
+            # Apache refuses every .ht* file out of the box
+            segs = segs[:n] + [".htkumoq7x" if seg.startswith(".ht") else ".kumoq7x"]
+            break
+    else:
+        leaf = segs[-1]
+        segs = segs[:-1] + ["kumoq7x" + ("." + leaf.rsplit(".", 1)[1] if "." in leaf else "")]
+    return "/" + "/".join(segs) + ("/" if p.endswith("/") else "")
+
+
+_BACKPORT_RULES = {"php2shell-unpatched-php", "php-eol-runtime", "nginx2root-http2"}
+
+
+def _distro_backports(r):
+    """True if the headers name a distribution that patches without changing the version number."""
+    try:
+        hdr = " ".join(f"{k}: {v}" for k, v in r.headers.items())
+    except Exception:
+        return False
+    return bool(re.search(r"(?i)ubuntu|red ?hat|\brhel\b|centos|almalinux|rocky|oracle linux|amazon linux|\.el\d|\.fc\d", hdr))
 
 
 def _fill(text, v=None, r=None):
@@ -6391,6 +9532,64 @@ def _fill(text, v=None, r=None):
                 .replace("{size}", str(size))
                 .replace("{status}", str(getattr(r, "status_code", "")))
                 .replace("{body100}", body))
+
+
+def _one_finding_per_path(findings):
+    """
+    /.git/config was reported three times, by three rules that say the same
+    thing. Keep the most severe one per path and list the others in it. Findings
+    with a CVE and findings on "/" are about different things and all stay.
+    """
+    rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    out, seen = [], {}
+    for f in sorted(findings, key=lambda x: rank.get(x.get("severity"), 9)):
+        key = (f.get("path"), f.get("port"), f.get("method"))
+        if f.get("cve") or f.get("path") in ("/", "", None) or "403" in f.get("name", ""):
+            out.append(f)
+        elif key in seen:
+            seen[key].setdefault("also_matched", []).append(f.get("rule_id"))
+        else:
+            seen[key] = f
+            out.append(f)
+    return out
+
+
+def _file_fp(r, path):
+    """Fingerprint for the "same page everywhere" check; files and folder listings are never that page."""
+    if _looks_like_html(r.content) and not _DIRLIST_RE.search(r.content):
+        return _body_fp(r, path)
+    return "file:" + path
+
+
+def _page_shape(r):
+    """The words of an HTML page as a set of hashes, to recognise one template behind many paths."""
+    if not _looks_like_html(r.content) or _DIRLIST_RE.search(r.content):
+        return None              # short listings of different folders look alike
+    words = re.findall(r"[^\W\d_]{3,}", (r.text or "")[:200_000])
+    return frozenset(hash(w) for w in words[:20_000])
+
+
+def _drop_same_template(findings, min_paths=5, alike=0.85):
+    """
+    Drop findings that sit on one and the same page.
+
+    A site whose template mentions many products (a security blog, a hosting
+    help centre, a search page) can satisfy rules for unrelated products under
+    unrelated paths. A real product doesn't answer with the same page under five
+    different top-level folders.
+    """
+    items = [f for f in findings if f.get("_shape")]
+    drop = set()
+    for f in items:
+        if id(f) in drop:
+            continue
+        a = f["_shape"]
+        same = [g for g in items if len(a & g["_shape"]) >= alike * len(a | g["_shape"])]
+        if len({g["path"].strip("/").split("/")[0].split("?")[0] for g in same}) >= min_paths:
+            drop.update(id(g) for g in same if g["path"] != "/")
+    for f in findings:
+        f.pop("_shape", None)
+    return [f for f in findings if id(f) not in drop]
 
 
 def _run_vuln_rules(domain, base_sigs=None, timeout=7, brand=None, severities=None,
@@ -6496,17 +9695,43 @@ def _run_vuln_rules(domain, base_sigs=None, timeout=7, brand=None, severities=No
         }
         if rule.get("cve"):
             f["cve"] = rule["cve"]
+        if rule["id"] in _BACKPORT_RULES and _distro_backports(r):
+            # Ubuntu and the RHEL family patch without changing the number, so
+            # the number proves nothing there: keep the lead, not the severity
+            f["severity"] = "info"
+            f["name"] += " (distro package: check its version)"
         if method != "GET":
             f["method"] = method
         if port:
             f["port"] = port
         if rule.get("fp"):
-            f["body_fp"] = _body_fp(r, path)
+            # three identical .env copies are three files; one HTML page under
+            # three paths is a template
+            f["body_fp"] = _file_fp(r, path)
+        shape = _page_shape(r)
+        if shape:
+            f["_shape"] = shape
         if rule.get("group"):
             f["_group"] = rule["group"]
             f["_order"] = order.get(id(rule), 0)
         f.update(over)
         return f
+
+    _controls = {}
+
+    def control_status(base_url, path):
+        """Status of a made-up path with the same shape, see _control_path."""
+        key = base_url + _control_path(path)
+        with _lk:
+            if key in _controls:
+                return _controls[key]
+        try:
+            st = requests.get(key, headers=H, timeout=timeout, verify=False, allow_redirects=False).status_code
+        except Exception:
+            st = None
+        with _lk:
+            _controls[key] = st
+        return st
 
     def blocked(rule, r, url, path, method, port, base_url, scrub):
         """401/403 on an exposure path: try a bypass (budgeted), else report 'path may exist'."""
@@ -6532,9 +9757,10 @@ def _run_vuln_rules(domain, base_sigs=None, timeout=7, brand=None, severities=No
                             description=(f"{path} answers {r.status_code}, but {byp['variant']} returns it "
                                          f"({byp['size']} bytes) using {how}. The access rule and the backend "
                                          f"read the path differently."))
+        if control_status(base_url, path) == r.status_code:
+            return None           # the server blocks every path of this shape
         return make(rule, r, url, path, method, port,
-                    name=rule["name"] + " (access forbidden — path may exist)",
-                    severity="info" if sev in ("critical", "high") else "low",
+                    name=rule["name"] + " (access forbidden — path may exist)", severity="info",
                     description=f"HTTP {r.status_code} — access blocked (not confirmed exposed)")
 
     def run(item):
@@ -6571,11 +9797,9 @@ def _run_vuln_rules(domain, base_sigs=None, timeout=7, brand=None, severities=No
                     continue
                 scrub = scrub_for(rule)
                 if rule.get("on_blocked") and severities is None and r.status_code in (401, 403):
-                    out.append(blocked(rule, r, url, path, method, port, base_url, scrub))
-                    continue
-                if rule.get("on_5xx") and r.status_code == 500:
-                    out.append(make(rule, r, url, path, method, port, name=rule["name"] + " (server error)",
-                                    severity="low", description="HTTP 500 — server error triggered"))
+                    b = blocked(rule, r, url, path, method, port, base_url, scrub)
+                    if b:
+                        out.append(b)
                     continue
                 if rule.get("usable") and not usable(r):
                     continue
@@ -6597,9 +9821,10 @@ def _run_vuln_rules(domain, base_sigs=None, timeout=7, brand=None, severities=No
                 findings.extend(out)
             return
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=25) as ex:
+    with _Pool(max_workers=25) as ex:
         list(ex.map(run, groups.items()))
 
+    findings = _drop_same_template(findings)
     # path fallbacks of one check report once: the first rule in list order wins
     best = {}
     for f in findings:
@@ -6610,7 +9835,7 @@ def _run_vuln_rules(domain, base_sigs=None, timeout=7, brand=None, severities=No
     for f in out:
         f.pop("_group", None)
         f.pop("_order", None)
-    return out
+    return _one_finding_per_path(out)
 
 
 def _rule_scrub(rule, domain=None):
@@ -6630,6 +9855,8 @@ def _rule_scrub(rule, domain=None):
     rejects the target's own templated pages.
     """
     from urllib.parse import quote as _q
+    if rule.get("no_scrub"):
+        return set()              # its patterns are structure: "Index of /ftp/" names the path
     p = rule.get("path", "") or ""
     scrub = {p, p.strip("/"), _q(p), p.lower()}
     if domain:
@@ -6643,11 +9870,24 @@ def _rule_scrub(rule, domain=None):
     for m in rule.get("matchers", []):
         if m.get("type") == "word":
             evidence += [str(w).lower() for w in (m.get("words") or [])]
+        elif m.get("type") == "regex" and not m.get("negative"):
+            # "Index of /wp-content/plugins/" and "/actuator/" name their own path
+            pats = m.get("regex") or []
+            evidence += [str(p).replace("\\", "").lower() for p in ([pats] if isinstance(pats, str) else pats)]
+        elif m.get("type") == "dsl" and not m.get("negative"):
+            evidence += _dsl_body_words(m)
     if not evidence:
         return scrub
     keep = set()
+    whole = {p, _q(p), p.lower(), p.rstrip("/")}
+    scrub.add(p.rstrip("/"))
     for s in scrub:
         sl = s.lower()
+        if s in whole and len(p.strip("/").split("/")) > 1 and not any(sl in w for w in evidence):
+            # {"path": "/_debugbar/open"} repeats the request. The full path is
+            # never evidence unless a matcher asks for it ("Index of /debug/")
+            keep.add(s)
+            continue
         if any(sl in w or w in sl for w in evidence):
             continue          # the rule matches on this: it is evidence, not an echo
         keep.add(s)
@@ -6694,18 +9934,28 @@ def _echoes_path(r, path):
     return False
 
 
+_GENERIC_TITLES = {"home", "homepage", "home page", "welcome", "index", "login", "log in", "sign in", "dashboard",
+                   "accueil", "bienvenue", "connexion", "inicio", "startseite", "official site", "official website",
+                   "site officiel", "main page", "portal", "admin"}
+
+
 def _site_brand(domain, homepage_resp=None):
     """Brand token from the homepage <title>, used to spot the site's own pages."""
     if homepage_resp is not None:
         t = _page_title(homepage_resp)
         if t:
-            import re as _re
-            parts = [p.strip() for p in _re.split(r'[·|\-–—:]', t) if p.strip()]
+            parts = [p.strip() for p in re.split(r'\s[\-–—:/]\s|\s*[|·»]\s*|:\s', t) if p.strip()]
+            parts = [p for p in parts if 3 <= len(p) <= 30]
+            # the part that matches the domain is the brand; "Home" never is
+            label = re.sub(r'[^a-z0-9]', '', _registrable(domain).split(".")[0])
+            for p in parts:
+                flat = re.sub(r'[^a-z0-9]', '', p.lower())
+                if len(flat) >= 3 and len(label) >= 3 and (flat in label or label in flat):
+                    return p.lower()
+            parts = [p for p in parts if p.lower() not in _GENERIC_TITLES]
             if parts:
-                cand = min(parts, key=len)
-                if 3 <= len(cand) <= 30:
-                    return cand.lower()
-    return (domain.split(".")[0] or "").lower()
+                return min(parts, key=len).lower()
+    return (_registrable(domain).split(".")[0] or "").lower()
 
 
 def _is_site_own_page(r, brand):
@@ -6771,6 +10021,9 @@ def _extract_version(banner, service):
     if not banner:
         return ""
     import re as _re
+    if banner.startswith("HTTP/"):
+        m = _re.search(r'Server:\s*([^|]+)', banner, _re.I)
+        return m.group(1).strip()[:60] if m else ""      # the status line is not a version
     patterns = [
         # SSH: "SSH-2.0-OpenSSH_8.2p1"
         (_re.search(r'SSH-[\d.]+-(\S+)', banner), lambda m: m.group(1)),
@@ -6807,15 +10060,8 @@ def scan_tech(domain):
     if not HAS_REQUESTS:
         return {"error": "requests required"}
 
-    resp = None
-    for scheme in ["https", "http"]:
-        try:
-            resp = requests.get(f"{scheme}://{domain}", timeout=10, allow_redirects=True,
-                                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
-            break
-        except Exception:
-            continue
-    if not resp:
+    resp = _get_any_scheme(domain, "", timeout=10)
+    if resp is None:
         return {"error": "cannot connect"}
 
     body = resp.text[:80000]
@@ -6935,6 +10181,55 @@ def _get_any_scheme(domain, path, timeout=10, allow_redirects=True):
     return None
 
 
+def _web_host(domain):
+    """
+    The host that really serves the site.
+
+    Many sites answer example.com with a redirect to www.example.com for every
+    path. The path checks do not follow redirects (a redirect is not a file),
+    so on those sites they got a 301 for everything and found nothing at all.
+    Only the target's own names count: www., a subdomain, or the bare domain
+    when www. was typed. Asked once per scan.
+    """
+    if not HAS_REQUESTS or ":" in domain:
+        return domain
+
+    def _get():
+        import random as _rnd, string as _s
+        host = domain
+        for _ in range(3):
+            path = "/" + "".join(_rnd.choices(_s.ascii_lowercase, k=12))
+            nxt = None
+            for p in (path, "/"):
+                for scheme in ("https", "http"):
+                    try:
+                        r = requests.get(f"{scheme}://{host}{p}", timeout=7, verify=False,
+                                         allow_redirects=False, headers={"User-Agent": DEFAULT_UA})
+                    except Exception:
+                        continue
+                    if r.status_code in (301, 302, 303, 307, 308):
+                        to = urlsplit(requests.compat.urljoin(r.url, r.headers.get("Location", ""))).hostname
+                        if to and to != host and _covers(domain, to) and not _excluded(to):
+                            nxt = to
+                    break
+                if nxt:
+                    break
+            if not nxt:
+                break
+            host = nxt
+        return host
+    return _once(("webhost", domain.lower()), _get) or domain
+
+
+def _direct_tools_ok(domain):
+    """External helpers (wafw00f, whatweb) know nothing about --proxy or --rate: skip them then."""
+    kw = {}
+    with _NET_LOCK:
+        t = _NET["targets"].get(_net_target(domain) or "")
+        kw = dict(t["stack"][-1][1]) if t and t["stack"] else {}
+    return not (kw.get("proxy") or kw.get("rate"))
+
+
 def scan_robots(domain):
     results = {"robots": None, "security_txt": None, "sitemaps": []}
     if not HAS_REQUESTS:
@@ -6942,7 +10237,7 @@ def scan_robots(domain):
 
     try:
         r = _get_any_scheme(domain, "/robots.txt", timeout=10)
-        if r is not None and r.status_code == 200 and r.text.strip():
+        if r is not None and r.status_code == 200 and r.text.strip() and not _looks_like_html(r.content):
             disallowed = []
             sitemaps = []
             sensitive_kw = ["admin", "login", "api", "config", "backup", "db", "private", "secret",
@@ -6951,7 +10246,7 @@ def scan_robots(domain):
             allowed   = []
             skip_ext  = ('.css','.js','.png','.jpg','.jpeg','.gif','.svg','.ico','.woff','.woff2','.ttf','.eot','.map')
             for line in r.text.strip().split("\n"):
-                line = line.strip()
+                line = re.sub(r'(^|\s)#.*$', '', line).strip().lstrip("\ufeff")
                 ll = line.lower()
                 if ll.startswith("disallow:"):
                     path = line.split(":", 1)[1].strip()
@@ -6972,11 +10267,21 @@ def scan_robots(domain):
     for path in ["/.well-known/security.txt", "/security.txt"]:
         try:
             r = _get_any_scheme(domain, path, timeout=8)
-            if r.status_code == 200 and "contact" in r.text.lower():
+            # "Contact:" is the one required field. The word "contact" alone made
+            # every site that answers 200 with its homepage pass.
+            if r is not None and r.status_code == 200 and not _looks_like_html(r.content) \
+                    and re.search(r'(?im)^\s*contact\s*:', r.text):
                 results["security_txt"] = {"path": path, "content": r.text[:500]}
                 break
         except Exception:
             pass
+
+    if not results["sitemaps"]:
+        for path in ("/sitemap.xml", "/sitemap_index.xml"):
+            r = _get_any_scheme(domain, path, timeout=8)
+            if r is not None and r.status_code == 200 and re.search(rb'<(?:urlset|sitemapindex)', (r.content or b"")[:3000]):
+                results["sitemaps"].append(r.url)
+                break
 
     return results
 
@@ -7300,6 +10605,103 @@ def _rawfile_validated(path, content):
 # MODULE: SENSITIVE ENDPOINTS (50+ known paths)
 # ═══════════════════════════════════════════════════════════════
 
+# What proves each path of the endpoints module that no rule covers: severity and
+# patterns that must all match. Paths with a rule use the rule.
+_LISTED = r"(?i)<title>\s*Index of /"
+_ENDPOINT_PROOF = {
+    "/wp-admin/": ("info", [r'id="loginform"|wp-login\.php']),
+    "/wp-login.php": ("info", [r'id="loginform"', r'name="log"']),
+    "/cpanel/": ("info", [r"<title>cPanel Login</title>"]),
+    "/webmail/": ("info", [r"(?i)roundcube|zimbra|horde|rainloop|snappymail|squirrelmail|<title>[^<]*webmail", r"""(?i)type=["']?password"""]),
+    "/jenkins/": ("medium", [r"<title>\s*(?:Dashboard \[Jenkins\]|Dashboard - Jenkins)"]),
+    "/grafana/": ("info", [r"grafanaBootData\s*="]),
+    "/config.php": ("critical", [r"\A\s*<\?php"]),
+    "/configuration.php": ("critical", [r"\A\s*<\?php", r"class JConfig"]),
+    "/database.yml": ("high", [r"(?m)^\s+adapter\s*:", r"(?m)^\s+database\s*:"]),
+    "/config.xml": ("medium", [r"(?i)<(?:password|passwd|secret|api[_-]?key|connectionString)>[^<]{4,}"]),
+    "/.git/COMMIT_EDITMSG": ("medium", [r"(?m)^# (?:Please enter the commit message|On branch|Changes to be committed)"]),
+    "/.git/": ("high", [_LISTED, r"HEAD"]),
+    "/.hg/": ("high", [_LISTED, r"(?:requires|store|dirstate|hgrc)"]),
+    "/.vscode/": ("low", [_LISTED, r"(?:settings|launch|tasks|extensions|sftp)\.json"]),
+    "/trace": ("high", [r'"(?:timestamp|timeTaken)"\s*:', r'"headers"\s*:\s*\{']),
+    "/graphql": ("info", [r'"errors"\s*:\s*\[|"data"\s*:\s*\{|(?i:must provide (?:a )?query)|(?i:graphi?ql playground|graphiql)']),
+    "/.well-known/openid-configuration": ("info", [r'"issuer"\s*:', r'"authorization_endpoint"\s*:']),
+    "/.well-known/jwks.json": ("info", [r'"keys"\s*:\s*\[', r'"kty"\s*:']),
+    "/xmlrpc.php": ("low", [r"XML-RPC server accepts POST requests only"]),
+    "/Thumbs.db": ("low", [r"\A\xd0\xcf\x11\xe0"]),
+    "/kcfinder/browse.php": ("high", [r"(?i)<title>\s*KCFinder"]),
+    "/sftp.json": ("high", [r'"host"\s*:', r'"(?:password|privateKeyPath|username)"\s*:']),
+    "/.coveralls.yml": ("medium", [r"(?m)^repo_token\s*:\s*\S{8,}"]),
+    "/.htdeployment": ("low", [r"\A[\x20-\x7e\s]*=[0-9a-f]{32}|\A\x78[\x01\x9c\xda]"]),
+    "/.php_cs.cache": ("low", [r'"php"\s*:', r'"hashes"\s*:']),
+    "/azuredeploy.json": ("low", [r"schema\.management\.azure\.com"]),
+    "/filezilla.xml": ("high", [r"<FileZilla", r"<(?:Pass|Host)\b"]),
+    "/ioncube/loader-wizard.php": ("low", [r"(?i)ioncube loader wizard"]),
+    "/lfm.php": ("high", [r"(?i)<title>[^<]*lazy file manager"]),
+    "/prober.php": ("medium", [r"(?i)<title>[^<]*(?:php prober|x-prober|探针)"]),
+    "/static/shards.html": ("low", [r"(?i)<title>[^<]*shards"]),
+    "/.apdisk": ("low", [r"<fingerprint|AFP_AFP|com\.apple"]),
+    "/.badarg.log": ("low", [r"(?i)badarg"]),
+    "/.composer-auth.json": ("high", [r'"(?:http-basic|github-oauth|gitlab-token|bearer)"\s*:\s*\{']),
+    "/.gcloudignore": ("info", [r"(?m)^(?:\.gcloudignore|#!include:|\.git)"]),
+    "/.mailmap": ("info", [r"(?m)^[^<\n]+<[^@>\s]+@[^>\s]+>"]),
+    "/.phpunit.result.cache": ("low", [r'"defects"\s*:|C:\d+:"PHPUnit']),
+    "/.viminfo": ("low", [r"(?m)^# This viminfo file was generated by Vim"]),
+    "/.vscode/launch.json": ("low", [r'"configurations"\s*:\s*\[']),
+    "/?view=log": ("low", [r"<title>ZM - (?:System )?Log"]),
+    "/Trace.axd": ("medium", [r"(?i)<h1>\s*Application Trace", r"(?i)Requests to this Application"]),
+    "/Vagrantfile": ("low", [r"Vagrant\.configure"]),
+    "/Wiki.jsp?page=SystemInfo": ("low", [r"JSPWiki", r"(?i)system ?info"]),
+    "/access.log": ("medium", [r'(?m)^\S+ \S+ \S+ \[\d{2}/\w{3}/\d{4}:[^\]]+\] "[A-Z]+ ']),
+    "/anonymous-cli-metrics.json": ("info", [r'"metricId"\s*:']),
+    "/buildspec.yml": ("low", [r"(?m)^version\s*:\s*0\.[12]", r"(?m)^phases\s*:"]),
+    "/cfcache.map": ("low", [r"Mapping=", r"SourceTimeStamp="]),
+    "/go.mod": ("info", [r"(?m)^module\s+\S+", r"(?m)^go \d"]),
+    "/google-services.json": ("low", [r'"project_info"\s*:', r'"client"\s*:']),
+    "/jsapi_ticket.json": ("medium", [r'"jsapi_ticket"\s*:\s*"[^"]+"']),
+    "/log/system.log": ("low", [r"(?i)ICEFLOW"]),
+    "/pantheon.upstream.yml": ("low", [r"(?m)^api_version\s*:"]),
+    "/php.ini": ("medium", [r"(?m)^;?\s*(?:memory_limit|disable_functions|display_errors|upload_max_filesize)\s*="]),
+    "/phpsysinfo/index.php?disp=bootstrap": ("medium", [r"(?i)<title>[^<]*phpSysInfo"]),
+    "/stats?json": ("low", [r'"metric"\s*:\s*"tsd\.']),
+    "/storage.yml": ("low", [r"(?m)^\s+service\s*:\s*(?:Disk|S3|GCS|AzureStorage|Mirror)"]),
+    "/usage/": ("low", [r"(?i)<title>[^<]*usage statistics for|Generated by Webalizer"]),
+}
+# Paths where any API-like answer is worth a line (never more than info)
+_ENDPOINT_PLAIN = {"/api/", "/api/v1/", "/api/v2/", "/health", "/status"}
+_ENDPOINT_RULES = {}
+
+
+def _endpoint_verdict(r, path, domain=None):
+    """
+    What a 200 answer proves for a path: (severity, name or None), or None.
+
+    A path that answers 200 proves nothing: apps answer 200 to all kinds of
+    things. The content has to be what the path names.
+    """
+    if not _ENDPOINT_RULES:
+        table = {}
+        for rule in _all_vuln_rules():
+            if rule.get("method", "GET") == "GET" and not rule.get("port") and not rule.get("headers"):
+                table.setdefault(rule["path"], []).append(rule)
+        _ENDPOINT_RULES.update(table)
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    hits = [rule for rule in _ENDPOINT_RULES.get(path, []) if _eval_rule(r, rule, _rule_scrub(rule, domain))]
+    if hits:
+        best = min(hits, key=lambda x: order.get(x["severity"], 9))
+        return best["severity"], (best["name"] if "{" not in best["name"] else None)
+    if path in _ENDPOINT_PROOF:
+        sev, pats = _ENDPOINT_PROOF[path]
+        if _is_rawfile_path(path) and _looks_like_html(r.content):
+            return None
+        # the requested path repeated in the answer is not evidence
+        body = _resp_part(r, "body", None if _LISTED in pats else {path.split("?")[0]})
+        return (sev, None) if all(re.search(p, body) for p in pats) else None
+    if path in _ENDPOINT_PLAIN and not _looks_like_html(r.content):
+        return "info", None
+    return None
+
+
 def scan_endpoints(domain):
     """
     Probe 55+ well-known sensitive endpoints across categories:
@@ -7386,6 +10788,22 @@ def scan_endpoints(domain):
         ("/actuator/metrics",          "Spring Actuator Metrics","medium"),
         ("/actuator/beans",            "Spring Actuator Beans","medium"),
         ("/actuator/mappings",         "Spring Actuator Maps", "medium"),
+        ("/actuator/prometheus", "Spring Actuator /prometheus (metrics)", "medium"),
+        ("/management/prometheus", "Spring /management/prometheus (metrics)", "medium"),
+        ("/management", "Spring /management Index Exposed", "low"),
+        ("/management/env", "Spring /management/env (configuration)", "high"),
+        ("/management/configprops", "Spring /management/configprops (configuration)", "high"),
+        ("/management/health", "Spring /management/health", "info"),
+        ("/management/info", "Spring /management/info (build, git, profiles)", "low"),
+        ("/management/metrics", "Spring /management/metrics", "low"),
+        ("/management/jhimetrics", "JHipster /management/jhimetrics", "low"),
+        ("/management/mappings", "Spring /management/mappings", "low"),
+        ("/management/beans", "Spring /management/beans", "low"),
+        ("/management/loggers", "Spring /management/loggers", "low"),
+        ("/management/threaddump", "Spring /management/threaddump", "medium"),
+        ("/management/httpexchanges", "Spring /management/httpexchanges (requests of other users)", "high"),
+        ("/management/httptrace", "Spring /management/httptrace (requests of other users)", "high"),
+        ("/management/logfile", "Spring /management/logfile (application log)", "high"),
         ("/health",                    "Health Check",         "info"),
         ("/metrics",                   "Metrics Endpoint",     "medium"),
         ("/status",                    "Status Page",          "info"),
@@ -7465,6 +10883,7 @@ def scan_endpoints(domain):
     ]
 
     sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    domain = _web_host(domain)
 
     # Fingerprint catch-all / WAF behaviour first so we don't report the same
     # generic 403/404/homepage for every path.
@@ -7497,25 +10916,54 @@ def scan_endpoints(domain):
                 if _is_catchall(r, base_sigs, path) or _looks_soft_404(r):
                     return None
                 # The target's own templated page is not a third-party exposure.
-                if _is_site_own_page(r, brand):
+                if _is_site_own_page(r, brand) and not (r.status_code == 200 and _endpoint_verdict(r, path, domain)):
                     return None
+                # An admin area that sends you to its own login page exists. (When
+                # every path redirects there, _is_catchall already returned.)
+                loc = r.headers.get("Location", "")
+                to_login = (r.status_code in (301, 302, 303, 307) and severity in ("critical", "high", "medium")
+                            and not _is_rawfile_path(path)
+                            and _covers(domain, urlsplit(requests.compat.urljoin(r.url, loc)).hostname)
+                            and re.search(r'log-?in|sign-?in|/auth\b|/sso\b|com_login', loc, re.I))
+                # 401 is the thing being there and asking for a password (Tomcat
+                # Manager, server-status, a protected phpMyAdmin)
+                if r.status_code == 401 and requests.get(
+                        f"{scheme}://{domain}{_control_path(path)}", timeout=5, allow_redirects=False,
+                        headers=r.request.headers, verify=False).status_code == 401:
+                    return None          # everything here asks for a password
+                if to_login or (r.status_code == 401 and not _is_rawfile_path(path)):
+                    return {
+                        "path": path, "severity": "low" if severity == "critical" else "info",
+                        "name": name + (" [redirects to a login page]" if to_login else " [401 login required]"),
+                        "status": r.status_code, "size": len(r.content), "url": f"{scheme}://{domain}{path}",
+                        "content_type": r.headers.get("Content-Type", "")[:40],
+                        "body_fp": _body_fp(r, path) + loc,
+                    }
                 if r.status_code not in (404, 410, 400, 501):
                     content_len = len(r.content)
-                    if r.status_code in (200, 403, 500) and content_len > 0:
-                        # Raw sensitive files must actually contain the file — a
-                        # 200/403 HTML error page is a false positive.
-                        if not _rawfile_validated(path, r.content):
-                            return None
-                        sev = severity
-                        if r.status_code == 403:
-                            sev = {"critical":"high","high":"medium","medium":"low","low":"info","info":"info"}.get(severity, severity)
+                    if r.status_code in (200, 403) and content_len > 0:
+                        if r.status_code == 200:
+                            verdict = _endpoint_verdict(r, path, domain)
+                            if not verdict:
+                                return None
+                            sev = verdict[0]
+                            name = verdict[1] or name
+                        else:
+                            # Blocked. Only worth a line if a made-up neighbour
+                            # isn't blocked too ("deny all dotfiles")
+                            ctl = requests.get(f"{scheme}://{domain}{_control_path(path)}", timeout=5,
+                                               allow_redirects=False, headers=r.request.headers, verify=False)
+                            if ctl.status_code == 403:
+                                return None
+                            sev = "info"
                         return {
                             "path":         path,
                             "name":         name + (" [403 Forbidden]" if r.status_code == 403 else ""),
                             "severity":     sev,
                             "status":       r.status_code,
                             "size":         content_len,
-                            "body_fp":      _body_fp(r, path),
+                            "body_fp":      _file_fp(r, path),
+                            "_shape":       _page_shape(r),
                             "url":          f"{scheme}://{domain}{path}",
                             "content_type": r.headers.get("Content-Type", "")[:40],
                         }
@@ -7532,11 +10980,11 @@ def scan_endpoints(domain):
     except Exception:
         pass
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+    with _Pool(max_workers=20) as ex:
         raw = list(ex.map(probe, ENDPOINTS))
 
     found = sorted(
-        [r for r in raw if r is not None],
+        _drop_same_template([r for r in raw if r is not None]),
         key=lambda x: (sev_order.get(x["severity"], 99), x["path"])
     )
     # Catch-all safety net: many rows sharing one status AND the same response
@@ -7565,7 +11013,8 @@ def scan_endpoints(domain):
 def scan_screenshot(domain):
     """
     Site overview card:
-    - thum.io screenshot (browser-rendered)
+    - Screenshot: Playwright, then the installed Chrome / Edge / Chromium / Brave /
+      Firefox, then Microlink, WordPress mShots and thum.io
     - Page title + meta description
     - Favicon URL
     - Ransomware feed check (ransomware.live v2 API — no key needed, set RANSOMWARE_LIVE_API_KEY for pro)
@@ -7574,56 +11023,44 @@ def scan_screenshot(domain):
     import shutil
 
     result = {
-        "method":        "thumio",
+        "method":        None,
         "url":           f"https://{domain}",
-        "public_url":    f"https://image.thum.io/get/width/1280/crop/800/noanimate/https://{domain}",
         "title":         None,
         "description":   None,
         "favicon_url":   f"https://www.google.com/s2/favicons?domain={domain}&sz=64",
-        "logo_url":      f"https://logo.clearbit.com/{domain}",
         "ransomware":    [],
         "threat_feeds":  {},
         "cms":           None,
     }
 
-    # ── Playwright local capture (best quality, optional) ──
-    if shutil.which("playwright") or _has_playwright():
-        try:
-            pw = _screenshot_playwright(domain)
-            if pw:
-                result["method"] = "playwright"
-                result["data"]   = pw.get("data")
-                result["format"] = "base64_png"
-        except Exception:
-            pass
-
     # ── Fetch page title + meta description ──
     try:
-        r = req(f"https://{domain}", timeout=10)
-        if r and r.text:
+        # any answer has a title: a 403 page, a self-signed site, an http-only one
+        r = _get_any_scheme(domain, "", timeout=10)
+        if r is not None and r.text:
             import re as _re
+            from html import unescape as _un
+            result["url"] = r.url
             t = _re.search(r"<title[^>]*>([^<]+)</title>", r.text, _re.I)
             if t:
-                result["title"] = t.group(1).strip()[:120]
+                result["title"] = _un(t.group(1)).strip()[:120]
             d = _re.search(r'<meta[^>]+name=.description.[^>]+content=.([^"\'>]+).', r.text, _re.I)
             if not d:
                 d = _re.search(r'<meta[^>]+content=.([^"\'>]+).[^>]+name=.description.', r.text, _re.I)
             if d:
-                result["description"] = d.group(1).strip()[:250]
+                result["description"] = _un(d.group(1)).strip()[:250]
             # Detect CMS
             body = r.text.lower()
             if "wp-content" in body or "wp-includes" in body:
                 result["cms"] = "WordPress"
-            elif "joomla" in body:
-                result["cms"] = "Joomla"
-            elif "drupal" in body:
-                result["cms"] = "Drupal"
-            elif "shopify" in body:
-                result["cms"] = "Shopify"
-            elif "wix.com" in body:
-                result["cms"] = "Wix"
+            else:      # same structural signatures as whatweb: a product name in text is not proof
+                found = _platform_fingerprint(r.text[:100000], dict(r.headers))
+                result["cms"] = next((p for p in found if p in _WW_CMS_SIGS), None)
     except Exception:
         pass
+
+    # ── The picture: a browser of this computer first, online services last ──
+    result.update(_capture_site(domain, result["url"]))
 
     # ── Ransomware.live v2 API — no auth, no key needed ──
     # Base URL: https://api.ransomware.live/v2
@@ -7634,20 +11071,31 @@ def scan_screenshot(domain):
     if rw_api_key:
         rw_headers["X-API-Key"] = rw_api_key
 
+    rw_answers = []      # did the feed answer at all?
+
     def rw_get(url):
         try:
             r = requests.get(url, headers=rw_headers, timeout=12, verify=False, allow_redirects=True)
             if r.status_code == 200:
-                return r.json()
+                data = r.json()
+                rw_answers.append(True)
+                return data
+            if r.status_code == 404:      # no victim matches
+                rw_answers.append(True)
         except Exception:
             pass
-        return No# Validate: only include victims that actually relate to our domain
+        return None
+
+    # Validate: only include victims that actually relate to our domain
     def _rw_match(v, dom):
         vn = (v.get("victim") or v.get("company") or "").lower()
-        vw = (v.get("website") or v.get("url") or "").lower()
-        dl = dom.lower()
-        if dl in vw or dl in vn: return True
+        # the feed now names the site in "domain"; "url" is its own page about the victim
+        vw = (v.get("domain") or v.get("website") or "").lower()
+        dl = _registrable(dom)
+        if _same_site(dl, re.sub(r'^https?://', '', vw).split("/")[0]) or dl in vn: return True
         base = dl.split(".")[0]
+        if vw:
+            return False      # the victim's site is known and it is another one
         if len(base) >= 5:
             import re as _re
             pat = r'(?<![a-z0-9])' + _re.escape(base) + r'(?![a-z0-9])'
@@ -7656,7 +11104,7 @@ def scan_screenshot(domain):
 
     # Search full domain
     try:
-        hits = rw_get(f"https://api.ransomware.live/v2/searchvictims/{domain}")
+        hits = rw_get(f"https://api.ransomware.live/v2/searchvictims/{_registrable(domain)}")
         if isinstance(hits, list):
             for v in hits[:10]:
                 if _rw_match(v, domain):
@@ -7666,14 +11114,14 @@ def scan_screenshot(domain):
                         "description": (v.get("description") or v.get("summary") or "")[:200],
                         "victim":      v.get("victim", ""),
                         "country":     v.get("country", ""),
-                        "url":         v.get("website", v.get("url", "")),
+                        "url":         v.get("url") or v.get("website", ""),
                     })
     except Exception:
         pass
 
     # Search org name only if ≥5 chars (prevents short words from matching unrelated victims)
     try:
-        base = domain.split(".")[0]
+        base = _registrable(domain).split(".")[0]
         if len(base) >= 5:
             hits2 = rw_get(f"https://api.ransomware.live/v2/searchvictims/{base}")
             if isinstance(hits2, list):
@@ -7686,23 +11134,29 @@ def scan_screenshot(domain):
                             "description": (v.get("description") or v.get("summary") or "")[:200],
                             "victim":      v.get("victim", ""),
                             "country":     v.get("country", ""),
-                            "url":         v.get("website", v.get("url", "")),
+                            "url":         v.get("url") or v.get("website", ""),
                         })
     except Exception:
         pass
 
     if result["ransomware"]:
         result["ransomware_status"] = "found"
-    else:
+    elif rw_answers:
         result["ransomware_status"] = "clean"
+    else:
+        # the lookup failed: that is not the same as "no mentions"
+        result["ransomware_status"] = "unknown"
 
-    # ── URLhaus — malware URL database (no auth needed) ──
+    # ── URLhaus — malware URL database. abuse.ch refuses calls without a (free)
+    # key since June 2025, so without one there is nothing to ask. ──
+    uh_key = os.environ.get("URLHAUS_AUTH_KEY", "").strip()
+    if not uh_key:
+        return result
     try:
         r = requests.post(
             "https://urlhaus-api.abuse.ch/v1/host/",
-            data={"host": domain},
-            timeout=8,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"},
+            data={"host": domain}, timeout=8,
+            headers={"User-Agent": DEFAULT_UA, "Auth-Key": uh_key},
         )
         if r and r.status_code == 200:
             j = r.json()
@@ -7718,6 +11172,197 @@ def scan_screenshot(domain):
     return result
 
 
+_BROWSER_NAMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "msedge",
+                  "microsoft-edge", "microsoft-edge-stable", "brave-browser", "brave", "vivaldi", "opera")
+_BROWSER_PATHS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    r"%ProgramFiles%\Google\Chrome\Application\chrome.exe", r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+    r"%LocalAppData%\Google\Chrome\Application\chrome.exe", r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+    r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe", r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+    # Windows browsers seen from WSL
+    "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe", "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+)
+
+
+def _find_browsers():
+    """[(kind, path)] of the browsers installed here. KUMO_BROWSER puts one first."""
+    import os
+    import shutil
+    out = []
+
+    def add(path):
+        if path and os.path.realpath(path) not in [os.path.realpath(p) for _k, p in out]:
+            out.append(("firefox" if "firefox" in os.path.basename(path).lower() else "chromium", path))
+    forced = os.environ.get("KUMO_BROWSER", "").strip()
+    if forced:
+        add(shutil.which(forced) or (forced if os.path.isfile(forced) else None))
+    for n in _BROWSER_NAMES:
+        add(shutil.which(n))
+    for p in _BROWSER_PATHS:
+        p = os.path.expandvars(p)
+        if "%" not in p and os.path.isfile(p) and not p.startswith("/mnt/"):
+            add(p)
+    for n in ("firefox", "firefox-esr"):
+        add(shutil.which(n))
+    return out
+
+
+def _image_kind(data):
+    """"png", "jpeg" or "webp", or None. Loading animations (GIF) and error pages are not a screenshot."""
+    if not data or len(data) < 1500:
+        return None
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _png_is_blank(data):
+    """True if a PNG is one flat colour: the page had not painted yet."""
+    import zlib
+    try:
+        raw, pos = b"", 8
+        while pos + 8 <= len(data):
+            n = int.from_bytes(data[pos:pos + 4], "big")
+            if data[pos + 4:pos + 8] == b"IDAT":
+                raw += data[pos + 8:pos + 8 + n]
+            pos += 12 + n
+        return len(set(zlib.decompress(raw))) <= 6
+    except Exception:
+        return False
+
+
+def _screenshot_browser(domain, url, browser, budget=6000):
+    """PNG of a page, taken by an installed browser in headless mode. Raises on failure."""
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    kind, path = browser
+    net = {}
+    _apply_network_options(url, net)
+    tmp = tempfile.mkdtemp(prefix="kumo-shot-")
+    png = os.path.join(tmp, "shot.png")
+    try:
+        if kind == "firefox":
+            if net.get("proxies") or SCOPE_EXCLUDE:
+                raise RuntimeError("firefox can't take the scan's proxy or exclusions")
+            cmd = [path, "--headless", "--no-remote", "--profile", tmp, "--window-size=1280,800", "--screenshot", png, url]
+        else:
+            cmd = [path, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--no-first-run",
+                   "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", "--disable-sync",
+                   "--disable-dev-shm-usage", "--ignore-certificate-errors", f"--user-data-dir={tmp}",
+                   "--window-size=1280,800", f"--virtual-time-budget={budget}", f"--screenshot={png}",
+                   f"--user-agent={profile_user_agent(domain)}"]
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                cmd.append("--no-sandbox")          # Chrome refuses to start as root otherwise
+            if net.get("proxies"):
+                u = urlsplit(net["proxies"]["https"])
+                if u.username:
+                    raise RuntimeError("a proxy with a password needs Playwright")
+                cmd.append(f"--proxy-server={u.scheme.replace('socks5h', 'socks5')}://{u.netloc}")
+            if SCOPE_EXCLUDE:
+                rules = [f"MAP {h} ~NOTFOUND, MAP *.{h} ~NOTFOUND" for h in SCOPE_EXCLUDE]
+                cmd.append("--host-resolver-rules=" + ", ".join(rules))
+            cmd.append(url)
+        p = _run_tool(cmd, 45, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if not os.path.isfile(png):
+            lines = (p.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError(re.sub(r"^\[[^\]]*\]\s*", "", lines[-1])[:110] if lines else "no picture")
+        with open(png, "rb") as fh:
+            data = fh.read()
+        if kind != "firefox" and budget < 15000 and _png_is_blank(data):
+            return _screenshot_browser(domain, url, browser, 15000)
+        return data
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _screenshot_remote(url):
+    """Yield (name, function) for the online services. None of them needs a key."""
+    quoted = quote(url, safe="")
+
+    def fetch(u, tries=1, wait=0):
+        for n in range(tries):
+            r = requests.get(u, timeout=40, headers={"User-Agent": DEFAULT_UA}, allow_redirects=True)
+            if r.status_code == 429:
+                raise RuntimeError("daily limit reached")
+            if _image_kind(r.content):
+                return r.content
+            if n + 1 < tries:
+                _nap(wait)
+        raise RuntimeError(f"no picture (HTTP {r.status_code})")
+    yield "Microlink", lambda: fetch(f"https://api.microlink.io/?url={quoted}&screenshot=true&meta=false&embed=screenshot.url")
+    # mShots answers with a "loading" GIF until the picture is ready
+    yield "WordPress mShots", lambda: fetch(f"https://s0.wp.com/mshots/v1/{quoted}?w=1280&h=800", 5, 4)
+    yield "thum.io", lambda: fetch(f"https://image.thum.io/get/width/1280/crop/800/noanimate/{url}")
+
+
+def _capture_site(domain, url):
+    """
+    A picture of the site: {"data", "format", "mime", "method"} or {"screenshot_error"}.
+
+    The dashboard used to load thum.io's address and hope. With no Playwright
+    installed that was the only source, and it is slow, limited, blocked by many
+    sites and blind to internal ones. Most people have a browser: use that. What
+    was tried and why it failed is kept in "attempts".
+    """
+    import base64
+    import ipaddress
+    attempts = []
+
+    def done(name, data):
+        kind = _image_kind(data)
+        if not kind:
+            raise RuntimeError("no picture")
+        if kind == "png" and _png_is_blank(data):
+            raise RuntimeError("the page stayed blank")
+        return {"method": name, "data": base64.b64encode(data).decode(), "format": "base64_png",
+                "mime": f"image/{kind}", "size": len(data), "attempts": attempts}
+
+    custom = bool(profile_headers(domain))
+    browsers = _find_browsers()
+    local = [("Playwright", lambda: base64.b64decode(_screenshot_playwright(domain, url)["data"]))] if _has_playwright() else []
+    for b in browsers:
+        local.append((re.split(r"[\\/]", b[1])[-1], lambda b=b: _screenshot_browser(domain, url, b)))
+    for name, fn in local:
+        try:
+            out = done(name, fn())
+            if custom and name != "Playwright":
+                out["screenshot_note"] = "taken without your custom headers: only Playwright can send them"
+            return out
+        except Exception as e:
+            attempts.append(f"{name}: {(str(e).strip().splitlines() or [type(e).__name__])[0][:110]}")
+
+    # An online service sees the name of the target, can't reach internal hosts,
+    # and would go around the scan's proxy
+    host = (urlsplit(url).hostname or "").lower()
+    net = {}
+    _apply_network_options(url, net)
+    try:
+        private = any(not ipaddress.ip_address(ip).is_global for ip in _host_ips(host)[:4])
+    except Exception:
+        private = False
+    if net.get("proxies") or private or host == "localhost":
+        attempts.append("online services: skipped, " + ("the scan uses a proxy" if net.get("proxies") else "the target is internal"))
+    elif custom:
+        attempts.append("online services: skipped, the scan has custom headers")
+    else:
+        for name, fn in _screenshot_remote(url):
+            try:
+                return done(name, fn())
+            except Exception as e:
+                attempts.append(f"{name}: {(str(e).strip().splitlines() or [type(e).__name__])[0][:110]}")
+    hint = "" if local else " Install Chrome, Chromium, Edge or Firefox, or run: pip install playwright && playwright install chromium."
+    return {"screenshot_error": "No screenshot." + hint, "attempts": attempts}
+
+
 def _has_playwright():
     try:
         import playwright  # noqa
@@ -7726,19 +11371,53 @@ def _has_playwright():
         return False
 
 
-def _screenshot_playwright(domain):
+def _screenshot_playwright(domain, url=None):
     import base64
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-setuid-sandbox"])
-        page_opts = {"viewport": {"width": 1280, "height": 800}}
+        launch = {"headless": True, "args": ["--no-sandbox", "--disable-setuid-sandbox"]}
+        page_opts = {"viewport": {"width": 1280, "height": 800}, "ignore_https_errors": True}
+        net = {}
+        _apply_network_options(f"https://{domain}", net)
+        if net.get("proxies"):
+            # the browser must use the scan's proxy too, not go out directly
+            u = urlsplit(net["proxies"]["https"])
+            launch["proxy"] = {"server": f"{u.scheme.replace('socks5h', 'socks5')}://{u.netloc.rsplit('@', 1)[-1]}"}
+            if u.username:
+                from urllib.parse import unquote
+                launch["proxy"].update(username=unquote(u.username), password=unquote(u.password or ""))
         if http_profile(domain):
             page_opts["user_agent"] = profile_user_agent(domain)
-            if profile_headers(domain):
-                page_opts["extra_http_headers"] = profile_headers(domain)
+        try:
+            browser = p.chromium.launch(**launch)
+        except Exception:
+            # "playwright install" was never run: use the browser that is installed
+            path = next((b for k, b in _find_browsers() if k == "chromium"), None)
+            if not path:
+                raise
+            browser = p.chromium.launch(executable_path=path, **launch)
         page = browser.new_page(**page_opts)
-        page.goto(f"https://{domain}", wait_until="domcontentloaded", timeout=15000)
-        page.wait_for_timeout(2000)
+        custom = {k.lower(): v for k, v in profile_headers(domain).items()}
+        if custom or SCOPE_EXCLUDE:
+            # extra_http_headers would send a session cookie to every CDN and
+            # tracker on the page. Add the headers per request, target only.
+            def _route(route):
+                host = urlsplit(route.request.url).hostname
+                if _excluded(host):
+                    return route.abort()
+                if http_profile(host):
+                    return route.continue_(headers={**route.request.headers, **custom})
+                return route.continue_()
+            page.route("**/*", _route)
+        try:
+            page.goto(url or f"https://{domain}", wait_until="domcontentloaded", timeout=20000)
+        except Exception:
+            page.goto(f"http://{domain}", wait_until="domcontentloaded", timeout=15000)
+        try:                                 # let a single-page app paint, but don't wait for chats and ads
+            page.wait_for_load_state("networkidle", timeout=6000)
+        except Exception:
+            pass
+        page.wait_for_timeout(800)
         png_bytes = page.screenshot(full_page=False)
         browser.close()
         b64 = base64.b64encode(png_bytes).decode()
@@ -7780,6 +11459,7 @@ def scan_wayback(domain):
                "live": [], "findings": []}
 
     r = req(f"https://archive.org/wayback/available?url={domain}", timeout=15)
+    answered = bool(r)
     if r:
         try:
             snap = r.json().get("archived_snapshots", {}).get("closest", {})
@@ -7792,6 +11472,11 @@ def scan_wayback(domain):
     r = req(f"https://web.archive.org/cdx/search/cdx?url=*.{domain}&output=json"
             f"&fl=timestamp,original,statuscode,mimetype&collapse=urlkey&limit={limit}", timeout=45)
     rows = []
+    if not r:
+        msg = "The Wayback Machine did not answer (it is often slow on big domains). Try again later."
+        if not answered:
+            return {**results, "error": msg}
+        results["note"] = msg.replace("did not answer", "did not return its URL list")
     if r:
         try:
             data = r.json()
@@ -7799,6 +11484,9 @@ def scan_wayback(domain):
         except Exception:
             rows = []
     if rows:
+        # http://x.com:80/a and http://x.com/a are the same page
+        rows = [[row[0], re.sub(r'^(http://[^/:]+):80(?=/|$)|^(https://[^/:]+):443(?=/|$)',
+                                lambda m: m.group(1) or m.group(2), row[1])] + list(row[2:]) for row in rows]
         urls = sorted(set(row[1] for row in rows))
         timestamps = sorted(row[0] for row in rows)
         last_seen = {}
@@ -7835,10 +11523,14 @@ def scan_wayback(domain):
                 dom = domain.split(":")[0].lower()
                 if not (host == dom or host.endswith("." + dom)):
                     return None
-                netloc = urlsplit(u).netloc
+                if host == dom and _web_host(dom) != dom:      # the live site moved to www.
+                    u2 = u.replace(urlsplit(u).netloc, _web_host(dom), 1)
+                else:
+                    u2 = u
+                netloc = urlsplit(u2).netloc
                 if netloc not in base_cache:
                     base_cache[netloc] = _catchall_baseline(netloc)
-                rr = requests.get(u, timeout=7, verify=False, allow_redirects=False,
+                rr = requests.get(u2, timeout=7, verify=False, allow_redirects=False,
                                   headers={"User-Agent": DEFAULT_UA})
             except Exception:
                 return None
@@ -7852,7 +11544,7 @@ def scan_wayback(domain):
             return {"url": u, "status": rr.status_code, "size": len(rr.content),
                     "archived": last_seen.get(u, "")[:8], "severity": sev_of.get(u, "medium")}
         if risky:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+            with _Pool(max_workers=10) as ex:
                 results["live"] = [x for x in ex.map(live, risky) if x]
         for x in results["live"]:
             results["findings"].append({
@@ -7887,23 +11579,31 @@ def _once(key, fn):
     re-queried every passive source; with it the second caller waits for the
     first and gets the same object.
     """
-    import time as _t
-    with _ONCE_LOCK:
-        ent = _ONCE.get(key)
-        fresh = bool(ent) and (not ent["ev"].is_set() or _t.time() - ent["t"] < _ONCE_TTL)
-        owner = not fresh
-        if owner:
-            ent = {"ev": threading.Event(), "val": None, "t": _t.time()}
-            _ONCE[key] = ent
-    if owner:
-        try:
-            ent["val"] = fn()
-        finally:
-            ent["t"] = _t.time()
-            ent["ev"].set()
-        return ent["val"]
-    ent["ev"].wait(timeout=600)
-    return ent["val"]
+    scan = _SCAN.get()
+    while True:
+        with _ONCE_LOCK:
+            ent = _ONCE.get(key)
+            if not ent:
+                fresh = False
+            elif ent["ev"].is_set():
+                fresh = ent.get("ok", True) and time.time() - ent["t"] < _ONCE_TTL
+            else:                  # being built: worth waiting for, unless that scan was stopped or paused
+                by = ent.get("scan")
+                fresh = not by or not (by.stopped or (by.paused and (not scan or by.root is not scan.root)))
+            if not fresh:
+                ent = {"ev": threading.Event(), "val": None, "t": time.time(), "scan": scan, "ok": True}
+                _ONCE[key] = ent
+        if not fresh:
+            try:
+                ent["val"] = fn()
+            finally:
+                # what a stopped scan collected is not the whole answer
+                ent["ok"], ent["scan"] = not (scan and scan.stopped), None
+                ent["t"] = time.time()
+                ent["ev"].set()
+            return ent["val"]
+        if not _wait_event(ent["ev"], 600) or ent.get("ok", True):
+            return ent["val"]
 
 
 def _registrable(host):
@@ -7934,7 +11634,7 @@ def _dns_chain(name):
             out["ips"].append(d)
     if status == "error" and not out["ips"]:
         try:
-            out["ips"] = sorted({ai[4][0] for ai in socket.getaddrinfo(name, None, socket.AF_INET)})
+            out["ips"] = sorted({ai[4][0] for ai in _getaddrinfo(name, None, socket.AF_INET)})
             out["status"] = "ok"
         except Exception:
             pass
@@ -7944,7 +11644,7 @@ def _dns_chain(name):
 def _host_ips(name):
     """All IPv4 addresses for a name via the system resolver (empty on failure)."""
     try:
-        return sorted({ai[4][0] for ai in socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)})
+        return sorted({ai[4][0] for ai in _getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)})
     except Exception:
         return []
 
@@ -8015,7 +11715,7 @@ def _once_reset(domain):
     results would make it fetch everything twice."""
     d = (domain or "").lower()
     with _HCACHE_LOCK:
-        live = (_HCACHE.get(d) or {}).get("refs", 0) > 0
+        live = any(k[0] == d and not (v["scan"] and v["scan"].stopped) for k, v in _HCACHE.items())
     if live:
         return
     with _ONCE_LOCK:
@@ -8040,6 +11740,8 @@ def scan_bruteforce(domain):
         "sandbox", "qa", "uat", "preprod", "crm", "erp", "upload", "download",
         "autodiscover", "exchange", "owa", "cpanel", "whm", "plesk", "webmin",
     ]
+
+    wordlist = [w for w in wordlist if not _excluded(f"{w}.{domain}")]
 
     # ── Wildcard DNS detection ──
     # Several random names, every address they return, and their /24s: a
@@ -8075,7 +11777,7 @@ def scan_bruteforce(domain):
         except Exception:
             return {"subdomain": fqdn, "ip": None, "alive": False}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=40) as ex:
+    with _Pool(max_workers=40) as ex:
         results = list(ex.map(check, wordlist))
 
     found = [r for r in results if r["alive"]]
@@ -8137,7 +11839,7 @@ def _shodan_internetdb_hostnames(domain, max_ips=5, timeout=10):
             status["err"] = True
             return set()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(v4))) as ex:
+    with _Pool(max_workers=min(5, len(v4))) as ex:
         for s in ex.map(one, v4):
             out |= s
     if status["ok"]:
@@ -8388,7 +12090,7 @@ def _ct_sources(domain):
         out = {}
         if not enabled:
             return out
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(enabled)) as ex:
+        with _Pool(max_workers=len(enabled)) as ex:
             futs = {k: ex.submit(jobs[k]) for k in enabled}
             for k, f in futs.items():
                 try:
@@ -8467,7 +12169,7 @@ def _expand_zone(zone, domain, crt_ok=True, words=_DEEP_WORDS, ct_full=None):
         ips = _host_ips(name)
         return name if ips and not _wildcard_hit(ips, prof) else None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
+    with _Pool(max_workers=30) as ex:
         for n in ex.map(_try, cands):
             if n:
                 found.add(n)
@@ -8489,7 +12191,7 @@ def _deep_discovery(domain, names, wildcard_zones=(), crt_ok=True, ct_full=None)
         if not frontier or len(opened) >= max_zones:
             break
         batch = [z for z in frontier if z["zone"] not in opened][: max_zones - len(opened)]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        with _Pool(max_workers=4) as ex:
             results = list(ex.map(lambda z: _expand_zone(z["zone"], domain, crt_ok, ct_full=ct_full), batch))
         level_new = set()
         for z, res in zip(batch, results):
@@ -8665,7 +12367,7 @@ def _scan_subdomains_raw(domain):
     # deep names were found by resolving them, so they always fit under the cap
     _deep_set = set(deep["new"])
     _to_resolve = [x for x in subs if x not in _deep_set][:300] + sorted(_deep_set)[:200]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
+    with _Pool(max_workers=50) as ex:
         resolved = list(ex.map(resolve_sub, _to_resolve))
 
     alive = [r for r in resolved if r["alive"]]
@@ -8679,17 +12381,17 @@ def _scan_subdomains_raw(domain):
         ct_data = scan_crtsh(domain)
         ct_total = ct_data.get("total", 0)
         # Add any CT-only subs not already in our list
-        ct_subs = set(ct_data.get("subdomains", []))
+        ct_subs = {n for n in ct_data.get("subdomains", []) if not _excluded(n)}
         existing = set(subs)
         ct_only = ct_subs - existing
         if ct_only:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
+            with _Pool(max_workers=30) as ex:
                 ct_resolved = list(ex.map(resolve_sub, sorted(ct_only)[:100]))
             resolved.extend(ct_resolved)
             alive = [r for r in resolved if r["alive"]]
             sensitive = [r for r in alive if r["sensitive"]]
-            subs = list(existing | ct_subs)
-        ct_sensitive = [s["subdomain"] for s in ct_data.get("sensitive", [])]
+            subs = sorted(existing | ct_subs)
+        ct_sensitive = [s for s in ct_data.get("sensitive", []) if not _excluded(s)]
     except Exception:
         pass
 
@@ -8697,7 +12399,7 @@ def _scan_subdomains_raw(domain):
     # Sensitive names first, so the cap never drops the interesting ones.
     _probe_cap = _env_int("KUMO_PROBE_MAX", 80, 0)
     _order = sorted(alive, key=lambda r: (not r["sensitive"], r["subdomain"]))[:_probe_cap]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+    with _Pool(max_workers=20) as ex:
         for row, pr in zip(_order, ex.map(lambda r: _http_probe(r["subdomain"], timeout=5), _order)):
             row["http"] = {k: pr[k] for k in ("status", "title", "server", "url", "platforms")}
     live_http = [r for r in alive if (r.get("http") or {}).get("status")]
@@ -8706,6 +12408,7 @@ def _scan_subdomains_raw(domain):
         "wildcard_detected": wprof["wildcard"],
         "wildcard_ips": sorted(wprof["ips"]),
         "live_http": len(live_http),
+        "live_hosts": [x["subdomain"] for x in sorted(live_http, key=_surface_rank)],
         "total":         len(subs),
         "alive_count":   len(alive),
         "subdomains":    subs,
@@ -8746,7 +12449,7 @@ def scan_whatweb(domain):
     import subprocess
     import shutil
 
-    whatweb_bin = shutil.which("whatweb")
+    whatweb_bin = shutil.which("whatweb") if _direct_tools_ok(domain) else None
     if whatweb_bin:
         try:
             cmd = [whatweb_bin, "--color=never", "--no-errors", "-a", "3"]
@@ -8754,18 +12457,24 @@ def scan_whatweb(domain):
                 cmd += ["--user-agent", profile_user_agent(domain)]
                 for name, value in profile_headers(domain).items():
                     cmd += ["--header", f"{name}:{value}"]
-            result = subprocess.run(
-                cmd + [f"https://{domain}"],
-                capture_output=True, text=True, timeout=30
-            )
-            output = result.stdout.strip() or result.stderr.strip()
-            # Also parse into structured data
-            detected = _parse_whatweb_output(output)
-            return {
-                "source": "whatweb_binary",
-                "raw": output[:3000],
-                "detected": detected,
-            }
+            # https, then http; no plugins at all means it could not connect, so
+            # the Python fingerprinter gets a turn instead of an empty card
+            for scheme in ("https", "http"):
+                result = _run_tool(cmd + [f"{scheme}://{domain}"], 30, capture_output=True, text=True)
+                output = result.stdout.strip()
+                detected = _parse_whatweb_output(output)
+                if detected:
+                    own = _whatweb_python(domain)
+                    if not isinstance(own.get("detected"), dict):
+                        return {"source": "whatweb_binary", "raw": output[:3000], "detected": detected,
+                                "total_detected": len(detected)}
+                    # Both: the tool knows more plugins, Kumo reads the JS and CSS files
+                    known = {re.sub(r"[^a-z0-9]", "", re.split(r" [\d\[]", x)[0].lower()) for v in own["detected"].values() for x in v}
+                    extra = [x for x in detected if re.sub(r"[^a-z0-9]", "", x.split(" [")[0].lower()) not in known]
+                    if extra:
+                        own["detected"]["WhatWeb tool"] = extra
+                    own.update({"source": "whatweb_binary + kumo", "raw": output[:3000]})
+                    return own
         except subprocess.TimeoutExpired:
             pass
         except Exception:
@@ -8778,16 +12487,24 @@ def scan_whatweb(domain):
 def _parse_whatweb_output(output):
     """Extract plugin names from whatweb raw output into a list."""
     detected = []
-    # WhatWeb output: URL [status] Plugin[version], Plugin2, ...
-    match = re.search(r'\[[\d]+\]\s*(.*)', output)
-    if match:
-        plugins_raw = match.group(1)
-        for plugin in re.findall(r'([A-Za-z0-9_\-\.]+)(?:\[([^\]]*)\])?', plugins_raw):
-            name, version = plugin
-            if name and len(name) > 2:
-                entry = name
-                if version:
-                    entry += f" [{version}]"
+    # One line per hop: URL [301 Moved] Plugin[value][value], Plugin2, ...
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", output or "").splitlines():
+        m = re.match(r'^\s*\S+\s+\[\d{3}[^\]]*\]\s*(.*)$', line)
+        if not m:
+            continue
+        # split on commas outside brackets: values hold commas and spaces too
+        item, depth, items = "", 0, []
+        for ch in m.group(1) + ",":
+            depth += (ch == "[") - (ch == "]")
+            if ch == "," and depth <= 0:
+                items.append(item.strip())
+                item = ""
+            else:
+                item += ch
+        for it in items:
+            name, _, rest = it.partition("[")
+            entry = name.strip() + (f" [{rest.rstrip(']').replace('][', ', ')}]" if rest else "")
+            if name.strip() and entry not in detected:
                 detected.append(entry)
     return detected
 
@@ -8803,8 +12520,8 @@ def _parse_whatweb_output(output):
 _WW_CMS_SIGS = {
     "WordPress":          [r'wp-content/', r'wp-includes/', r'wp-json'],
     "WordPress (login)":  [r'wp-login\.php'],
-    "Drupal":             [r'sites/default/files', r'Drupal\.settings', r'/misc/drupal\.js'],
-    "Joomla":             [r'/media/jui/', r'/components/com_', r'/media/system/js/',
+    "Drupal":             [r'sites/default/files', ("h", r'X-Drupal-|X-Generator: Drupal'), ("b", r'data-drupal-selector|name=["\']generator["\'][^>]*Drupal'), r'Drupal\.settings', r'/misc/drupal\.js'],
+    "Joomla":             [r'/media/jui/', ("b", r'class=["\']joomla-script-options|<title>Joomla: '), r'/media/vendor/joomla-custom-elements/', r'/components/com_', r'/media/system/js/',
                            ("b", r'name=["\']generator["\'][^>]*Joomla')],
     "Shopify":            [r'cdn\.shopify\.com', r'Shopify\.theme'],
     "Wix":                [r'static\.wixstatic\.com', ("h", r'X-Wix-')],
@@ -8830,6 +12547,9 @@ _WW_CMS_SIGS = {
     "Typo3":              [r'typo3temp/', r'typo3conf/'],
     "MODX":               [r'modx-Revolution', r'MODx\.'],
     # not r'october/' -- that matches any URL holding a month name
+    "MediaWiki":          [("b", r'name=["\']generator["\'][^>]*MediaWiki|<title>MediaWiki \d|mw\.config\.set\(|/load\.php\?(?:[^"\']*&(?:amp;)?)?modules='), ("h", r'mw_installer_session|_session=.*mediawiki')],
+    "DokuWiki":           [("b", r'name=["\']generator["\'][^>]*DokuWiki|/lib/exe/(?:js|css)\.php'), ("h", r'Set-Cookie: DokuWiki=')],
+    "Moodle":             [("h", r'MoodleSession'), ("b", r'M\.cfg\s*=\s*\{"wwwroot"')],
     "October CMS":        [r'/modules/system/assets/', r'/plugins/\w+/\w+/assets/',
                            ("b", r'name=["\']generator["\'][^>]*October')],
 }
@@ -8858,16 +12578,20 @@ _WW_SIGNATURES = {
     "Frontend Framework": {
         "React":              [r'react\.production\.min', r'__REACT_DEVTOOLS', r'_reactFiber'],
         "Vue.js":             [r'vue\.min\.js', r'Vue\.component\(', r'__vue__'],
-        "Angular":            [r'ng-version=', r'angular\.min\.js', r'ng-app='],
+        "Angular":            [r'ng-version=', r'<app-root\b', r'_nghost-ng-|_ngcontent-', r'angular\.min\.js', r'ng-app='],
         "Next.js":            [r'__NEXT_DATA__', r'/_next/static/'],
         "Nuxt.js":            [r'__NUXT__', r'_nuxt/'],
+        "SvelteKit":          [r'/_app/immutable/(?:entry|chunks|nodes)/'],
         "Svelte":             [r'__svelte', r'svelte-'],
         "Ember.js":           [r'ember\.min\.js', r'Ember\.Application'],
         "Backbone.js":        [r'(?:src|href)=["\'][^"\']*backbone(?:\.min)?\.js',
                                r'Backbone\.Model|Backbone\.View'],
         "jQuery":             [r'jquery[\.\-][\d]', r'jquery\.min\.js'],
-        "Bootstrap":          [r'bootstrap\.min\.css', r'bootstrap\.min\.js', r'class="container"'],
-        "Tailwind CSS":       [r'tailwindcss', r'class="[^"]*(?:flex|grid|px-|py-|text-)[^"]*"'],
+        "Bootstrap":          [r'bootstrap\.min\.css', r'bootstrap\.min\.js',
+                               r'class="[^"]*\b(?:col-(?:xs|sm|md|lg|xl)-\d+|navbar-(?:toggler|expand-\w+))\b'],
+        "Tailwind CSS":       [r'tailwindcss', 
+                               # text-center and px-3 are Bootstrap classes too; bg-gray-100 is not
+                               r'class="[^"]*\b(?:bg|text|border|ring)-(?:[a-z]+)-(?:50|[1-9]00|950)\b'],
         "Material UI":        [r'material-ui', r'MuiButton', r'@mui/'],
         "HTMX":               [r'htmx\.org', r'hx-get='],
     },
@@ -8887,20 +12611,70 @@ _WW_SIGNATURES = {
         # settings.php, so those patterns are scoped away from the body;
         # a .php in an href or form action is still real evidence.
         "PHP":                [("h", r'PHPSESSID|X-Powered-By:[^\n]*PHP'),
-                               ("b", r'(?:href|src|action)=["\'][^"\']*\.php')],
+                               # a link to another site's .php says nothing about this one
+                               ("b", r'(?:href|src|action)=["\'](?!https?:|//)[^"\'?#]*\.php\b')],
         "ASP.NET":            [r'__VIEWSTATE', r'__EVENTVALIDATION',
                                ("h", r'X-AspNet-Version|ASP\.NET_SessionId')],
         "ASP.NET MVC":        [r'__RequestVerificationToken',
                                ("h", r'X-AspNetMvc-Version')],
         "Java / JSP":         [("h", r'JSESSIONID'),
-                               ("b", r'(?:href|src|action)=["\'][^"\']*\.jsp')],
+                               ("b", r'(?:href|src|action)=["\'](?!https?:|//)[^"\'?#]*\.jsp\b')],
         "Ruby on Rails":      [("h", r'_session_id|X-Runtime')],
         "Django":             [r'csrfmiddlewaretoken', ("h", r'csrftoken')],
         "Flask":              [("h", r'Werkzeug/|session=eyJ')],
-        "Laravel":            [("h", r'laravel_session|XSRF-TOKEN')],
+        # Angular, Spring and Axios use a plain XSRF-TOKEN too; Laravel's is an encrypted "eyJpdiI6..."
+        "Laravel":            [("h", r'laravel_session|XSRF-TOKEN=eyJpdiI')],
+        "Spring / JHipster":  [("b", r'<jhi-main\b|jhipster')],
         "Express.js":         [("h", r'X-Powered-By:\s*Express')],
         "Node.js":            [("h", r'X-Powered-By:\s*Node')],
-        "Python":             [("h", r'X-Powered-By:[^\n]*Python|Server:[^\n]*gunicorn')],
+        "Python":             [("h", r'X-Powered-By:[^\n]*Python|Server:[^\n]*(?:gunicorn|uvicorn|hypercorn|TornadoServer|WSGIServer|Werkzeug|Python/\d|CherryPy|Waitress)')],
+        "Erlang (Cowboy)":    [("h", r'Server:\s*Cowboy')],
+    },
+    # Software that is the site itself. The page title is the product's own here,
+    # and has to be the whole title: "Grafana" and not "How we use Grafana".
+    "Product": {
+        "Jenkins":            [("h", r'X-Jenkins:'), ("b", r'<title>[^<]*\[Jenkins\]')],
+        "Grafana":            [("b", r'grafanaBootData\s*=')],
+        "Kibana":             [("h", r'kbn-(?:name|version)'), ("b", r'kbn-injected-metadata')],
+        "GitLab":             [("h", r'X-Gitlab-|_gitlab_session'), ("b", r'gon\.gitlab_url|content=["\']GitLab["\']')],
+        "Gitea / Forgejo":    [("h", r'i_like_gitea|i_like_forgejo'), ("b", r'<meta name=["\']keywords["\'] content=["\']go,git,self-hosted')],
+        "SonarQube":          [("b", r'<title>SonarQube</title>')],
+        "Nexus Repository":   [("h", r'Server:\s*Nexus/'), ("b", r'<title>(?:Sonatype )?Nexus Repository')],
+        "Apache Tomcat":      [("h", r'Apache-Coyote'), ("b", r'<title>\s*Apache Tomcat(?:/[\d.]+)?\s*</title>')],
+        "phpMyAdmin":         [("b", r'PMA_commonParams|CommonParams\.setAll|name=["\']pma_username')],
+        "Adminer":            [("b", r'name=["\']?auth\[driver\]')],
+        "Roundcube":          [("b", r'rcmail\.set_env|new rcube_webmail'), ("h", r'roundcube_sessid')],
+        "Nextcloud":          [("b", r'data-requesttoken=|<title>\s*(?:Login . )?Nextcloud\s*</title>'), ("h", r'nc_sameSiteCookie|oc_sessionPassphrase')],
+        "Keycloak":           [("b", r'/resources/[\w.\-]+/(?:login|admin|welcome)/keycloak')],
+        "Prometheus":         [("b", r'<title>Prometheus(?: Time Series Collection and Processing Server)?</title>')],
+        "Prometheus Exporter": [("b", r'<title>[\w ]*Exporter</title>[\s\S]{0,4000}href=["\']/?metrics')],
+        "RabbitMQ Management": [("b", r'<title>RabbitMQ Management</title>')],
+        "Jupyter":            [("b", r'<title>\s*(?:Jupyter (?:Server|Notebook|Lab)|JupyterLab|JupyterHub)\s*</title>|id=["\']jupyter-config-data|class=["\'][^"\']*jupyter-(?:page|body)|data-jupyter-')],
+        "Streamlit":          [("b", r'<title>Streamlit</title>|/_stcore/')],
+        "Node-RED":           [("b", r'<title>Node-RED</title>|red/red\.min\.js')],
+        "Verdaccio":          [("b", r'<title>Verdaccio</title>|__VERDACCIO')],
+        "Locust":             [("b", r'<title>Locust(?: for [^<]*)?</title>')],
+        "Portainer":          [("b", r'<title>Portainer</title>|ng-app=["\']portainer')],
+        "Airflow":            [("b", r'<title>[^<]*(?:DAGs|Sign In) - Airflow</title>|airflowDefaultTheme')],
+        "MinIO Console":      [("b", r'<title>MinIO Console</title>'), ("h", r'Server:\s*MinIO')],
+        "Harbor":             [("b", r'<title>Harbor</title>[\s\S]*<harbor-app')],
+        "Argo CD":            [("b", r'<title>Argo CD</title>')],
+        "Zabbix":             [("b", r'Zabbix SIA|<title>[^<]*: Zabbix</title>'), ("h", r'zbx_session')],
+        "Nagios":             [("b", r'<title>Nagios(?: Core| XI)?</title>')],
+        "Confluence":         [("h", r'X-Confluence-'), ("b", r'name=["\']confluence-base-url|ajs-version-number')],
+        "Jira":               [("b", r'name=["\']application-name["\'] content=["\']JIRA'), ("h", r'atlassian\.xsrf\.token')],
+        "Outlook Web App":    [("h", r'X-OWA-Version'), ("b", r'/owa/auth/')],
+        "SharePoint":         [("h", r'MicrosoftSharePointTeamServices|SPRequestGuid')],
+        "GLPI":               [("b", r'<title>[^<]*- GLPI</title>|CFG_GLPI'), ("h", r'glpi_[0-9a-f]{8,}')],
+        "Odoo":               [("b", r'odoo\.__session_info__|name=["\']generator["\'][^>]*Odoo')],
+        "Swagger UI":         [("b", r'SwaggerUIBundle')],
+        "GraphiQL":           [("b", r'GraphiQL\.createFetcher|graphiql(?:\.min)?\.js')],
+        "Metabase":           [("b", r'<title>Metabase</title>|_metabaseBootstrap')],
+        "Superset":           [("b", r'<title>Superset</title>|data-bootstrap=["\'][^>]*superset')],
+        "Vault":              [("b", r'<title>Vault</title>[\s\S]*vault/config/environment')],
+        "Consul":             [("b", r'<title>Consul by HashiCorp')],
+        "OWASP Juice Shop":   [("b", r'<title>OWASP Juice Shop</title>')],
+        "DVWA":               [("b", r'<title>[^<]*Damn Vulnerable Web Application')],
     },
     "CDN / Hosting": {
         # An edge provider proves itself with the headers and cookies it
@@ -8919,9 +12693,9 @@ _WW_SIGNATURES = {
         "Vercel":             [r'vercel\.app', ("h", r'x-vercel-')],
         "Netlify":            [r'netlify\.app', ("h", r'x-nf-request-id|Server:\s*Netlify')],
         "GitHub Pages":       [r'github\.io'],
-        "Heroku":             [r'heroku\.com', r'herokuapp\.com'],
+        "Heroku":             [r'herokuapp\.com', ("h", r'Via:[^\n]*vegur|Server:\s*Heroku')],
         "DigitalOcean":       [r'digitaloceanspaces\.com'],
-        "Azure":              [r'azurewebsites\.net', r'azure\.com'],
+        "Azure":              [r'azurewebsites\.net', r'azureedge\.net', r'blob\.core\.windows\.net', ("h", r'x-azure-ref|x-ms-request-id|ARRAffinity')],
         "Google Cloud":       [r'storage\.googleapis\.com', r'appspot\.com'],
     },
     "Analytics / Marketing": {
@@ -8930,7 +12704,7 @@ _WW_SIGNATURES = {
         "Facebook Pixel":     [r'connect\.facebook\.net', r'fbq\('],
         "Hotjar":             [r'hotjar\.com', r'hjid'],
         "Mixpanel":           [r'mixpanel\.com', r'mixpanel\.track'],
-        "Segment":            [r'segment\.com', r'analytics\.js'],
+        "Segment":            [r'cdn\.segment\.(?:com|io)', r'analytics\.load\(["\']\w{20,}'],      # analytics.js is Google's name
         "Intercom":           [r'intercom\.io', r'Intercom\('],
         "HubSpot":            [r'hubspot\.com', r'hs-scripts'],
         "Drift":              [r'drift\.com', r'driftt\.com'],
@@ -8972,9 +12746,156 @@ _WW_SIGNATURES = {
         "REST API":           [r'/api/v[0-9]', ("h", r'application/json')],
         "gRPC-Web":           [("h", r'application/grpc-web')],
         "WebSocket":          [r'new\s+WebSocket\s*\(', r'wss?://[^"\'\s]+'],
-        "Swagger / OpenAPI":  [r'swagger-ui', r'openapi\.json', r'api-docs'],
+        "Swagger / OpenAPI":  [r'swagger-ui', r'(?:href|src|url)["\']?\s*[=:]\s*["\'][^"\']*(?:openapi\.json|/api-docs)\b'],
     },
 }
+
+
+# Read in the scripts and stylesheets the page loads: a bundled app shows an almost
+# empty page, and its framework is only named in there. {category: {name: pattern}},
+# the first group is the version when the file states it. A pair is (proof, version).
+_WW_ASSET_SIGS = {
+    "Frontend Framework": {
+        "Angular":         (r"ng-version|\u0275\u0275defineComponent", r"""new [\w$]+\(["'](\d{1,2}\.\d+\.\d+)["']\)"""),
+        "React":           r"""reconcilerVersion:\s*["'](\d+\.\d+\.\d+)|Symbol\.for\(["']react\.(?:transitional\.)?element["']\)""",
+        "Vue.js":          r"""Vue\.js v(\d+\.\d+\.\d+)|@vue/[\w-]+ v(\d+\.\d+\.\d+)|__VUE_INSTANCE_SETTERS__|__v_isVNode""",
+        "Next.js":         r"""window\.next\s*=\s*\{\s*version:\s*["'](\d+\.\d+\.\d+)|__NEXT_DATA__""",
+        "Bootstrap":       r"""Bootstrap\s+v(\d+\.\d+\.\d+)|--bs-(?:blue|body-bg)""",
+        "Tailwind CSS":    r"""tailwindcss v(\d+\.\d+\.\d+)|--tw-(?:ring|shadow|translate-x|border-style)""",
+        "Angular Material": r"""\.mat-mdc-button|\.mat-raised-button|mat-form-field-""",
+        "Material UI":     r"""Mui(?:Button|Paper)-root|["']MuiButton["']""",
+        "Ant Design":      r"""\.ant-btn\b""",
+        "PrimeNG / PrimeFaces": r"""\.p-component\b|primeng""",
+        "Zone.js":         r"""__zone_symbol__""",
+        "jQuery":          r"""jQuery (?:JavaScript Library )?v(\d+\.\d+\.\d+)""",
+        "JHipster":        r"""jhiTranslate|jhipsterApp|jhipster\.tech""",
+    },
+    "JavaScript Libraries": {
+        "Lodash":          (r"https://lodash\.com/license|@license lodash|__lodash_hash_undefined__", r"""(?:\.VERSION|\b\w+)\s*=\s*["'](4\.17\.\d+)"""),
+        "Moment.js":       r"""\.version\s*=\s*["'](2\.\d+\.\d+)["'][,;]\s*[\w$]+\.isMoment|\.isMoment\s*=""",
+        "Axios":           (r"""["']AxiosError["']""", r"""\bVERSION\s*:\s*["']([01]\.\d+\.\d+)["']"""),
+        "core-js":         r"""version:\s*["'](3\.\d+\.\d+)["'],\s*mode:\s*["'](?:global|pure)""",
+        "D3.js":           r"""https://d3js\.org v(\d+\.\d+\.\d+)""",
+        "Chart.js":        r"""Chart\.js v(\d+\.\d+\.\d+)""",
+        "Three.js":        r"""__THREE_DEVTOOLS__""",
+        "Leaflet":         r"""Leaflet (\d+\.\d+\.\d+)""",
+        "OpenLayers":      r"""ol-zoom-in|ol-unsupported""",
+        "Redux":           r"""@@redux/INIT""",
+        "Socket.io":       r"""Socket\.IO v(\d+\.\d+\.\d+)""",
+        "SockJS / STOMP":  r"""sockjs\.org|STOMP-Version|accept-version:""",
+        "Font Awesome":    r"""Font Awesome (?:Free |Pro )?(\d+\.\d+\.\d+)""",
+        "Swiper":          r"""Swiper (\d+\.\d+\.\d+)""",
+    },
+    "Build Tool": {
+        "Webpack":         r"""webpackChunk\w*|__webpack_require__|webpackJsonp""",
+        "Vite":            r"""__vite__mapDeps|vite:preloadError""",
+    },
+    "Authentication": {
+        "Keycloak":        r"""login-status-iframe\.html|/protocol/openid-connect/""",
+        "MSAL (Microsoft login)": r"""msal\.js\.(?:browser|common)|login\.microsoftonline\.com""",
+    },
+    "Monitoring / APM": {
+        "Sentry":          r"""https://\w{32}@[\w.-]+/\d+|__SENTRY__""",
+        "Matomo":          r"""matomo\.(?:js|php)|piwik\.(?:js|php)""",
+    },
+}
+
+# What the server writes for a path that does not exist
+_WW_ERROR_SIGS = {
+    "Spring Boot":     r'Whitelabel Error Page|\A\s*\{"timestamp":[^{}]*"status":\s*\d{3},\s*"error":\s*"',
+    "JHipster":        r'jhipster\.tech/problem',
+    "Apache Tomcat":   r'<h3>Apache Tomcat/([\d.]+)',
+    "Jetty":           r'Powered by Jetty',
+    "Express.js":      r'<pre>Cannot GET /',
+    "Django":          r"You're seeing this error because you have <code>DEBUG = True",
+    "Werkzeug / Flask": r'<title>404 Not Found</title>\s*<h1>Not Found</h1>\s*<p>The requested URL was not found on the server\. If you entered',
+    "FastAPI / Starlette": r'\A\{"detail":"Not Found"\}\s*\Z',
+    "ASP.NET Core":    r'"type":"https://tools\.ietf\.org/html/rfc\d+#section[^"]*"[^{}]*"traceId"',
+    "ASP.NET":         r'Server Error in \'[^\']*\' Application',
+    "IIS":             r'IIS \d+\.\d+ Detailed Error|<h2>404 - File or directory not found',
+    "Laravel":         r'"message":\s*"(?:The route [^"]+ could not be found|Not Found)[^{}]*"exception"',
+    "Symfony":         r'Symfony Exception|No route found for ',
+    "Go (net/http)":   r'\A404 page not found\s*\Z',
+    "nginx":           r'<center>nginx(?:/([\d.]+))?</center>',
+    "Kubernetes ingress": r'default backend - 404',
+    "Envoy / Istio":   r'upstream connect error',
+}
+
+# A platform that only runs on one language proves that language
+_WW_IMPLIES = {"PHP": ("WordPress", "Joomla", "Drupal", "PrestaShop", "Magento", "MediaWiki", "DokuWiki", "Moodle", "Typo3",
+                       "OpenCart", "MODX", "October CMS", "phpMyAdmin", "Adminer", "Roundcube", "Nextcloud", "GLPI",
+                       "Laravel", "WooCommerce", "Zabbix", "DVWA"),
+               "Java": ("Spring Boot", "Spring / JHipster", "JHipster", "Apache Tomcat", "Jetty", "Jenkins", "SonarQube", "Confluence", "Jira", "Keycloak"),
+               "Python": ("Django", "Flask", "Werkzeug / Flask", "FastAPI / Starlette", "Jupyter", "Streamlit", "Airflow", "Superset", "Odoo", "Locust"),
+               "Node.js": ("Express.js", "Next.js", "Nuxt.js", "Ghost", "Node-RED", "Verdaccio", "OWASP Juice Shop"),
+               "Ruby": ("Ruby on Rails", "GitLab")}
+
+# Headers every server sends: the rest are worth reading (WhatWeb's "UncommonHeaders")
+_WW_COMMON_HEADERS = {"date", "server", "content-type", "content-length", "connection", "keep-alive", "vary", "etag", "last-modified",
+                      "accept-ranges", "cache-control", "expires", "pragma", "transfer-encoding", "content-encoding", "set-cookie",
+                      "location", "age", "x-powered-by", "x-generator", "content-language", "alt-svc", "upgrade"}
+
+
+def _ww_page_facts(resp, body):
+    """The plain facts WhatWeb prints next to the technologies."""
+    H, facts = resp.headers, []
+    m = re.search(r"<title[^>]*>([^<]{1,200})", body, re.I)
+    if m and m.group(1).strip():
+        facts.append("Title: " + html_unescape(" ".join(m.group(1).split()))[:100])
+    for m in re.finditer(r"<meta\b[^>]*>", body[:60000], re.I):
+        n = re.search(r"""name\s*=\s*["']?(generator|author|application-name|version|build)\b""", m.group(0), re.I)
+        c = re.search(r"""content\s*=\s*["']([^"']{1,120})""", m.group(0), re.I)
+        if n and c and c.group(1).strip():
+            facts.append(f"Meta {n.group(1).lower()}: {c.group(1).strip()[:80]}")
+    hops = [h.headers.get("Location", "")[:120] for h in getattr(resp, "history", []) or []]
+    if hops:
+        facts.append("Redirects to: " + " > ".join(x for x in hops if x))
+    names = sorted({c.name for r in [*(getattr(resp, "history", []) or []), resp] for c in r.cookies})
+    if names:
+        facts.append("Cookies: " + ", ".join(names[:12]))
+    if re.search(r"<!doctype html>", body[:500], re.I):
+        facts.append("HTML5")
+    if re.search(r"""<input[^>]+type\s*=\s*["']?password""", body, re.I):
+        facts.append("Password field")
+    if H.get("WWW-Authenticate"):
+        facts.append("WWW-Authenticate: " + H["WWW-Authenticate"][:80])
+    if H.get("Via"):
+        facts.append("Via: " + H["Via"][:80])
+    if re.search(r"<title>Index of /", body, re.I):
+        facts.append("Directory listing")
+    mails = sorted(set(re.findall(r"mailto:([\w.+-]+@[\w-]+(?:\.[\w-]+)+)", body)))
+    if mails:
+        facts.append("Emails: " + ", ".join(mails[:5]))
+    odd = [k for k in H if k.lower() not in _WW_COMMON_HEADERS]
+    if odd:
+        facts.append("Headers: " + ", ".join(sorted(odd, key=str.lower)[:20]))
+    return list(dict.fromkeys(facts))
+
+
+def _ww_assets(domain, resp, body):
+    """[text] of the scripts and stylesheets behind the page."""
+    texts = [t for _l, t, _u in (_js_corpus(domain).get("sources") or [])]
+    links, seen = [], set()
+    for m in re.finditer(r"<(?:link|script)\b[^>]*>", body, re.I):
+        u = re.search(r"""(?:href|src)\s*=\s*["']?([^"'> ]+\.(?:css|js)(?:\?[^"'> ]*)?)""", m.group(0), re.I)
+        if not u:
+            continue
+        u = requests.compat.urljoin(resp.url, html_unescape(u.group(1)))
+        # the JS collector leaves library files out: here they are the point
+        if u not in seen and _js_first_party(urlsplit(u).netloc, domain) \
+                and (".css" in urlsplit(u).path or _JS_LIBRARY_FILE.search(urlsplit(u).path)):
+            seen.add(u)
+            links.append(u)
+
+    def get(u):
+        try:
+            r = requests.get(u, timeout=8, verify=False, headers={"User-Agent": DEFAULT_UA})
+            return r.content[:3000000].decode("utf-8", "replace") if r.status_code == 200 and not _looks_like_html(r.content) else ""
+        except Exception:
+            return ""
+    with _Pool(6) as ex:
+        texts += [t for t in ex.map(get, links[:12]) if t]
+    return texts
 
 
 def _header_lines(headers, cookies=None):
@@ -9036,23 +12957,12 @@ def _whatweb_python(domain):
     if not HAS_REQUESTS:
         return {"error": "requests required", "source": "python_fallback"}
 
-    resp = None
-    final_url = ""
-    for scheme in ["https", "http"]:
-        try:
-            resp = requests.get(
-                f"{scheme}://{domain}", timeout=12, allow_redirects=True,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-                                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
-            )
-            final_url = resp.url
-            break
-        except Exception:
-            continue
-    if not resp:
+    resp = _get_any_scheme(domain, "", timeout=12)
+    final_url = resp.url if resp is not None else ""
+    if resp is None:
         return {"error": "cannot connect", "source": "python_fallback"}
 
-    body = resp.text[:100000]
+    body = resp.text[:300000]
     hdrs = dict(resp.headers)
     hdrs_lower = {k.lower(): v for k, v in hdrs.items()}
     cookies = {c.name: c.value for c in resp.cookies}
@@ -9067,8 +12977,17 @@ def _whatweb_python(domain):
         "jQuery":      r'jquery[\.\-]([\d\.]+)(?:\.min)?\.js',
         "Bootstrap":   r'bootstrap[\.\-]([\d\.]+)(?:\.min)?\.(?:css|js)',
         "PHP":         r'X-Powered-By.*PHP/([\d\.]+)',
-        "React":       r'"version":"([\d\.]+)".*react',
-        "Next.js":     r'"version":"([\d\.]+)".*next',
+        "React":       r'/react(?:-dom)?@([\d\.]+)',
+        "MediaWiki":   r'(?:content=["\']|<title>)MediaWiki ([\d.]+)',
+        "Drupal":      r'Generator["\']?[^\n>]{0,30}Drupal (\d+)',
+        "Angular":     r'ng-version=["\']([\d.]+)',
+        "Apache Tomcat": r'<title>\s*Apache Tomcat/([\d.]+)',
+        "Jenkins":     r"X-Jenkins': '([\d.]+)",
+        "Confluence":  r'ajs-version-number["\']\s+content=["\']([\d.]+)',
+        "Grafana":     r'"version":"([\d.]+)"',
+        "phpMyAdmin":  r'\?v=(\d+\.\d+\.\d+)',
+        "Prometheus":  r'\?v=(\d+\.\d+\.\d+)',
+        "Moodle":      r'moodle ([\d.]+)',
     }
 
     # Where a pattern is allowed to match. A product name printed in the page
@@ -9111,7 +13030,7 @@ def _whatweb_python(domain):
     if srv:
         detected.setdefault("Server", []).append(srv)
     pb = hdrs_lower.get("x-powered-by", "")
-    if pb:
+    if pb and pb.lower() not in ("hidden", "none", "-"):
         detected.setdefault("Runtime", []).append(pb)
     gen = hdrs_lower.get("x-generator", "")
     if gen:
@@ -9135,12 +13054,63 @@ def _whatweb_python(domain):
     if cookie_detected:
         detected.setdefault("Cookies (hints)", cookie_detected)
 
+    def add(cat, name, version=""):
+        """Add name once; a version found later completes an entry that had none."""
+        for c, items in detected.items():
+            for i, x in enumerate(items):
+                if x == name or x.startswith(name + " "):
+                    if version and x == name:
+                        items[i] = f"{name} {version}"
+                    return
+        detected.setdefault(cat, []).append(f"{name} {version}".strip())
+
+    try:
+        for text in _ww_assets(domain, resp, body):
+            for cat, techs in _WW_ASSET_SIGS.items():
+                for name, pat in techs.items():
+                    proof, ver = pat if isinstance(pat, tuple) else (pat, None)
+                    m = re.search(proof, text)
+                    if m:
+                        m = (re.search(ver, text) if ver else m) or m
+                        add(cat, name, next((g for g in m.groups() if g), ""))
+    except Exception:
+        pass
+
+    # an address on this very site: http://shop.example.com/index.php
+    own = re.escape(urlsplit(final_url).netloc)
+    if re.search(r'(?:href|src|action)=["\'](?:https?:)?//' + own + r'/[^"\'?#]*\.php\b', body, re.I):
+        add("Server / Language", "PHP")
+
+    try:
+        origin = "{0.scheme}://{0.netloc}".format(urlsplit(final_url))
+        r404 = requests.get(f"{origin}/kumo-{os.urandom(5).hex()}", timeout=8, verify=False, headers={"User-Agent": DEFAULT_UA})
+        if r404.status_code >= 400:
+            for name, pat in _WW_ERROR_SIGS.items():
+                m = re.search(pat, r404.text[:20000])
+                if m:
+                    add("Server / Language", name, next((g for g in m.groups() if g), ""))
+    except Exception:
+        pass
+
+    have = {x for v in detected.values() for x in v}
+    for lang, products in _WW_IMPLIES.items():
+        if any(x == p or x.startswith(p + " ") for p in products for x in have):
+            add("Server / Language", lang)
+
+    facts = _ww_page_facts(resp, body)
+    for f in facts:                 # "Meta generator: WordPress 6.8.1" states the version
+        m = re.match(r"Meta generator: (.+?) v?(\d+(?:\.\d+)+)\b", f)
+        if m and any(m.group(1) == x for v in detected.values() for x in v):
+            add("CMS", m.group(1), m.group(2))
+    if facts:
+        detected["Page"] = facts
+
     total = sum(len(v) for v in detected.values())
     return {
         "source": "python_fallback",
         "url": final_url,
         "status_code": resp.status_code,
-        "total_detected": total,
+        "total_detected": total - len(facts),
         "detected": detected,
     }
 
@@ -9163,14 +13133,7 @@ def scan_nuclei(domain):
 
 def _raw_get(url, headers=None, timeout=6):
     """GET a URL exactly as written: requests/urllib3 would normalise '/./' and '%2e'."""
-    s = requests.Session()
-    try:
-        prep = requests.Request("GET", url.split("?")[0].rsplit("/", 1)[0] + "/x",
-                                headers=headers or {}).prepare()
-        prep.url = url
-        return s.send(prep, timeout=timeout, verify=False, allow_redirects=False)
-    finally:
-        s.close()
+    return _raw_request("GET", url, headers=headers, timeout=timeout)
 
 
 def _bypass_variants(path):
@@ -9235,15 +13198,14 @@ def _nuclei_manual_checks(domain):
     if not HAS_REQUESTS:
         return {"error": "requests required", "findings": []}
 
+    domain = _web_host(domain)
     base_sigs = _catchall_baseline(domain)
     # The site's own brand, from the homepage title. Sites with catch-all
     # routing answer /phpmyadmin/ with their OWN page titled "phpMyAdmin · Site":
     # that is the site echoing the path, not an exposed product.
     _brand = None
     try:
-        _hp = requests.get(f"https://{domain}", timeout=8, verify=False, allow_redirects=True,
-                           headers={"User-Agent": DEFAULT_UA})
-        _brand = _site_brand(domain, _hp)
+        _brand = _site_brand(domain, _get_any_scheme(domain, "", timeout=8))
     except Exception:
         _brand = _site_brand(domain)
 
@@ -9346,8 +13308,8 @@ def _nuclei_code_checks(domain, base_sigs=None):
     The checks that are not single-request rules.
 
     Next.js middleware bypass (CVE-2025-29927): needs the guarded answer, the
-    bypassed answer and a repeat of both. Spring4Shell (CVE-2022-22965): one
-    request, then a second one for the file it would have written.
+    bypassed answer and a repeat of both. Spring4Shell (CVE-2022-22965): a real
+    and a made-up class loader property, each asked twice.
     """
     if not HAS_REQUESTS:
         return []
@@ -9378,17 +13340,21 @@ def _nuclei_code_checks(domain, base_sigs=None):
                 "source": "recent_cve", "cve": "CVE-2025-29927", "rule_id": "nextjs-middleware-bypass"})
 
     try:
-        r = requests.get(base + "/", timeout=6, verify=False, allow_redirects=False,
-                         headers={**H, "suffix": "%>//", "c1": "Runtime", "c2": "<%", "DNT": "1"})
-        if r.status_code in (200, 400, 500):
-            r2 = requests.get(base + "/shell.jsp", headers=H, timeout=6, verify=False, allow_redirects=False)
-            if r2.status_code == 200 and not (base_sigs and _is_catchall(r2, base_sigs, "/shell.jsp")) \
-                    and not _looks_soft_404(r2):
-                findings.append({
-                    "name": "Spring4Shell (CVE-2022-22965)", "severity": "critical", "path": "/shell.jsp",
-                    "url": base + "/shell.jsp", "status": 200, "size": len(r2.content),
-                    "description": "Spring Framework RCE - shell.jsp may have been created [CVE-2022-22965]",
-                    "source": "exploit_template", "cve": "CVE-2022-22965", "rule_id": "spring4shell"})
+        # Spring binds request parameters to Java properties. On a vulnerable one
+        # class.module.classLoader.URLs[0]=0 reaches a real property and fails with
+        # a 400, while a property that doesn't exist is ignored. A patched Spring
+        # ignores both and a WAF blocks both. Nothing is written on the target.
+        def _bind(q):
+            return requests.get(base + "/?" + q, headers=H, timeout=6, verify=False, allow_redirects=False).status_code
+        real, fake = "class.module.classLoader.URLs%5B0%5D=0", "class.module.classLoader.kumoq7x%5B0%5D=0"
+        if home.status_code != 400 and [_bind(real), _bind(fake), _bind(real), _bind(fake)] == \
+                [400, home.status_code, 400, home.status_code]:
+            findings.append({
+                "name": "Spring4Shell (CVE-2022-22965)", "severity": "critical", "path": "/", "url": base + "/?" + real,
+                "status": 400, "size": 0, "confidence": "behavior",
+                "description": "Request parameters reach the Java class loader (class.module.classLoader). On Tomcat with "
+                               "JDK 9 or later that is code execution. Fixed in Spring Framework 5.3.18 and 5.2.20",
+                "source": "exploit_template", "cve": "CVE-2022-22965", "rule_id": "spring4shell"})
     except Exception:
         pass
     try:
@@ -9506,7 +13472,7 @@ def generate_osint_urls(domain):
         "Infrastructure": [
             ("Shodan", f"https://www.shodan.io/search?query={d}"),
             ("Censys Hosts", f"https://platform.censys.io/search?q=%28%22{d}%22%29+and+host.ip%3A+*"),
-            ("Censys Certs", f"https://search.censys.io/certificates?q={d}"),
+            ("Censys Certs", f"https://platform.censys.io/search?q=cert.names%3A+%22{d}%22"),
             ("ZoomEye", f"https://www.zoomeye.org/searchResult?q={d}"),
             ("FullHunt", f"https://fullhunt.io/search?query={d}"),
         ],
@@ -9552,6 +13518,7 @@ def scan_shodan(domain):
 
     api_key = os.environ.get("SHODAN_API_KEY", "").strip()
     results = {"ips": {}, "summary": {"total_cves": 0, "total_ports": 0, "critical_cves": []}}
+    silent = []
 
     for ip in all_v4[:5]:  # cap at 5 IPs
         ip_data = {"ip": ip, "ports": [], "hostnames": [], "tags": [],
@@ -9561,7 +13528,9 @@ def scan_shodan(domain):
         # --- InternetDB (always free, no key needed) ---
         try:
             r = req(f"https://internetdb.shodan.io/{ip}", timeout=10)
-            if r:
+            if not r:
+                silent.append(ip)
+            else:
                 d = r.json()
                 ip_data["ports"]     = d.get("ports", [])
                 ip_data["hostnames"] = d.get("hostnames", [])
@@ -9571,8 +13540,6 @@ def scan_shodan(domain):
                 base_cves = [{"id":c,"cvss":None,"severity":"","summary":"","kev":False}
                              if isinstance(c,str) else c for c in raw_cves]
                 ip_data["cves"] = base_cves
-                results["summary"]["total_ports"] += len(ip_data["ports"])
-                results["summary"]["total_cves"]  += len(base_cves)
                 def _enrich_cve(e):
                     cid = e.get("id","")
                     if not cid or e.get("summary"): return e
@@ -9587,8 +13554,11 @@ def scan_shodan(domain):
                                     "kev":bool(j.get("kev")),"epss":round(float(j.get("epss") or 0),4)}
                     except: pass
                     return e
-                with concurrent.futures.ThreadPoolExecutor(max_workers=5) as _cx:
-                    ip_data["cves"] = list(_cx.map(_enrich_cve, base_cves[:15]))
+                with _Pool(max_workers=5) as _cx:
+                    # details for the 60 newest, but every CVE stays in the list
+                    base_cves.sort(key=lambda c: [int(x) for x in re.findall(r"\d+", str(c.get("id")))], reverse=True)
+                    ip_data["cves"] = list(_cx.map(_enrich_cve, base_cves[:60])) + base_cves[60:]
+                ip_data["cves"].sort(key=lambda c: (not c.get("kev"), -float(c.get("cvss") or 0)))
         except Exception:
             pass
 
@@ -9602,8 +13572,16 @@ def scan_shodan(domain):
                     ip_data["isp"]     = d2.get("isp")
                     ip_data["org"]     = d2.get("org")
                     ip_data["country"] = d2.get("country_name")
-                    # Enrich CVEs with CVSS scores
-                    vulns = d2.get("vulns", {})
+                    ip_data["ports"] = sorted(set(ip_data["ports"]) | {p for p in d2.get("ports") or [] if isinstance(p, int)})
+                    # The host's own "vulns" is a plain list of ids; the details
+                    # sit under each service. Reading the list as a dict failed,
+                    # and the services below it were lost with it.
+                    vulns = {}
+                    for src in [d2] + [x for x in d2.get("data") or [] if isinstance(x, dict)]:
+                        v = src.get("vulns") or {}
+                        for cid in v:
+                            info_ = v[cid] if isinstance(v, dict) and isinstance(v[cid], dict) else {}
+                            vulns[cid] = {**vulns.get(cid, {}), **info_}
                     enriched = []
                     for cve_id, cve_info in vulns.items():
                         cvss = cve_info.get("cvss", 0) or 0
@@ -9631,8 +13609,14 @@ def scan_shodan(domain):
             except Exception:
                 pass
 
-        # Track critical CVEs (CVSS >= 9.0) across all IPs
-        for vuln in ip_data.get("vulns", []):
+        known = {c.get("id") for c in ip_data["cves"]}
+        ip_data["cves"] += [v for v in ip_data["vulns"] if v["id"] not in known]
+        ip_data["cves"].sort(key=lambda c: (not c.get("kev"), -float(c.get("cvss") or 0)))
+        results["summary"]["total_ports"] += len(ip_data["ports"])
+        results["summary"]["total_cves"]  += len(ip_data["cves"])
+
+        # Critical CVEs (CVSS >= 9.0), from either tier
+        for vuln in {v["id"]: v for v in ip_data["vulns"] + ip_data["cves"] if v.get("id")}.values():
             if float(vuln.get("cvss") or 0) >= 9.0:
                 results["summary"]["critical_cves"].append({
                     "ip": ip, "cve": vuln["id"], "cvss": vuln["cvss"]
@@ -9643,6 +13627,9 @@ def scan_shodan(domain):
 
     results["api_key_used"] = bool(api_key)
     results["domain"] = domain
+    if silent:
+        results["note"] = (f"InternetDB has no record or did not answer for {', '.join(silent)}. "
+                           f"That is not proof that nothing is open there.")
     return results
 
 
@@ -9743,10 +13730,9 @@ def scan_censys(domain):
     results["links"] = {
         # platform.censys.io — correct query syntax: ("domain.com") and host.ip: *
         "search_platform":  f"https://platform.censys.io/search?q=%28%22{d}%22%29+and+host.ip%3A+*",
-        "hosts_by_ip":      [f"https://search.censys.io/hosts/{ip}" for ip in all_v4[:5]],
-        "certificates":     f"https://search.censys.io/certificates?q=parsed.names%3A{d}",
-        "subdomains":       f"https://search.censys.io/certificates?q=parsed.names%3A*.{d}",
-        "asn_lookup":       f"https://search.censys.io/hosts?q=autonomous_system.name%3A{d}",
+        # search.censys.io is being switched off; these are the platform equivalents
+        "hosts_by_ip":      [f"https://platform.censys.io/hosts/{ip}" for ip in all_v4[:5]],
+        "certificates":     f"https://platform.censys.io/search?q=cert.names%3A+%22{d}%22",
     }
 
     # ── Unauthenticated: try Censys search page for surface-level info ──
@@ -9771,15 +13757,16 @@ def scan_censys(domain):
 
     # ── crt.sh for certificate data (free, no key) ──
     try:
-        r = req(f"https://crt.sh/?q={d}&output=json", timeout=20)
-        if r:
+        # the scan's shared crt.sh answer: asking again only got both rate limited
+        entries = _crtsh_entries(domain)
+        if entries:
             certs = []
             seen = set()
-            for entry in r.json()[:50]:
+            for entry in sorted(entries, key=lambda x: str(x.get("not_after") or ""), reverse=True)[:80]:
                 cn = entry.get("common_name", "")
                 issuer = entry.get("issuer_name", "")
-                not_before = entry.get("not_before", "")[:10]
-                not_after  = entry.get("not_after", "")[:10]
+                not_before = (entry.get("not_before") or "")[:10]
+                not_after  = (entry.get("not_after") or "")[:10]
                 key = (cn, not_after)
                 if key not in seen:
                     seen.add(key)
@@ -9890,12 +13877,12 @@ def scan_wafw00f(domain):
     import subprocess
     import shutil
 
-    wafw00f_bin = shutil.which("wafw00f")
+    wafw00f_bin = shutil.which("wafw00f") if _direct_tools_ok(domain) else None
 
     if wafw00f_bin:
         hdr_file = None
         try:
-            cmd = [wafw00f_bin, f"https://{domain}", "-a", "-o", "-"]
+            cmd = [wafw00f_bin, "-a"]
             if http_profile(domain):
                 import tempfile
                 extra = {"User-Agent": profile_user_agent(domain), **profile_headers(domain)}
@@ -9903,16 +13890,25 @@ def scan_wafw00f(domain):
                     fh.write("".join(f"{k}: {v}\n" for k, v in extra.items()))
                     hdr_file = fh.name
                 cmd += ["-H", hdr_file]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
-            output = result.stdout + result.stderr
-            detected = _parse_wafw00f_output(output)
-            return {
-                "source":         "wafw00f_binary",
-                "raw":            output[:3000],
-                "detected":       detected,
-                "waf_found":      bool(detected),
-                "waf_confidence": "high" if detected else "none",
-            }
+            # https first, then http: on a site without https the tool says
+            # "appears to be down", which used to be reported as "no WAF".
+            for scheme in ("https", "http"):
+                result = _run_tool(cmd + [f"{scheme}://{domain}"], 45, capture_output=True, text=True)
+                output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + result.stderr)
+                names = _parse_wafw00f_output(output)
+                if not names and "No WAF detected" not in output and "seems to be behind" not in output:
+                    continue
+                if not names and "seems to be behind" in output:
+                    names = ["Generic (unidentified WAF or IPS)"]
+                return {
+                    "source":         "wafw00f_binary",
+                    "raw":            output[-3000:],
+                    # same shape as the Python fingerprinter: both cards read it
+                    "detected":       [{"waf": n, "confidence": "high", "score": 10,
+                                        "evidence": ["identified by wafw00f"], "phases": ["wafw00f"]} for n in names],
+                    "waf_found":      bool(names),
+                    "waf_confidence": "high" if names else "none",
+                }
         except subprocess.TimeoutExpired:
             pass
         except Exception:
@@ -9930,7 +13926,9 @@ def scan_wafw00f(domain):
 def _parse_wafw00f_output(output):
     """Parse wafw00f text output into list of WAF names."""
     detected = []
-    for line in output.split("\n"):
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", output).split("\n"):
+        if "seems to be behind" in line:
+            continue
         m = re.search(r'is behind (.+?)(?:\s+WAF|\s+\(|\s*$)', line, re.IGNORECASE)
         if m:
             detected.append(m.group(1).strip())
@@ -9938,7 +13936,7 @@ def _parse_wafw00f_output(output):
         m2 = re.search(r'protected by (.+?)(?:\s+firewall|\s*$)', line, re.IGNORECASE)
         if m2 and m2.group(1).strip() not in detected:
             detected.append(m2.group(1).strip())
-    return list(set(detected))
+    return list(dict.fromkeys(detected))
 
 
 def _wafw00f_python(domain):
@@ -9959,10 +13957,14 @@ def _wafw00f_python(domain):
             "server":  ["cloudflare"],
             "body":    ["Attention Required! | Cloudflare", "Ray ID:", "DDoS protection by Cloudflare"],
         },
-        "AWS WAF / Shield": {
-            "header": ["x-amzn-requestid", "x-amz-cf-id", "x-amzn-trace-id"],
-            "server":  ["awselb", "amazons3"],
+        "AWS WAF": {
+            "header": ["x-amzn-waf-action"],
+            "cookie":  ["aws-waf-token"],
             "body":    ["AWS WAF", "Request blocked"],
+        },
+        "AWS CloudFront": {
+            "header": ["x-amz-cf-id", "x-amz-cf-pop"],
+            "server":  ["cloudfront"],
         },
         "Akamai Kona": {
             "header": ["akamai-ghost-ip", "x-akamai-transformed", "x-check-cacheable"],
@@ -9976,7 +13978,7 @@ def _wafw00f_python(domain):
         },
         "F5 BIG-IP ASM": {
             "header": ["x-waf-event-info", "x-cnection"],
-            "cookie":  ["ts", "BIGipServer"],
+            "cookie":  ["re:^TS[0-9a-f]{6,}", "BIGipServer"],
             "body":    ["The requested URL was rejected", "F5 Networks"],
             "server":  ["BigIP", "BIG-IP"],
         },
@@ -10003,10 +14005,6 @@ def _wafw00f_python(domain):
         "Wordfence": {
             "body":    ["generated by Wordfence", "Wordfence", "wfCBLlookup"],
         },
-        "Nginx WAF": {
-            "body":    ["nginx", "openresty"],
-            "server":  ["nginx", "openresty"],
-        },
         "Wallarm": {
             "header": ["x-wallarm-node"],
             "body":    ["Wallarm", "wallarm"],
@@ -10016,7 +14014,6 @@ def _wafw00f_python(domain):
             "cookie":  ["RDWR"],
         },
         "DenyALL WAF": {
-            "cookie":  ["sessioncookie"],
             "body":    ["DenyALL", "Denied by Deny All"],
         },
         "Reblaze": {
@@ -10029,7 +14026,7 @@ def _wafw00f_python(domain):
             "body":    ["StackPath", "stackpath"],
         },
         "Varnish": {
-            "header": ["x-varnish", "via"],
+            "header": ["x-varnish"],
             "body":    ["varnish cache server"],
             "server":  ["varnish"],
         },
@@ -10108,26 +14105,47 @@ def _wafw00f_python(domain):
         "/?file=../../../etc/passwd",
         "/?cmd=;ls",
     ]
+    # Every payload is tried until one is refused: a WAF that lets the first one
+    # through may still block the second. A dropped connection on a payload,
+    # when the plain request works, is a block too.
+    probe_scheme = "http" if normal_resp is not None and scheme == "http" else "https"
+    dropped = 0
     for path in PROBE_PATHS:
         try:
-            probe_resp = requests.get(
-                f"https://{domain}{path}", timeout=8, allow_redirects=True,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"},
-                verify=False,
+            pr = requests.get(
+                f"{probe_scheme}://{domain}{path}", timeout=8, allow_redirects=True,
+                headers={"User-Agent": DEFAULT_UA}, verify=False,
             )
-            break
+        except requests.exceptions.ConnectionError:
+            dropped += 1
+            continue
         except Exception:
             continue
+        probe_resp = pr
+        if pr.status_code in (403, 406, 429, 501, 503) and (
+                normal_resp is None or normal_resp.status_code != pr.status_code):
+            break
+
+    # Hosting, cache and CDN edges. Worth showing, but serving a site from
+    # Netlify or behind Varnish does not mean there is a WAF.
+    EDGE_ONLY = {"Varnish", "Fastly", "Vercel Edge", "Pantheon", "Squarespace", "Netlify", "Azure Front Door",
+                 "AWS CloudFront", "Edgio / Limelight", "StackPath"}
+    # Body text that only a protection page contains. Everything else in the
+    # "body" lists is a product name, which any article can print, so it counts
+    # only on an answer that was refused.
+    BODY_PROOF = {"/_Incapsula_Resource", "px-captcha", "h-captcha", "hcaptcha.com", "Incapsula incident ID"}
 
     detections = {}
 
     def check_response(resp, phase):
-        if not resp:
+        if resp is None:      # not "if not resp": a blocked probe (403, 406) is False
             return
         hdrs = {k.lower(): v.lower() for k, v in resp.headers.items()}
         body = (resp.text or "")[:10000].lower()
-        cookies = {c.name.lower(): c.value.lower() for c in resp.cookies}
+        jar = [c.name for hop in list(getattr(resp, "history", [])) + [resp] for c in hop.cookies]
+        cookies = [c.lower() for c in jar]
         server = hdrs.get("server", "")
+        refused = resp.status_code in (403, 405, 406, 418, 419, 429, 501, 503, 999)
 
         for waf, sigs in WAF_SIGNATURES.items():
             score = 0
@@ -10137,11 +14155,12 @@ def _wafw00f_python(domain):
                     score += 2
                     matched.append(f"header:{h}")
             for c in sigs.get("cookie", []):
-                if any(c.lower() in ck for ck in cookies):
+                if (any(re.search(c[3:], ck) for ck in jar) if c.startswith("re:")
+                        else any(ck.startswith(c.lower()) for ck in cookies)):
                     score += 3
                     matched.append(f"cookie:{c}")
             for b in sigs.get("body", []):
-                if b.lower() in body:
+                if b.lower() in body and (refused or b in BODY_PROOF):
                     score += 2
                     matched.append(f"body:{b[:30]}")
             for s in sigs.get("server", []):
@@ -10151,7 +14170,10 @@ def _wafw00f_python(domain):
             if score > 0:
                 if waf not in detections:
                     detections[waf] = {"score": 0, "evidence": [], "phases": []}
-                detections[waf]["score"] += score
+                # the same header on both requests is one piece of evidence, not two
+                if set(matched) - set(detections[waf]["evidence"]):
+                    detections[waf]["score"] = max(score, detections[waf]["score"] + (
+                        score if detections[waf]["score"] == 0 else 2))
                 detections[waf]["evidence"].extend(matched)
                 if phase not in detections[waf]["phases"]:
                     detections[waf]["phases"].append(phase)
@@ -10162,16 +14184,20 @@ def _wafw00f_python(domain):
     # Check if probe got blocked (status 403/406/429/503)
     probe_blocked = False
     probe_status = None
-    if probe_resp:
+    if probe_resp is not None:
         probe_status = probe_resp.status_code
-        if probe_resp.status_code in (403, 406, 429, 503):
+        if probe_resp.status_code in (403, 406, 429, 501, 503) and (
+                normal_resp is None or normal_resp.status_code != probe_resp.status_code):
             probe_blocked = True
+    elif normal_resp is not None and dropped == len(PROBE_PATHS):
+        probe_blocked = True
 
     # Build sorted result list
     detected_list = []
     for waf, info_d in sorted(detections.items(), key=lambda x: -x[1]["score"]):
         detected_list.append({
-            "waf": waf,
+            "waf": waf + (" (CDN / hosting, not a WAF)" if waf in EDGE_ONLY else ""),
+            "kind": "edge" if waf in EDGE_ONLY else "waf",
             "confidence": "high" if info_d["score"] >= 5 else "medium" if info_d["score"] >= 3 else "low",
             "score": info_d["score"],
             "evidence": list(set(info_d["evidence"]))[:6],
@@ -10187,23 +14213,251 @@ def _wafw00f_python(domain):
             seen_wafs.add(key)
             unique_detected.append(d_item)
 
-    high_conf = [w for w in unique_detected if w["confidence"] in ("high", "medium")]
+    if probe_blocked and not any(w["kind"] == "waf" for w in unique_detected):
+        unique_detected.insert(0, {
+            "waf": "Unidentified WAF or IPS", "kind": "waf", "confidence": "medium", "score": 3,
+            "evidence": [f"attack payload answered {probe_status}" if probe_status
+                         else "connection dropped on every attack payload"], "phases": ["probe"]})
+    wafs = [w for w in unique_detected if w["kind"] == "waf"]
+    high_conf = [w for w in wafs if w["confidence"] in ("high", "medium")]
 
     return {
         "source":         "python_fallback",
-        "waf_found":      bool(high_conf or unique_detected),
-        "waf_confidence": "none" if not unique_detected else ("high" if high_conf else "low"),
+        "waf_found":      bool(wafs),
+        "waf_confidence": "none" if not wafs else ("high" if high_conf else "low"),
         "detected":       unique_detected,
         "high_confidence": high_conf,
         "probe_blocked":  probe_blocked,
         "probe_status":   probe_status,
-        "normal_status":  normal_resp.status_code if normal_resp else None,
+        "normal_status":  normal_resp.status_code if normal_resp is not None else None,
     }
 
 
 # ═══════════════════════════════════════════════════════════════
 # MODULE: BREACH INTELLIGENCE (leaks, infostealer, credentials)
 # ═══════════════════════════════════════════════════════════════
+
+def _same_site(a, b):
+    """Same domain, or one is a subdomain of the other. "x.com" is not netflix.com."""
+    a, b = (a or "").lower().strip("."), (b or "").lower().strip(".")
+    return bool(a and b) and (a == b or a.endswith("." + b) or b.endswith("." + a))
+
+
+def _pd_mask(v):
+    v = str(v or "")
+    return v if "*" in v or not v else v[:1] + "***"
+
+
+def _pd_leak_stats(domain):
+    """
+    Leaked credential statistics for a company domain, from ProjectDiscovery's
+    public endpoint (no key). The samples hold addresses that the source masks
+    itself; they are shown exactly as sent. A clear password would be masked here.
+    """
+    out = {"status": "ok", "employees": 0, "customers": 0, "devices": 0, "combolists": 0,
+           "employee_samples": [], "customer_samples": [], "top_employee_urls": [], "top_customer_urls": [],
+           "last_employee_leak": "", "timeline": []}
+    try:
+        r = requests.get("https://api.projectdiscovery.io/v1/leaks/stats/domain", params={"domain": domain},
+                         headers={"Accept": "application/json", "User-Agent": DEFAULT_UA}, timeout=25)
+        if r.status_code != 200:
+            out["status"] = "rate limited" if r.status_code == 429 else f"error: HTTP {r.status_code}"
+            return out
+        data = r.json()
+        if not isinstance(data, dict):
+            raise ValueError("unexpected answer")
+    except Exception as ex:
+        out["status"] = f"error: {type(ex).__name__}"
+        return out
+
+    def num(key, field):
+        row = next((x for x in data.get(key) or [] if isinstance(x, dict)), {})
+        return int(row.get(field) or 0)
+
+
+    def rows(key):
+        return [{"username": str(x.get("username") or "")[:120], "password": _pd_mask(x.get("password")),
+                 # the page is useful, its query string can hold personal data
+                 "url": str(x.get("url") or "").split("?")[0][:120], "country": x.get("country") or "",
+                 "date": str(x.get("log_date") or "")[:10]}
+                for x in (data.get(key) or [])[:500] if isinstance(x, dict)]
+
+    def urls(key):
+        return [{"url": str(x.get("url") or "").split("?")[0][:120], "count": int(x.get("count") or 0)}
+                for x in (data.get(key) or [])[:10] if isinstance(x, dict) and x.get("url")]
+
+    out.update({
+        "employees": num("leak_employees_count", "employees"), "customers": num("leak_customers_count", "customers"),
+        "devices": num("leak_devices_count", "devices"),
+        "combolists": num("combolist_exposure", "combolist_exposure"),
+        "employee_samples": rows("employees_sample_data"), "customer_samples": rows("customers_sample_data"),
+        "top_employee_urls": urls("top_used_urls_by_employees"), "top_customer_urls": urls("top_used_urls_by_customers"),
+    })
+    tl = sorted((int(x["Year"]), int(x["Month"]), int(x.get("CredentialsCount") or 0))
+                for x in data.get("leak_employees_timeline") or []
+                if isinstance(x, dict) and x.get("Year") and x.get("Month"))
+    out["timeline"] = [{"month": f"{y}-{m:02d}", "count": c} for y, m, c in tl][-24:]
+    out["last_employee_leak"] = next((x["month"] for x in reversed(out["timeline"]) if x["count"]), "")
+    return out
+
+
+def _pd_email_stats(email):
+    """What ProjectDiscovery's public endpoint says about one address (no key)."""
+    try:
+        r = requests.get("https://api.projectdiscovery.io/v1/leaks/stats/email", params={"email": email},
+                         headers={"Accept": "application/json", "User-Agent": DEFAULT_UA}, timeout=15)
+        if r.status_code == 404:
+            return {"status": "ok", "total": 0}
+        if r.status_code != 200:
+            return {"status": {401: "needs a key", 403: "needs a key", 429: "rate limited"}.get(r.status_code, f"HTTP {r.status_code}")}
+        data = r.json()
+        if not isinstance(data, dict):
+            raise ValueError
+    except Exception as ex:
+        return {"status": f"error: {type(ex).__name__}"}
+
+    def num(key, field):
+        row = next((x for x in data.get(key) or [] if isinstance(x, dict)), {})
+        try:
+            return int(row.get(field) or 0)
+        except (TypeError, ValueError):
+            return 0
+    keys = (("leak_employees_count", "employees"), ("leak_customers_count", "customers"),
+            ("leak_user_count", "user"), ("combolist_exposure", "combolist_exposure"))
+    if not any(k in data for k, _f in keys):       # another shape: unknown is not "clean"
+        return {"status": "unexpected answer"}
+    out = {"status": "ok", "employee": num(*keys[0]), "customer": num(*keys[1]), "personal": num(*keys[2]),
+           "combolists": num(*keys[3]), "devices": num("leak_devices_count", "devices")}
+    out["total"] = out["employee"] + out["customer"] + out["personal"] + out["combolists"]
+
+    def dicts(*names):
+        return [x for n in names for x in (data.get(n) or []) if isinstance(x, dict)]
+    kinds = ("employees", "customers", "user")
+    months = [f"{int(x['Year'])}-{int(x['Month']):02d}" for x in dicts(*[f"leak_{k}_timeline" for k in kinds])
+              if str(x.get("Year") or "").isdigit() and str(x.get("Month") or "").isdigit() and x.get("CredentialsCount")]
+    samples = dicts(*[f"{k}_sample_data" for k in kinds])
+    sites = {}
+    for x in dicts(*[f"top_used_urls_by_{k}" for k in kinds]) or samples:
+        host = urlsplit(str(x.get("url") or "")).netloc.split("@")[-1]     # the page can hold a token
+        if host:
+            sites[host] = sites.get(host, 0) + (x["count"] if isinstance(x.get("count"), int) else 1)
+    out["last_leak"] = max(months + [str(x.get("log_date") or "")[:7] for x in samples], default="")
+    out["sites"] = sorted(sites, key=lambda h: -sites[h])[:8]
+    out["passwords"] = list(dict.fromkeys(_pd_mask(x.get("password")) for x in samples if x.get("password")))[:5]
+    return out
+
+
+def _proxynova_page(url, tries=2):
+    """One page of ProxyNova's COMB search: (data, None), or (None, why it failed)."""
+    why = "no answer"
+    for n in range(tries):
+        if n:
+            _nap(2)
+        try:
+            r = requests.get(url, headers={"User-Agent": DEFAULT_UA, "Accept": "*/*"}, timeout=15)
+        except requests.exceptions.Timeout:
+            why = "no answer in 15 s"
+            continue
+        except Exception as ex:
+            why = f"no connection ({type(ex).__name__})"
+            continue
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        if r.status_code == 200 and isinstance(data, dict) and isinstance(data.get("lines"), list):
+            return data, None
+        # its server explains itself in JSON, with status 200 or not
+        said = str(data.get("exception_message") or data.get("error") or "") if isinstance(data, dict) else ""
+        why = "error on their server" if said or r.status_code >= 500 else "too many requests" if r.status_code == 429 \
+            else "request refused" if r.status_code >= 400 else "unexpected answer"
+        why += f" (HTTP {r.status_code}" + (f": {said[:140]}" if said else "") + ")"
+        if r.status_code in (400, 401, 403, 404):
+            break                              # the same request gets the same answer
+    return None, why
+
+
+HIBP_UA = "Kumo-Domain-Recon (https://github.com/karim852/KUMO-Domain-Recon-Tool)"
+
+
+def _xon_emails(emails, cap=25):
+    """
+    {email: {"status", "names"}} from XposedOrNot, a free breach index with a public
+    API and no key: 2 requests a second, 25 an hour, 100 a day per IP. What does not
+    fit in that is "not checked", never "not found".
+    """
+    out = {}
+    for i, email in enumerate(emails):
+        if i >= cap:
+            out[email] = {"status": "not checked (25 an hour)", "names": []}
+            continue
+        if i:
+            _nap(0.6)
+        try:
+            r = requests.get(f"https://api.xposedornot.com/v1/check-email/{quote(email, safe='')}", timeout=15,
+                             headers={"User-Agent": HIBP_UA, "Accept": "application/json"})
+            if r.status_code == 429:
+                for e in emails[i:]:
+                    out[e] = {"status": "rate limited", "names": []}
+                return out
+            data = r.json() if r.status_code in (200, 404) else None
+            if r.status_code == 404 or (isinstance(data, dict) and data.get("Error")):
+                out[email] = {"status": "ok", "names": []}
+            elif isinstance(data, dict) and isinstance(data.get("breaches"), list):
+                names = [n for b in data["breaches"] for n in (b if isinstance(b, list) else [b]) if isinstance(n, str)]
+                out[email] = {"status": "ok", "names": sorted(set(names), key=str.lower)}
+            else:
+                out[email] = {"status": f"HTTP {r.status_code}" if data is None else "unexpected answer", "names": []}
+        except Exception as ex:
+            out[email] = {"status": f"error: {type(ex).__name__}", "names": []}
+    return out
+
+
+def _hibp_emails(emails, key, budget=600):
+    """
+    {email: {"status", "breaches"}} from the official HIBP API, at the pace the
+    key allows (the service says how long to wait). Addresses left when the time
+    is up are "not checked", never "clean".
+    """
+    out, stop = {}, _now() + budget
+    gap = 0.2
+    for email in emails:
+        res = {"status": "not checked", "breaches": []}
+        for _try in range(3):
+            if _now() > stop:
+                break
+            try:
+                r = requests.get(f"https://haveibeenpwned.com/api/v3/breachedaccount/{quote(email, safe='')}", timeout=15,
+                                 headers={"hibp-api-key": key, "User-Agent": HIBP_UA})
+            except Exception as ex:
+                res["status"] = f"error: {type(ex).__name__}"
+                break
+            if r.status_code == 429:
+                try:
+                    wait = int(float(r.headers.get("Retry-After") or 6))
+                except ValueError:
+                    wait = 6
+                gap = max(gap, min(wait, 10))
+                if _now() + wait > stop:
+                    stop = 0
+                    break
+                _nap(wait + 0.2)
+                continue
+            if r.status_code == 200:
+                res = {"status": "ok", "breaches": [b.get("Name", "") for b in r.json() if isinstance(b, dict)]}
+            elif r.status_code == 404:
+                res = {"status": "ok", "breaches": []}
+            elif r.status_code in (401, 403):
+                res["status"] = "key refused"
+                stop = 0                       # the same answer would come for every address
+            else:
+                res["status"] = f"HTTP {r.status_code}"
+            break
+        out[email] = res
+        if _now() < stop:
+            _nap(gap)
+    return out
+
 
 def scan_breachintel(domain):
     """
@@ -10216,12 +14470,11 @@ def scan_breachintel(domain):
           /search-by-domain   → corporate infostealer hits
           /urls-by-domain     → stolen URL/credential pairs
 
-    Source 2 — Chiasmodon API (FREE tier, no key required)
-        Credential leak search:
-          /CompanyEmployeLogins  → employee username+password combos
-          /CompanyClientLogins   → customer credential leaks
-          /CompanyEmails         → email enumeration
-          /CompanyRelated        → related domains
+    Source 2 — ProjectDiscovery leak statistics (FREE, no key)
+        Credentials seen in malware logs, for the whole company domain:
+        employee, customer and device counts, when they leaked, which login
+        pages they were used on, and a few samples that arrive masked.
+        Endpoint: /v1/leaks/stats/domain (replaced Chiasmodon in v3.1)
 
     Source 3 — HaveIBeenPwned public breach list (FREE, no key)
         Checks domain against all known public breaches.
@@ -10231,12 +14484,14 @@ def scan_breachintel(domain):
 
     Optional (if env vars set):
         HIBP_API_KEY           → per-email breach lookup
-        CHIASMODON_API_KEY     → full Chiasmodon results
     """
     import os
 
+    # Leak databases are indexed by company domain, so www.example.com is
+    # looked up as example.com. It used to be sent as typed and matched nothing.
+    asked_for = domain
+    domain = _registrable(domain)
     hibp_key        = os.environ.get("HIBP_API_KEY", "").strip()
-    chiasmodon_key  = os.environ.get("CHIASMODON_API_KEY", "").strip()
 
     results = {
         "domain": domain,
@@ -10251,7 +14506,6 @@ def scan_breachintel(domain):
         },
         "api_keys_used": {
             "hibp": bool(hibp_key),
-                "chiasmodon": bool(chiasmodon_key),
         }
     }
 
@@ -10418,7 +14672,7 @@ def scan_breachintel(domain):
                 return None
 
             if employee_emails:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+                with _Pool(max_workers=5) as ex:
                     email_results = list(ex.map(check_email_stealer, list(employee_emails)[:10]))
                 hr["email_stealer_checks"] = [r for r in email_results if r is not None]
                 for ec in hr["email_stealer_checks"]:
@@ -10428,7 +14682,7 @@ def scan_breachintel(domain):
                             "type":   "email_infostealer_confirmed",
                             "detail": f"{ec['email']} — {ec['total_corporate_services']} corp + {ec['total_user_services']} personal services stolen",
                         })
-        else:
+        elif not hr["status"].startswith("error"):      # an outage is not "no data"
             hr["status"] = "no_data"
     except Exception as ex:
         hr["status"] = f"error: {ex}"
@@ -10436,103 +14690,19 @@ def scan_breachintel(domain):
     results["sources"]["hudsonrock"] = hr
 
     # ══════════════════════════════════════════════════════
-    # SOURCE 2: CHIASMODON API — FREE TIER, NO KEY NEEDED
+    # SOURCE 2: PROJECTDISCOVERY LEAK STATISTICS — FREE, NO KEY
     # ══════════════════════════════════════════════════════
-    chia = {"status": "ok", "employee_logins": [], "client_logins": [], "emails": [], "related": []}
-    CHIA_BASE = "http://chiasmodon.online/v2"
-    CHIA_KEY  = chiasmodon_key  # empty string = free tier
-
-    def chia_get(endpoint, page=1):
-        url = f"{CHIA_BASE}/{endpoint}?q={d}&key={CHIA_KEY}&page={page}"
-        try:
-            r = requests.get(
-                url, timeout=20, allow_redirects=True,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                    "Accept": "application/json, text/plain, */*",
-                },
-                verify=False,
-            )
-            if r.status_code in (200, 201, 202):
-                try:
-                    return r.json()
-                except Exception:
-                    return None
-        except Exception:
-            pass
-        return None
-
-    def chia_parse(raw):
-        """
-        Parse Chiasmodon response — actual format is a LIST:
-        [{"data": [{entry}, {entry}...], "page": 1}]
-        Each entry has: username, email, password, country, date
-        """
-        if not raw:
-            return []
-        # Unwrap list wrapper
-        if isinstance(raw, list):
-            entries = []
-            for item in raw:
-                if isinstance(item, dict):
-                    entries.extend(item.get("data", []) or [])
-                elif isinstance(item, list):
-                    entries.extend(item)
-            return entries
-        # Direct dict
-        if isinstance(raw, dict):
-            if raw.get("error"):
-                return []
-            return raw.get("data", []) or []
-        return []
-
-    # Employee logins — fetch pages 1 and 2
-    try:
-        raw1 = chia_get("CompanyEmployeLogins", page=1)
-        raw2 = chia_get("CompanyEmployeLogins", page=2)
-        logins = chia_parse(raw1) + chia_parse(raw2)
-        chia["employee_logins"] = [l for l in logins if isinstance(l, dict)][:200]
-        results["summary"]["total_employees_leaked"] += len(chia["employee_logins"])
-        for login in chia["employee_logins"][:20]:
-            pw   = login.get("password", "") or ""
-            user = login.get("email", "") or login.get("username", "") or login.get("user", "") or ""
-            if pw and len(pw) > 2:
-                results["summary"]["critical_findings"].append({
-                    "source": "chiasmodon",
-                    "type":   "employee_plaintext_password",
-                    "detail": f"{user} — pass: {pw[:3]}{'*'*max(0,len(pw)-3)} ({login.get('date','')})",
-                })
-    except Exception as ex:
-        chia["employee_status"] = f"error: {ex}"
-
-    # Client logins — fetch pages 1 and 2
-    try:
-        raw1 = chia_get("CompanyClientLogins", page=1)
-        raw2 = chia_get("CompanyClientLogins", page=2)
-        logins = chia_parse(raw1) + chia_parse(raw2)
-        chia["client_logins"] = [l for l in logins if isinstance(l, dict)][:200]
-        results["summary"]["total_clients_leaked"] += len(chia["client_logins"])
-    except Exception as ex:
-        chia["client_status"] = f"error: {ex}"
-
-    # Company emails
-    try:
-        raw = chia_get("CompanyEmails")
-        emails = chia_parse(raw)
-        chia["emails"] = [e for e in emails if isinstance(e, (dict, str))][:200]
-        results["summary"]["total_emails_found"] += len(chia["emails"])
-    except Exception:
-        pass
-
-    # Related domains
-    try:
-        raw = chia_get("CompanyRelated")
-        related = chia_parse(raw)
-        chia["related"] = [r for r in related if isinstance(r, (dict, str))][:30]
-    except Exception:
-        pass
-
-    results["sources"]["chiasmodon"] = chia
+    results["sources"]["projectdiscovery"] = pdl = _pd_leak_stats(domain)
+    if pdl["status"] == "ok":
+        results["summary"]["total_employees_leaked"] += pdl["employees"]
+        results["summary"]["total_clients_leaked"] += pdl["customers"]
+        if pdl["employees"]:
+            results["summary"]["critical_findings"].append({
+                "source": "projectdiscovery",
+                "type":   "employee_credentials_in_malware_logs",
+                "detail": f"{pdl['employees']:,} employee credentials in malware logs"
+                          + (f", latest {pdl['last_employee_leak']}" if pdl["last_employee_leak"] else ""),
+            })
 
     # ══════════════════════════════════════════════════════
     # SOURCE 3: HAVEIBEENPWNED — PUBLIC BREACH LIST (FREE)
@@ -10541,15 +14711,13 @@ def scan_breachintel(domain):
 
     # Get full public breach list and filter by domain
     try:
-        r = req("https://haveibeenpwned.com/api/v3/breaches", timeout=20,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
+        r = req("https://haveibeenpwned.com/api/v3/breaches", timeout=20, headers={"User-Agent": HIBP_UA})
         if r:
             all_breaches = r.json()
             # Match breaches where this domain appears as the breach domain
             dom_lo = domain.lower(); base_lo = dom_lo.split(".")[0]
             matched = [b for b in all_breaches if
-                       (dom_lo in (b.get("Domain","") or "").lower()
-                        or ((b.get("Domain","") or "").lower() and (b.get("Domain","") or "").lower() in dom_lo))
+                       _same_site(dom_lo, b.get("Domain"))
                        or (len(base_lo)>=5 and base_lo==(b.get("Name","") or "").lower())]
             hibp["domain_breaches"] = [{
                 "name":         b.get("Name", ""),
@@ -10569,35 +14737,6 @@ def scan_breachintel(domain):
                     results["summary"]["breach_names"].append(bname)
     except Exception as ex:
         hibp["status"] = f"error: {ex}"
-
-    # Per-email lookup (requires HIBP_API_KEY)
-    if hibp_key:
-        emails_to_check = []
-        # Collect emails from chiasmodon results
-        for e_item in chia.get("emails", [])[:10]:
-            email = e_item if isinstance(e_item, str) else e_item.get("email", "")
-            if email and "@" in email:
-                emails_to_check.append(email)
-        for login in chia.get("employee_logins", [])[:5]:
-            email = login.get("email", "")
-            if email and "@" in email:
-                emails_to_check.append(email)
-
-        email_results = {}
-        for email in list(set(emails_to_check))[:10]:
-            try:
-                r = req(
-                    f"https://haveibeenpwned.com/api/v3/breachedaccount/{quote(email)}",
-                    timeout=10,
-                    headers={"hibp-api-key": hibp_key, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"}
-                )
-                if r:
-                    email_results[email] = [b.get("Name") for b in r.json()]
-                import time; time.sleep(1.5)  # HIBP rate limit
-            except Exception:
-                pass
-        if email_results:
-            hibp["per_email_breaches"] = email_results
 
     results["sources"]["hibp"] = hibp
 
@@ -10634,17 +14773,12 @@ def scan_breachintel(domain):
         total_count = 0
 
         for page in range(MAX_PAGES):
-            r = req(
-                f"{COMB_URL}?query={quote(COMB_QUERY)}&start={page*COMB_LIMIT}&limit={COMB_LIMIT}",
-                timeout=15,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"}
-            )
-            if not r:
+            data, why = _proxynova_page(f"{COMB_URL}?query={quote(COMB_QUERY)}&start={page*COMB_LIMIT}&limit={COMB_LIMIT}",
+                                        tries=2 if page == 0 else 1)
+            if data is None:               # past the first 100 it often refuses: keep those
                 if page == 0:
-                    pn["status"] = "unreachable"
+                    pn["status"] = why
                 break
-
-            data = r.json()
             if page == 0:
                 total_count = data.get("count", 0)
                 pn["total_count"] = total_count
@@ -10660,7 +14794,7 @@ def scan_breachintel(domain):
 
             # Small delay to respect ~100 req/min
             import time as _time
-            _time.sleep(0.7)
+            _nap(0.7)
 
         pn["lines"] = all_lines
 
@@ -10741,7 +14875,7 @@ def scan_breachintel(domain):
 
     # ══════════════════════════════════════════════════════
     # SOURCE 5: HUDSON ROCK PER-EMAIL STEALER CHECK
-    # Collects all emails from: chiasmodon + proxynova
+    # Collects all emails from: the harvester + proxynova
     # and checks each against Hudson Rock Cavalier (free).
     # ══════════════════════════════════════════════════════
     all_stealer_emails = set()
@@ -10753,20 +14887,7 @@ def scan_breachintel(domain):
     # the target's customers, at gmail.com or their own employer's domain —
     # are never looked up: they are other people, out of scope for a domain
     # assessment, and querying them would be its own privacy problem.
-    # chia["client_logins"] is deliberately not read here.
-    _company_doms = _company_domains(domain)
-
-    # Chiasmodon employee logins
-    for _login in chia.get("employee_logins", []):
-        _em = (_login.get("email") or _login.get("username") or "").lower().strip()
-        if _is_company_email(_em, _company_doms):
-            all_stealer_emails.add(_em)
-
-    # Chiasmodon email list
-    for _e in chia.get("emails", []):
-        _em = (_e if isinstance(_e, str) else (_e.get("email") or _e.get("value") or "")).lower().strip()
-        if _is_company_email(_em, _company_doms):
-            all_stealer_emails.add(_em)
+    _company_doms = _company_domains(asked_for)
 
     # ProxyNova — already narrowed by the COMB query, re-checked anyway
     for _em in pn.get("unique_emails", []):
@@ -10781,7 +14902,7 @@ def scan_breachintel(domain):
     # credential-leak emails and missed the company's actual published staff
     # addresses — the ones most worth checking.
     try:
-        _harvested, _hdetails, _hsources = _collect_domain_emails(domain)
+        _harvested, _hdetails, _hsources = _collect_domain_emails(asked_for)
     except Exception:
         _harvested, _hdetails, _hsources = set(), {}, []
     for _em in _harvested:
@@ -10799,7 +14920,7 @@ def scan_breachintel(domain):
 
     # Run the Hudson Rock check on every collected address, in parallel
     hr_per_email = {}
-    _skipped = 0
+    _skipped = _cap = 0
     if all_stealer_emails:
         _HR_HDR = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36", "Accept": "application/json"}
 
@@ -10854,13 +14975,13 @@ def scan_breachintel(domain):
         _email_list = _all_sorted[:_cap] if _cap > 0 else _all_sorted
         _skipped = len(_all_sorted) - len(_email_list)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as _hrex:
+        with _Pool(max_workers=8) as _hrex:
             for _email, _result in _hrex.map(_check_hr_email, _email_list):
                 if _result is not None:
                     hr_per_email[_email] = _result
                     if _result.get("compromised"):
-                        results["summary"].setdefault("total_infostealer_hits", 0)
-                        results["summary"]["total_infostealer_hits"] += 1
+                        if not hr["total_employees"]:      # else already in the domain total
+                            results["summary"]["total_infostealer_hits"] += 1
                         results["summary"]["critical_findings"].append({
                             "source": "hudson_rock_email",
                             "type":   "email_infostealer_confirmed",
@@ -10884,12 +15005,84 @@ def scan_breachintel(domain):
         "unknown":          sum(1 for v in _vals if v.get("compromised") is None),
         "sources": {
             "harvester":  len(_harvested),
-            "chiasmodon": len([1 for _l in chia.get("employee_logins", [])
-                               if (_l.get("email") or "").lower().endswith("@" + _dom_lo)]),
             "proxynova":  len([1 for _e in pn.get("unique_emails", [])
                                if str(_e).lower().endswith("@" + _dom_lo)]),
         },
     }
+
+    # ══════════════════════════════════════════════════════
+    # SOURCES 6 AND 7: ProjectDiscovery and HIBP, address by address
+    # ══════════════════════════════════════════════════════
+    # HIBP answers for an address through its keyed API only. Without a key every
+    # address gets a link that opens the lookup in the user's own browser: HIBP does
+    # not allow programs on the endpoints its documentation leaves out.
+    checked = sorted(all_stealer_emails)[:_cap] if _cap > 0 else sorted(all_stealer_emails)
+    pd_mail, hibp_mail, xon_mail = {}, {}, {}
+
+    def pd_all():
+        for i in range(0, len(checked), 5):
+            with _Pool(5) as ex:
+                pd_mail.update(zip(checked[i:i + 5], ex.map(_pd_email_stats, checked[i:i + 5])))
+            bad = next((v["status"] for v in pd_mail.values() if v["status"] in ("needs a key", "rate limited")), None)
+            if bad:                            # do not insist
+                for e in checked[i + 5:]:
+                    pd_mail[e] = {"status": bad}
+                return
+
+    with _Pool(3) as ex:
+        jobs = [ex.submit(pd_all), ex.submit(lambda: xon_mail.update(_xon_emails(checked)))] if checked else []
+        if checked and hibp_key:
+            jobs.append(ex.submit(lambda: hibp_mail.update(_hibp_emails(checked, hibp_key))))
+        for j in jobs:
+            try:
+                j.result()
+            except Exception:
+                pass
+    if hibp_mail:
+        hibp["per_email_breaches"] = {e: v["breaches"] for e, v in hibp_mail.items() if v["breaches"]}
+
+    _comb = set(pn.get("unique_emails", []))
+    comb_pw = {x["email"]: x["password"] for x in pn.get("parsed", []) if x.get("password")}
+
+    def breaches(e):
+        """Known breaches of an address: HIBP when there is a key, XposedOrNot always."""
+        got = [("HIBP", hibp_mail[e]["breaches"])] if hibp_mail.get(e, {}).get("status") == "ok" else []
+        x = xon_mail.get(e) or {"status": "not checked", "names": []}
+        if x["status"] == "ok":
+            got.append(("XposedOrNot", x["names"]))
+        seen = {}
+        for _src, names in got:
+            for n in names:
+                seen.setdefault(re.sub(r"[^a-z0-9]", "", n.lower()), n)
+        return {"status": "ok" if got else x["status"], "names": sorted(seen.values(), key=str.lower), "sources": [src for src, _n in got]}
+
+    results["emails"] = [{
+        "email": e,
+        "breaches": breaches(e),
+        "comb_password": comb_pw.get(e, ""),
+        "found_in": [n for n, hit in (("site / open sources", e in {str(x).lower() for x in _harvested}), ("COMB leak", e in _comb)) if hit],
+        "hudsonrock": hr_per_email.get(e) or {"compromised": None, "status": "not checked"},
+        "hibp": hibp_mail.get(e) or {"status": "needs a key", "breaches": []},
+        "projectdiscovery": pd_mail.get(e) or {"status": "not checked"},
+        "links": {"hudsonrock": f"https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-email?email={quote(e, safe='')}",
+                  "projectdiscovery": f"https://api.projectdiscovery.io/v1/leaks/stats/email?email={quote(e, safe='')}",
+                  "hibp": f"https://haveibeenpwned.com/unifiedsearch/{quote(e, safe='')}"},
+    } for e in sorted(all_stealer_emails)]
+    results["summary"]["total_emails_found"] = len(results["emails"])
+    logs = [m for m in results["emails"] if m["projectdiscovery"].get("total")]
+    if logs:
+        results["summary"]["critical_findings"].append({
+            "source": "projectdiscovery", "type": "emails_in_malware_logs",
+            "detail": f"{len(logs)} of {len(results['emails'])} company emails in ProjectDiscovery's leaks: "
+                      + ", ".join(f"{m['email']} ({m['projectdiscovery']['total']})" for m in logs[:4])
+                      + (f" +{len(logs) - 4} more" if len(logs) > 4 else "")})
+    hit = [m for m in results["emails"] if m["breaches"]["names"]]
+    if hit:
+        results["summary"]["critical_findings"].append({
+            "source": "breaches", "type": "emails_in_known_breaches",
+            "detail": f"{len(hit)} of {len(results['emails'])} company emails in known breaches: "
+                      + ", ".join(f"{m['email']} ({len(m['breaches']['names'])})" for m in hit[:4])
+                      + (f" +{len(hit) - 4} more" if len(hit) > 4 else "")})
 
     # ══════════════════════════════════════════════════════
     # OSINT DEEP LINKS (always generated, no key needed)
@@ -10903,7 +15096,7 @@ def scan_breachintel(domain):
         "BreachDirectory":       f"https://breachdirectory.org/",
         "Snusbase":              f"https://snusbase.com/",
         "HudsonRock Cavalier":   f"https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-domain?domain={d}",
-        "Chiasmodon":            f"http://chiasmodon.online/v2/CompanyEmployeLogins?q={d}&key=&page=1",
+        "ProjectDiscovery Leaks": f"https://api.projectdiscovery.io/v1/leaks/stats/domain?domain={d}",
     }
 
     return results
@@ -10961,20 +15154,40 @@ def _is_company_email(email, company_domains):
     return bool(local) and dom in set(company_domains)
 
 
-_EMAIL_HARVEST_CACHE = {}
-_EMAIL_HARVEST_LOCK = _threading.Lock()
+def _decode_cfemail(h):
+    """Cloudflare hides addresses as data-cfemail="<hex>": the first byte is the XOR key."""
+    try:
+        b = bytes.fromhex(h)
+        return "".join(chr(c ^ b[0]) for c in b[1:])
+    except ValueError:
+        return ""
+
+
+def _email_text(html):
+    """Page text with hidden and encoded addresses made readable."""
+    from html import unescape
+    from urllib.parse import unquote
+    t = html or ""
+    t += " " + " ".join(_decode_cfemail(h) for h in
+                        re.findall(r'(?:data-cfemail=["\']|/cdn-cgi/l/email-protection#)([0-9a-fA-F]{6,})', t))
+    t = re.sub(r'\\u003[ce]|\\u0022', ' ', t)          # <, > and quotes inside JSON
+    t = unquote(unescape(t).replace("%20", " "))
+    return re.sub(r'\s*[\[(]\s*(?:at|@)\s*[\])]\s*', '@', t, flags=re.I)
 
 
 def _collect_domain_emails(domain):
+    """The harvest, once per scan: two modules need it and the second waits for the first."""
+    a, b, c = _once(("emails", (domain or "").lower()), lambda: _harvest_emails(domain)) or (set(), {}, [])
+    return set(a), dict(b), list(c)
+
+
+def _harvest_emails(domain):
     """
     Harvest @domain email addresses from open sources. Returns
     (emails_set, details, sources_used).
 
     Shared by scan_email_harvest and scan_breachintel so the per-email stealer
-    check sees every address the harvester found. The result is cached per
-    domain for the life of the process and guarded by a lock, because the two
-    modules run concurrently in the web UI: without it they would either
-    duplicate every request or race.
+    check sees every address the harvester found.
 
     Sources:
       1. Hunter.io public domain search (no key, limited)
@@ -10984,12 +15197,6 @@ def _collect_domain_emails(domain):
       5. DNS SOA record (admin email field)
     """
     import re as _re
-
-    key = (domain or "").lower()
-    with _EMAIL_HARVEST_LOCK:
-        if key in _EMAIL_HARVEST_CACHE:
-            cached = _EMAIL_HARVEST_CACHE[key]
-            return set(cached[0]), dict(cached[1]), list(cached[2])
 
     emails_found = set()
     sources_used = []
@@ -11006,7 +15213,8 @@ def _collect_domain_emails(domain):
     EMAIL_RE = _re.compile(
         r'\b[A-Za-z0-9._%+\-]+@(?:' +
         "|".join(_re.escape(d) for d in _company) +
-        r')(?![A-Za-z0-9.\-])',
+        # "write to info@acme.com." at the end of a sentence is an address too
+        r')(?![A-Za-z0-9\-]|\.[A-Za-z0-9])',
         _re.IGNORECASE
     )
 
@@ -11016,7 +15224,7 @@ def _collect_domain_emails(domain):
             r = requests.get(url, timeout=6, verify=False, allow_redirects=True,
                              headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
             if r.status_code == 200:
-                found = set(m.lower() for m in EMAIL_RE.findall(r.text))
+                found = set(m.lower() for m in EMAIL_RE.findall(_email_text(r.text)))
                 if found:
                     sources_used.append(label)
                     for e in found:
@@ -11027,26 +15235,29 @@ def _collect_domain_emails(domain):
             pass
 
     # ── Source 1: Hunter.io public domain search ──
-    harvest_page(f"https://hunter.io/domain-search?domain={domain}", "hunter.io")
+    mail_domain = _registrable(domain)
+    harvest_page(f"https://hunter.io/domain-search?domain={mail_domain}", "hunter.io")
 
     # ── Source 2: crt.sh — sometimes has email in cert subject/SAN ──
     try:
-        r = req(f"https://crt.sh/?q=%25%40{domain}&output=json", timeout=10)
+        r = req(f"https://crt.sh/?q=%25%40{mail_domain}&output=json", timeout=10)
         if r:
             data = r.json()
+            before = len(emails_found)
             for entry in data[:200]:
                 name_value = entry.get("name_value", "")
                 for e in EMAIL_RE.findall(name_value):
                     emails_found.add(e.lower())
                     email_details.setdefault(e.lower(), {"sources": []})
                     email_details[e.lower()]["sources"].append("crt.sh")
-            if emails_found:
+            if len(emails_found) > before:
                 sources_used.append("crt.sh")
     except Exception:
         pass
 
     # ── Source 3: Web page scraping — parallel, 4s timeout each ──
-    scrape_paths = ["/contact", "/contact-us", "/about", "/about-us", "/team", "/support"]
+    scrape_paths = ["/contact", "/contact-us", "/about", "/about-us", "/team", "/support",
+                    "/nous-contacter", "/a-propos", "/mentions-legales", "/legal", "/privacy", "/impressum"]
     import threading as _thr3
     _s3_lock = _thr3.Lock()
     def _scrape_path(path):
@@ -11058,7 +15269,7 @@ def _collect_domain_emails(domain):
                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"}
                 )
                 if r.status_code == 200:
-                    found = set(m.lower() for m in EMAIL_RE.findall(r.text))
+                    found = set(m.lower() for m in EMAIL_RE.findall(_email_text(r.text)))
                     if found:
                         with _s3_lock:
                             for e in found:
@@ -11070,7 +15281,7 @@ def _collect_domain_emails(domain):
             except Exception:
                 continue
         return False
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as _scex:
+    with _Pool(max_workers=6) as _scex:
         if any(list(_scex.map(_scrape_path, scrape_paths))):
             sources_used.append("web-scrape")
 
@@ -11080,7 +15291,7 @@ def _collect_domain_emails(domain):
             r = requests.get(f"{scheme}://{domain}", timeout=5, verify=False,
                              headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
             if r.status_code == 200:
-                found = set(m.lower() for m in EMAIL_RE.findall(r.text))
+                found = set(m.lower() for m in EMAIL_RE.findall(_email_text(r.text)))
                 for e in found:
                     emails_found.add(e)
                     email_details.setdefault(e, {"sources": [], "stealer": None})
@@ -11094,12 +15305,14 @@ def _collect_domain_emails(domain):
     # ── Source 5: DNS SOA record (often has admin email) ──
     try:
         import dns.resolver as _dns
-        soa = _dns.resolve(domain, "SOA")
+        _gate()
+        soa = _dns.resolve(mail_domain, "SOA")
         for rec in soa:
             # SOA rname field: admin.example.com → admin@example.com
             rname = str(rec.rname).rstrip(".")
-            if domain.lower() in rname.lower():
-                email_guess = rname.replace(".", "@", 1)
+            if mail_domain in rname.lower():
+                # the first unescaped dot is the @; "john\\.doe.example.com" is john.doe@example.com
+                email_guess = _re.sub(r'(?<!\\)\.', '@', rname, count=1).replace("\\.", ".")
                 if "@" in email_guess and EMAIL_RE.match(email_guess):
                     emails_found.add(email_guess.lower())
                     email_details.setdefault(email_guess.lower(), {"sources": []})
@@ -11109,9 +15322,6 @@ def _collect_domain_emails(domain):
         pass
 
 
-    with _EMAIL_HARVEST_LOCK:
-        _EMAIL_HARVEST_CACHE[key] = (set(emails_found), dict(email_details),
-                                     list(set(sources_used)))
     return emails_found, email_details, list(set(sources_used))
 
 
@@ -11130,6 +15340,7 @@ def scan_email_harvest(domain):
         "emails":       email_list,
         "sources_used": list(set(sources_used)),
         "domain":       domain,
+        "mail_domains": _company_domains(domain),   # @acme.com counts when www.acme.com is scanned
     }
 
 
@@ -11138,6 +15349,726 @@ def scan_email_harvest(domain):
 # ═══════════════════════════════════════════════════════════════════
 # MODULE: FAVICON HASH FINGERPRINTING
 # ═══════════════════════════════════════════════════════════════════
+# Shodan-style favicon hashes and the product behind each one, from the
+# favicon-detect template of ProjectDiscovery's nuclei-templates (MIT License).
+_FAVICON_MMH3 = {int(line.split(" ", 1)[0]): line.split(" ", 1)[1] for line in """
+-1314864135 10
+970132176 3cx Phone System
+-166151761 Abilis Network Automation
+-1275148624 Accrisoft
+-183163807 Ace
+-1595726841 AceNet AceReporter Report
+-347188002 Acuneti360
+-587741716 Adb Broadband Spa Network
+-333791179 Adobe Campaign Classic
+688609340 Agentejo Cockpit
+321909464 Airwatch
+-1153873472 Airwatch
+1095915848 Airwatch
+788771792 Airwatch
+-1863663974 Airwatch
+1333537166 Alfresco
+1227052603 Alibaba Cloud Block Page
+1876585825 Alibi Nvr
+-1779611449 Alienvault
+-1544605732 Amazon
+716989053 Amazon
+-1255347784 Angular Io Angularjs
+463802404 Anyscale Ray
+587330928 Apache Impala
+-186961397 Apache Kylin
+1582430156 Apache Superset
+-632070065 Apache Haus
+-297069493 Apache Tomcat
+-839356603 Apigee
+494866796 Aplikasi
+11794165 Apollo
+1232159009 Apple
+1382324298 Apple
+-1498185948 Apple
+-633108100 Appwrite
+-1261322577 Aqua Enterprise
+-1745552996 Arbor Networks
+1479202414 Arcadyan O2 Box Network
+889652940 Archibus Web Central
+-1378182799 Archivematica
+-1889244460 ArcServe
+-2062596654 Arista Velocloud
+-1477563858 Arris
+-360566773 Arris Network
+1142227528 Aruba Virtual Controller
+-1710631084 Askey Cable Modem
+89321398 Askey Cable Modem
+1772087922 Asp.net Favicon
+1011076161 ASPECT Control
+552592949 Asus Aicloud
+1678170702 Asustor
+-1706783005 Atlantis
+743365239 Atlassian
+628535358 Atlassian
+705143395 Atlassian
+-1379982221 Atlassian Bamboo
+-305179312 Atlassian Confluence
+-1642532491 Atlassian Confluence
+981867722 Atlassian Jira
+552727997 Atlassian Jira
+-1581907337 Atlassian Jira
+983734701 Avatier Password Management
+1318124267 Avigilon
+-194439630 Avtech IP Surveillance Camera
+475379699 Axcient Replibit Management Server
+-1247684400 Axigen WebMail
+-1616143106 Axis Network Cameras
+1118684072 Baidu
+-1507567067 Baidu IP Error Page
+1436966696 Barracuda
+-2116540786 Bet365
+878647854 Big IP
+-375623619 Bintec Elmeg
+1770799630 Bintec Elmeg
+-1607644090 Bitnami
+-2115208104 Bitrix24
+-1593651747 Blackboard
+-503480258 Blogger
+-520888198 Blue Iris Webcam
+-1119613926 Bluehost
+1169183049 Boaserver
+829321644 Bomgar Support Portal
+-1702769256 Bosch Security Systems Camera
+394527072 Brightdata Proxies
+-850502287 Buddy
+-329747115 C Lodop
+-1738184811 Cacaoweb
+-1606065523 Cachet
+1251810433 Cafe24 Korea
+980692677 Cake PHP
+-435817905 Cambium Networks
+575613323 Canvas Lms Learning Management
+988422585 Caprover
+163538942 CData RSB Connect
+-374133142 Celery Flower
+-1908556829 Centurylink Modem Gui Login Eg
+2128230701 Chainpoint
+794809961 Checkpoint
+-1822098181 Checkpoint Gaia
+-276759139 Chef Automate
+-646322113 Cisco Eg
+163842882 Cisco Meraki
+804949239 Cisco Meraki Dashboard
+-299287097 Cisco Router
+-521603470 Cisco Ucs
+-687783882 Claimtime Ramsell Public Health Safety
+-805544463 Clawdbot Control Panel
+538583492 ClipBucket
+151132309 CloudPanel
+-235701012 Cnservers Llc
+739801466 Cofense Vision
+-342262483 Combivox
+-1588746893 Communigate
+96215732 Comxchange
+-994319624 Coverity
+1993518473 Cpanel Login
+1544230796 Cpanel Login
+1244636413 Cpanel Login
+-1457536113 Cradlepoint
+1466912879 Cradlepoint Technology Router
+-47932290 CraftCMS
+-1022206565 Crushftp
+-532394952 Cx
+1462981117 Cyberoam
+-1317621215 D Link D View
+-355305208 D Link Camera
+-1897829998 D Link Camera
+-2031183903 D Link Network
+1081719753 D Link Network
+1703788174 D Link Router Network
+517158172 D Link Router Network
+1038500535 D Link Router Network
+-1466785234 Dahua
+1653394551 Dahua Web Service
+1281253102 Dahua Storm DVR
+2019488876 Dahua Storm IP Camera
+833190513 Dahua Storm IP Camera
+-1013024216 Dashy
+1198579728 DbGate Web Client Management
+252728887 Dd Wrt Milli Httpd
+-1153950306 Dell
+363324987 Dell Sonicwall
+944969688 Deluge
+-1589842876 Deluge Web UI
+-1961046099 Dgraph Ratel
+-373674173 Digital Keystone Dk
+2068154487 Digium Switchvox
+-505448917 Discuz
+1037387972 Dlink Router
+31972968 Dlink Webcam
+-1354933624 Dlink Webcam
+1221759509 Dlink Webcam
+1144925962 Dlink Webcam
+-1465479343 Dnn CMS
+-1814887000 Docker
+1937209448 Docker
+-630493013 Dokuwiki
+440258421 Dolibarr
+90680708 Domoticz Home Automation
+24048806 Doris Dashboard
+1354079303 Drone CI
+-167656799 Drupal
+1174841451 Drupal
+400100893 DVR
+-560297467 DVR Korean
+1828614783 Dynatrace
+-1961736892 DzzOffice
+1693580324 Eagle For Apache Kakfa
+1611729805 Elastic Database
+1552860581 Elastic Database
+1877797890 Eltex Router
+902188936 Emby
+-670975485 EmqDefault
+-1225484776 Endian Firewall
+1463037400 Enghouse Systems Lifesize
+1973665246 Entrolink
+-368490461 Entronix Energy Management Platform
+236252842 Esl Management System
+-1818779764 Etic Telecom
+305412257 Eventum
+-977323269 Everything Server
+476213314 Exacq
+420473080 Exostar Managed Access Gateway
+-335242539 F5 Big IP
+509789953 Farming Simulator Dedicated Server
+-1294748862 Fastpanel
+774252049 Fastpanel Hosting
+-1117549627 Fastvue
+2072198544 Ferozo Panel
+1052926265 File Browser
+-1599943282 FileCatalyst
+95271369 Fireeye
+1476335317 Fireeye
+-842192932 Fireeye
+105083909 Fireeye
+240606739 Fireeye
+2121539357 Fireeye
+-569941107 Fireware Watchguard
+-1189292869 Flatpress
+-393788031 Flussonic Video Streaming
+1319699698 Form.io
+945408572 Fortinet Forticlient
+1170495932 Fortra GoAnywhere MFT
+1838417872 Freebox Os
+-219752612 Fritz!box
+1862132268 Gargoyle Router Management Utility
+-2098066288 GenieACS
+-1015932800 Ghost CMS
+-1231681737 Ghost CMS
+-165631681 Gibbon
+1969970750 Gitea
+1278323681 Gitlab
+516963061 Gitlab
+-1474875778 Glpi
+-647318973 Gm77
+1484947000 GoAnyWhere
+1828756398 GoAnywhere
+917966895 Gogs
+708578229 Google
+251106693 Gpon Home Gateway
+1614287628 Gradle Enterprise
+-1398529462 Grandstream
+-1067420240 Graphql
+926501571 Handle Proxy
+-873627015 Herospeed Digital Technology Co
+-476299640 Hestiacp
+2124459909 Hfs Http File Server
+731374291 Hfs Http File Server
+92627686 Hitachi
+1749354953 Hitachi Pentaho Business Analytics Server
+94231047 Hitachi Management
+607846949 Hitron Technologies
+711742418 Hitron Technologies Inc
+1604363273 HiveManager
+-421986013 Homegrown Website Hosting
+-417785140 Homer
+903086190 Honeywell
+-741491222 Horde
+2104916232 Horde Webmail
+-972810761 Hostmonster Web Hosting
+-1521640213 HotelDruid Hotel Management Software
+2059618623 HP Ilo
+905744673 HP Printer
+-2144363468 HP Printer Server
+281559989 Huawei
+-1395400951 Huawei Adsl Router
+2109473187 Huawei Claro
+-884776764 Huawei Network
+987967490 Huawei Network
+1188645141 Hxxps
+-399298961 IBM Maximo
+965982073 IBM OpenAdmin Tool
+1337147129 IBM WebSphere Application
+728788645 IBM Notes
+1726027799 IBM Server
+1424295654 Icecast Streaming Media Server
+2144485375 IceWarp Webmail Server
+1841044852 ICT Protege WX
+-60395993 Ictbroadcast
+-450254253 Idera
+-256828986 Idirect Canada Network Management
+-271448102 Ikuai Networks
+-43504595 Immich
+1648531157 Infinet Wireless Wanflex Network
+671221099 Innovaphone
+-1748763891 Instar Full Hd IP Camera
+-1169314298 Instar IP Cameras
+2006716043 Intelbras Sa
+283740897 Intelbras Sa
+-1343070146 Intelbras Sa
+-359621743 Intelbras Wireless
+-689902428 Iomega NAS
+-600508822 Iomega NAS
+656868270 Iomega NAS
+-2056503929 Iomega NAS
+-1656695885 Iomega NAS
+331870709 Iomega NAS
+1241049726 Iomega NAS
+998138196 Iomega NAS
+322531336 Iomega NAS
+-401934945 Iomega NAS
+-613216179 Iomega NAS
+-1698328762 Ionic
+-601917817 IP Webcam
+-1383463717 Iparapheur
+-195508437 Ipecs
+-81573405 ISAMS
+-986678507 Isp Manager
+-1151675028 Isp Manager Web Hosting Panel
+483383992 Ispconfig
+1862800928 Ivanti Traffic Manager
+896412703 Iw
+1262005940 Jamf Pro Login
+90066852 Jaws Web Server IP Camera
+768231242 Jaws Web Server IP Camera
+-656811182 Jboss
+937999361 Jboss Application Server 7
+1380908726 JeecgBoot
+462223993 Jeedom Home Automation
+-2017604252 Jellyseerr
+81586312 Jenkins
+-629047854 Jetty
+855273746 Jira
+-1343712810 Joget
+1627330242 Joomla
+-1950415971 Joomla
+366524387 Joomla
+-2032163853 Jorani Benjamin BALET
+-1298131932 JshERP
+2141724739 Juniper Device Manager
+-895963602 Jupyter Notebook
+1248917303 Jupyterhub
+1734609466 Justhost
+2056442365 Kanboard
+-1445519482 Kaseya
+-2144699833 Kasm
+547282364 Keenetic
+-1738727418 Keepitsafe Management Console
+-677167908 Kerio Connect Webmail
+-1678298769 Kerio Connect Webmail
+-631002664 Kerio Control Firewall
+-466504476 Kerio Control Firewall
+-1650202746 KevinLAB
+-1105083093 Keycloak Admin
+-1267819858 Keyhelp Keyweb Ag
+726817668 Keyhelp Keyweb Ag
+-267431135 Kibana
+-759754862 Kibana
+-1200737715 Kibana
+75230260 Kibana
+1668183286 Kibana
+-1215318992 Kiteworks PCN
+-1203021870 Kubeflow
+2130463260 Kubernetes Operational View
+-379154636 KubeView
+-50306417 Kyocera Printer
+-1649949475 Label Studio
+-1277814690 Lacie
+-325082670 Lancom Systems
+882208493 Lantronix Spider
+450899026 Laravel Horizon
+-1054477011 Leica RefWorx
+538585915 Lenel
+-2024949122 Liferay
+129457226 Liferay Portal
+1467395679 Ligowave Network
+874152924 Likeshop
+1781653957 LimeSurvey Survey Software
+-2063036701 Linksys Smart Wi Fi
+541087742 Liquidfiles
+1906448386 Liquidfiles
+904434662 Loxone Automation
+784872924 Lucee
+-1351901211 Luma Surveillance
+-299324825 Lupus Electronics Xt
+-1205024243 Lwip A Lightweight Tcp IP Stack
+1629518721 Macos Server Apple
+-38580010 Magento
+2146763496 Mailcow
+2127152956 Mailwizz
+1903390397 MajorDoMo
+662709064 MantisBT
+1913538826 Material Dashboard
+1273982002 Mautic Open Source Marketing Automation
+1464851260 MCMS
+99432374 Mdaemon Remote Administration
+-766957661 Mdaemon Webmail
+-676779906 Meinberg
+938616453 Mersive Solstice
+1953726032 Metabase
+-127886975 Metasploit
+1139788073 Metasploit
+-1235192469 Metasploit
+579239725 Metasploit
+-1723752240 Microhard Systems
+-1414475558 Microsoft IIS
+-1249852061 Microsoft Outlook
+442749392 Microsoft Owa
+780351152 Microweber
+-1922044295 Mitel Networks Micollab End User Portal
+1506998866 Mitsubishi Air Condition
+1490343308 Mk Auth
+545827989 Mobileiron
+967636089 Mobileiron
+362091310 Mobileiron
+2086228042 Mobileiron
+661332347 Mobotix Camera
+1949005079 Modoboa
+-1702393021 Mofinetwork
+419828698 MonstraCMS
+-438482901 Moodle
+702863115 MooSocial
+-923693877 Motioneye Camera
+989289239 MOVEit Transfer
+381100274 Moxapass Iologik Remote Ethernet Io Server
+-2073748627 MSNSwitch Firmware MNT
+331817455 Mspcontrol
+916642917 Multilaser
+-736276076 Myasp
+1519363246 N Central
+-831756631 N8n
+598296063 Navicat On Prem Server
+1922032523 Nec Webpro
+-1929912510 Netasq Secure Stormshield
+5471989 Netcom Technology
+5542029 Netcomwireless Network
+1302486561 Netdata
+-182423204 Netdata Dashboard
+1585145626 Netdata Dashboard
+902521196 Netflix
+-1319025408 Netgear
+1047213685 Netgear Network
+-137295400 Netgear Readynas
+-978656757 Netiaspot Network
+-594256627 Netis Network Devices
+-1124868062 Netport Software Dsl
+-1575154882 Netsparker Enterprise
+-582931176 NexusPHP
+-676077969 Niagara Web Server
+1991562061 Niagara Web Server Tridium
+-2017596142 NocoDB Version
+321591353 Node Red
+2071993228 Nomadix Access Gateway
+-831826827 Nos Router
+-1442789563 Nuxt Js
+1307375944 Octoprint 3d Printer
+-617743584 Odoo
+-800060828 OfficeKeeper Admin
+-1583478052 Okazik
+-625364318 Okofen Pellematic
+983384876 One Identity Password Manager
+1234311970 Onera
+1550906681 OpenBMCS
+-1264095219 OpenBullet
+1966198264 Openerp Now Known As Odoo
+1211608009 Openfire Admin Console
+-609520537 Opengeo Suite
+-693082538 Openmediavault NAS
+1836828108 Openproject
+-986816620 Openrg
+1167011145 OpenSNS
+786533217 Openstack
+-923088984 Openstack
+1232596212 Openstack
+407286339 OpenTSDB
+396533629 Openvpn
+-1898583197 OpenVZ Web
+-675839242 Openwrt Luci
+1941381095 Openwrt Luci
+-1148190371 Opnsense
+1414300307 Oracle
+1792417660 Oracle Rest Data Services
+-1529860313 OSQuery Fleet
+-374235895 Ossia Provision Sr
+-2006308185 Otrs Open Ticket Request System
+1768726119 Outlook Web Application
+1356662359 Outlook Web Application
+-1616115760 Owncloud
+602431586 Palo Alto Login Portal
+-318947884 Palo Alto Networks
+727253975 Paradox IP Module
+-652508439 Parallels Plesk Panel
+-519765377 Parallels Plesk Panel
+-771764544 Parallels Plesk Panel
+246145559 Parse
+1405460984 Pfsense
+1015545776 Pfsense
+-1010568750 Phpmyadmin
+-476231906 Phpmyadmin
+432733105 Pi Star
+933976300 Pichome
+540706145 Piwigo
+2099342476 Pkp Openjournalsystems Public Knowledge Project
+-134375033 Plesk
+-1050786453 Plesk
+-981606721 Plesk
+-895890586 Plex Server
+1469328760 PMB
+77044418 Polycom
+-1424036600 Portainer Docker Management
+492290497 Possible IP Camera
+999357577 Possibly DVR
+-1788112745 Powermta Monitoring
+932345713 Prometheus Promtail
+-1399433489 Prometheus Time Series Collection And Processing Server
+-1630354993 Proofpoint
+942678640 Proofpoint Protection Server
+213144638 Proxmox
+-655683626 Prtg Network Monitor
+762074255 QdPM
+-74348711 Qlik Sense Enterprise
+-1041180225 Qnap NAS Virtualization Station
+1064742722 Rabbitmq
+-1492966240 Radix
+464587962 Rancher
+-1324930554 Rancher Dashboard
+-1465760059 RaspAP
+-578216669 RaspberryMatic
+-2009722838 React
+2055322029 Realtek
+698624197 Redash
+603314 Redmine
+1817615343 Regify
+72005642 Remobjects Sdk Remoting Sdk
+-38705358 Reolink
+-1308238121 Reolink
+-1933493443 Residential Gateway
+969374472 RethinkDB Administration Console
+106844876 Revive Adserver
+1135165421 Ricoh
+225632504 Rocket Chat
+-976235259 Roundcube Webmail
+-2140379067 Roundcube Webmail
+-1893514038 RSSHub
+217119619 RStudio Connect
+-2069844696 Ruckus Wireless
+-692947551 Ruijie Networks Login
+-1499940355 Rukovoditel
+-1528414776 Rumpus
+-1939892142 Sabnzbd
+-1547576879 Saia Burgess Controls Pcd
+552597979 Sails
+1433417005 Salesforce
+123821839 Sangfor
+-1810847295 Sangfor
+-1926484046 Sangfor
+1347937389 SAP Conversational Ai
+-1967743928 SAP Id Service
+-266008933 SAP Netweaver
+957255151 SAS
+-1663319756 SAUTER ModuWeb Vision
+-139383140 Schneider Electric
+487597720 Schneider Electric Ecostruxure
+953127083 Schneider Electric Xflow
+-12700016 Seafile
+1552322396 Seafile
+240136437 Seagate Technology NAS
+1857752096 Searxng Search
+-1101206929 SECUI WAF
+1051648103 Securepoint
+-41369781 Selea ANPR Camera
+-656528622 Selea CarPlateServer
+-749942143 Sensu By Sumo Logic
+-2054889066 Sentora
+2063428236 Sentry
+86919334 Servicenow
+1701804003 ServiceNow
+-1373456171 Setup GitHub Enterprise
+816588900 ShardingSphere ElasticJob UI
+-629968763 Shell In A Bo
+224536051 Shenzhen Coship Electronics
+-10974981 Shinobi Cctv
+1326164945 Shock&innovation Netis Setup
+-632583950 Shoutcast Server
+-336242473 Siemens Ozw772
+-1051205943 Siemens Simatic S7 1200
+-1571472432 Sierra Wireless Ace Manager Airlink
+635899646 Silverback MDM
+1117165781 Simplehelp Remote Support
+-1807411396 Skype
+385597939 Skysea Clientview
+-43161126 Slack
+99395752 Slack Instance
+-1935525788 Smartermail
+1410071322 SmarterTools SmarterTrack
+-644617577 Smartlang
+430582574 Smartping
+431627549 Snipe IT
+307296554 Snowflake
+-244067125 SolarView Compact
+-1416464161 SolarWinds ARM
+812385209 Solarwinds Serv U Ftp Server
+1485257654 Sonarqube
+-1546574541 Sonatype Nexus Repository Manager
+1323738809 Sonatype Nexus Repository Manager
+631108382 Sonicwall
+-1381126564 SonicWall GMS And Analytics Web Services
+-1548649046 Sophos
+-830586692 Sophos Email Appliance
+-1274798165 Sophos Mobile Managed On Premises
+-893681401 Sophos Web Appliance
+1601194732 Sophos Cyberoam Appliance
+1045696447 Sophos User Portal
+-1548359600 SOUND4 IMPACTFIRST PULSE Eco
+-1688698891 Spamexperts
+-1000719429 SpamSniper
+-2117390767 Spiceworks Panel
+116323821 Spring Boot
+1099097618 Squide
+-332324409 Starface Voip Software
+115295460 Strider CD
+1199592666 Structurizr
+979634648 Struxureware Schneider Electric
+781922099 Sunbird DCIM
+1975413433 Sunny Webbox
+1410610129 Supermicro Intelligent Management Ipmi
+-590892202 Surfilter Ssl VPN Portal
+-2015389528 Synapse Mobility
+1483097076 Syncthru Web Service Printers
+149371702 Synology Diskstation
+1235070469 Synology VPN Plus
+1540720428 SysAid Server
+824580113 T Up OpenFrame
+-1441956789 Tableau
+97604680 Tandberg
+-1734573358 Tc Group
+-702384832 Tcn
+-1944119648 Teamcity
+1594377337 Technicolor
+-2138771289 Technicolor
+1835479497 Technicolor Gateway
+156312019 Technicolor Thomson Speedtouch Network Adsl
+-1452159623 Tecvoz
+1059329877 Tecvoz
+119741608 Teltonika
+-1612496354 Teltonika
+607493189 Teltonika Networks
+557327884 Temporal Web UI
+-2145085239 Tenda Web Master
+-1478287554 TeslaMate
+-1414548363 ThinVNC
+-1346447358 Tilginab Homegateway
+2134367771 TimeKeeper
+-759108386 Tongda
+547474373 Totolink Network
+1842351293 Tp Link Network Device
+1274078387 Tp Link Network Device
+-335153896 Traccar Gps Tracking
+512590457 Trendnet IP Camera
+-1093172228 Truvision Nvr
+1782271534 Truvision Nvr Interlogix
+-1238669242 Tufin SecureTrack
+-878891718 Twonky Server Media Streaming
+1249285083 Ubiquiti Aircube
+-697231354 Ubiquiti Airos
+1020814938 Ubiquiti Airos
+-1446794564 Ubiquiti Login Portals
+1157789622 Ubiquiti Unms
+-1677255344 Ubnt Router UI
+-130447705 Umami
+176427349 UniboPanel
+768816037 Unifi Video Controller Airvision
+-1775553655 Unified Management Console Polycom
+-1697334194 Univention Portal
+-902890504 Universal Media Server
+16202868 Universal Devices Ud
+1632780968 Université Toulouse 1 Capitole
+1103599349 Untangle
+1911253822 Upc Ceska Republica Network
+-1162730477 Vanderbilt Spc
+-919788577 Vault
+-633512412 Veeam
+-1728967963 Veeam Service Provider Console
+-2097033750 VertaAI ModelDB
+1954835352 Vesta Hosting Control Panel
+-1761642992 Vesta Hosting Control Panel
+-1970367401 Vidyo Admin
+104189364 Vigor Router
+876876147 Virtua Software
+706602230 Visualsvn Server
+-1654229048 Vivotek Camera
+-1255992602 Vmware Horizon
+1895360511 Vmware Horizon
+-991123252 Vmware Horizon
+1642701741 Vmware Secure File Transfer
+-1250474341 Vmware Workspace ONE Access
+165976831 Vodafone Technicolor
+-1252041730 Vue
+-1268095485 Vzpp Plesk
+929825723 Wampserver
+443944613 Wampserver
+15831193 Watchguard
+-1350437236 Wavlink
+-1074357885 WD My Cloud
+1786752597 Wdcp Cloud Host Management System
+255892555 Wdcp Cloud Host Management System
+-956471263 Web Client Pro
+-1680052984 Web2py URL
+-234335289 WebMethod Integration Server
+1453890729 Webmin
+-1038557304 Webmin
+1280907310 Webmin
+479413330 Webmin
+-291579889 Websockets Test Page Eg
+1090061843 WebTitan Cloud
+-649378830 Whm
+2113497004 Wijungle
+-1666561833 Wildfly
+-2125083197 Windows Azure
+74935566 Windriver Webserver
+-106646451 Wispr Airlan
+191654058 Wordpress Under Construction Icon
+-459291760 Workday
+1985721423 Worldclient For Mdaemon
+-35107086 Worldclient Mdaemon
+1398055326 WSO2 API Manager
+-1275226814 Xampp
+-1437701105 Xampp
+1691956220 XXL JOB
+697691819 Yardi Voyager
+-178685903 Yasni
+-1298108480 Yii PHP Framework Default Favicon
+892542951 Zabbix
+-1240222446 Zhejiang Uniview Technologies
+1624375939 Zimbra
+475145467 Zimbra Collaboration Suite
+459900502 Zte Corporation Gateway Appliance
+1427976651 Zte Network
+-1127895693 Zuul
+943925975 Zyxel
+-882760066 Zyxel Network
+-440644339 Zyxel Zywall
+-484708885 Zyxel Zywall
+1822002133 登录 Amh
+""".strip().splitlines()}
+
+
 def scan_favicon(domain):
     """
     Favicon Hash Fingerprinting — finds hidden infrastructure.
@@ -11225,19 +16156,21 @@ def scan_favicon(domain):
         # Return as signed 32-bit int (matches Shodan)
         return struct.unpack("i", struct.pack("I", h1))[0]
 
-    # Known favicon signatures (tech → MD5 hash prefix)
-    # These are partial matches from OWASP favicon DB
+    # MD5 of the icon each project ships, computed from the file in its own
+    # public repository. The old table held made-up hashes and never matched.
     FAVICON_TECH_DB = {
-        "f7e3d97f4ae6e9e46ade5d2f": "Jenkins",
-        "3a37e6a3f39b9c64d4e8c4c9": "GitLab",
-        "e8df07a7e7e1c8d9f4b3a2c1": "Grafana",
-        "d1e834a5f3b7c2d9e8a4b6f2": "phpMyAdmin",
-        "a4f3b8c2d7e6a1b5c9d4e3f8": "Jira",
-        "b5c9d4e3f8a7b2c6d1e5f4a9": "Confluence",
-        "c6d1e5f4a9b8c3d7e2f6a1b4": "Kibana",
-        "d7e2f6a1b4c9d8e3f7a2b5c6": "WordPress Admin",
-        "e8f7a2b5c6d3e9f4a1b6c7d2": "Tomcat",
-        "f9a1b6c7d2e8f5a4b3c8d9e1": "Nginx default",
+        "23e8c7bd78e8cd826c5a6073b15068b1": "Jenkins",
+        "bcc4933f81eff43e5d9bcc5b2828aa70": "Grafana",
+        "66f9a1c3f2cfd0df1b570990e86d3095": "GitLab",
+        "531b63a51234bb06c9d77f219eb25553": "phpMyAdmin",
+        "4644f2d45601037b8423d45e13194c93": "Apache Tomcat",
+        "d43b3f4757690a3cfe7e1d3aa9bee93c": "Kibana",
+        "e90d8dffba444c7f6211e99d678e5cb2": "Gitea",
+        "5ee43b38986a144d6b5022ea8c8f748f": "Prometheus",
+        "b4e4785d5852c563b9ae47cbb7af06fe": "SonarQube",
+        "ea269e35b51bc8eff3a7da505a996f1a": "Portainer",
+        "68f33e69aa1a4a9cbfbacd6a553ef422": "Nextcloud",
+        "924a68d347c80d0e502157e83812bb23": "Roundcube",
     }
 
     # Fetch favicon — bounded to avoid timeouts on slow/WAF hosts.
@@ -11273,7 +16206,7 @@ def scan_favicon(domain):
                 elif href.startswith("/"):
                     href = f"{scheme}://{domain}{href}"
                 elif not href.startswith("http"):
-                    href = f"{scheme}://{domain}/{href.lstrip('./')}"
+                    href = requests.compat.urljoin(resp.url, href)
                 try:
                     r2 = requests.get(href, timeout=6, verify=False,
                                       headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
@@ -11288,15 +16221,17 @@ def scan_favicon(domain):
     # Step 2 — if still not found, probe the common paths IN PARALLEL (https only),
     # first valid image wins. Bounded by a single 5s slice, not 18 sequential ones.
     if not favicon_data:
+        icon_scheme = urlsplit(resp.url).scheme if homepage_html is not None else "https"
+
         def _try(path):
             try:
-                u = f"https://{domain}{path}"
+                u = f"{icon_scheme}://{domain}{path}"        # http-only sites have icons too
                 r = requests.get(u, timeout=5, verify=False, allow_redirects=True,
                                  headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
                 return (u, r.content) if _valid_icon(r) else None
             except Exception:
                 return None
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(FAVICON_PATHS)) as ex:
+        with _Pool(max_workers=len(FAVICON_PATHS)) as ex:
             for res in ex.map(_try, FAVICON_PATHS):
                 if res:
                     favicon_url, favicon_data = res
@@ -11317,12 +16252,7 @@ def scan_favicon(domain):
     result["hash_md5"]    = hashlib.md5(favicon_data).hexdigest()
     result["hash_sha256"] = hashlib.sha256(favicon_data).hexdigest()
 
-    # Technology detection from MD5 partial match
-    md5_prefix = result["hash_md5"][:24]
-    for sig, tech in FAVICON_TECH_DB.items():
-        if sig[:12] in md5_prefix or md5_prefix[:12] in sig:
-            result["technology"] = tech
-            break
+    result["technology"] = FAVICON_TECH_DB.get(result["hash_md5"]) or _FAVICON_MMH3.get(result["hash_shodan"])
 
     # Build search links for cross-infrastructure discovery
     shodan_hash = result["hash_shodan"]
@@ -11351,39 +16281,11 @@ _BUCKET_REF_PATTERNS = [
 ]
 
 
-def _site_bucket_refs(domain, max_js=15):
+def _site_bucket_refs(domain):
     """Storage buckets referenced by the homepage and its first-party JS."""
     if not HAS_REQUESTS:
         return []
-    texts = []
-    home = None
-    for scheme in ("https", "http"):
-        try:
-            home = requests.get(f"{scheme}://{domain}/", timeout=8, verify=False,
-                                allow_redirects=True, headers={"User-Agent": DEFAULT_UA})
-            break
-        except Exception:
-            continue
-    if home is None or not home.text:
-        return []
-    texts.append(("homepage", home.text[:1_500_000]))
-    js = []
-    for m in re.finditer(r'<script[^>]+src=["\']([^"\'> ]+)["\']', home.text, re.I):
-        u = requests.compat.urljoin(home.url, m.group(1))
-        host = (urlsplit(u).hostname or "").lower()
-        dom = domain.split(":")[0].lower()
-        if host == dom or host.endswith("." + dom):
-            js.append(u)
-
-    def _get(u):
-        try:
-            r = requests.get(u, timeout=8, verify=False, headers={"User-Agent": DEFAULT_UA})
-            return (u.split("/")[-1][:60], r.text[:1_500_000]) if r.status_code == 200 else None
-        except Exception:
-            return None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        texts += [t for t in ex.map(_get, js[:max_js]) if t]
-
+    texts = [(label, text) for label, text, _u in _js_corpus(domain).get("sources") or []]
     seen, out = set(), []
     for src, text in texts:
         for prov, pat, kind in _BUCKET_REF_PATTERNS:
@@ -11415,9 +16317,10 @@ def scan_cloud_buckets(domain):
     import xml.etree.ElementTree as _xml
 
     # Extract org name candidates from domain
-    parts    = domain.lower().replace("-", "").split(".")
-    org_name = parts[0]  # e.g. "acme" from "acme.com"
-    org_dash = domain.split(".")[0]  # with dashes: "my-corp"
+    # from the main domain: scanning www.acme.com used to test "www-backup" and
+    # report other people's buckets
+    org_dash = _registrable(domain).split(".")[0]  # with dashes: "my-corp"
+    org_name = org_dash.replace("-", "")           # "mycorp"
 
     # Generate bucket name permutations
     SUFFIXES = [
@@ -11455,8 +16358,9 @@ def scan_cloud_buckets(domain):
         try:
             r = requests.get(url, timeout=5, verify=False, allow_redirects=True,
                              headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
-            if r.status_code == 200:
-                # Try to parse XML listing
+            # a public bucket answers with an XML listing; a 200 page from a proxy
+            # or a captive portal is not one
+            if r.status_code == 200 and "<ListBucketResult" in r.text[:2000]:
                 try:
                     root    = _xml.fromstring(r.text)
                     ns      = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
@@ -11492,7 +16396,7 @@ def scan_cloud_buckets(domain):
             try:
                 r = requests.get(url, timeout=5, verify=False,
                                  headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
-                if r.status_code == 200:
+                if r.status_code == 200 and "<EnumerationResults" in r.text[:2000]:
                     count = r.text.count("<Name>")
                     return {
                         "bucket": bucket_name, "provider": "Azure Blob",
@@ -11511,7 +16415,7 @@ def scan_cloud_buckets(domain):
         try:
             r = requests.get(url, timeout=5, verify=False,
                              headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"})
-            if r.status_code == 200:
+            if r.status_code == 200 and "<ListBucketResult" in r.text[:2000]:
                 count = r.text.count("<Key>")
                 return {
                     "bucket": bucket_name, "provider": "GCP Storage",
@@ -11573,7 +16477,7 @@ def scan_cloud_buckets(domain):
 
     ref_hits = []
     if refs:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        with _Pool(max_workers=10) as ex:
             ref_hits = [h for h in ex.map(probe_ref, refs) if h]
     result["exposed"].extend(ref_hits)
     done = {(h["provider"], h["bucket"]) for h in ref_hits}
@@ -11581,12 +16485,14 @@ def scan_cloud_buckets(domain):
     names_list = sorted(bucket_names)
     result["checked"] = len(names_list) * 3 + len(refs)  # 3 providers each + referenced
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
+    with _Pool(max_workers=30) as ex:
         for batch in ex.map(probe_bucket, names_list):
             if batch:
                 with _lock:
-                    result["exposed"].extend(b for b in batch
-                                             if (b["provider"], b["bucket"]) not in done)
+                    # the name was guessed: public for sure, the target's own maybe
+                    result["exposed"].extend({**b, "confidence": "needs-review",
+                                              "note": "name guessed from the domain: confirm who owns it"}
+                                             for b in batch if (b["provider"], b["bucket"]) not in done)
 
     # Sort: critical first, then by provider
     result["exposed"].sort(
@@ -11601,462 +16507,587 @@ def scan_cloud_buckets(domain):
 # ═══════════════════════════════════════════════════════════════════
 # MODULE: JS FILE SECRET SCANNER
 # ═══════════════════════════════════════════════════════════════════
-def _plausible_secret(value, secret_type=""):
-    """
-    Reject obvious non-secrets so a wider scan doesn't drown the real hits.
+# ═══════════════════════════════════════════════════════════════════
+# SHARED: every piece of JavaScript the site serves
+# ═══════════════════════════════════════════════════════════════════
+# js_secrets, content_intel and the bucket check read the same files. They used
+# to collect them three times, each with its own blind spots.
+_JS_MAX_FILES = 150
+_JS_MAX_BODY = 12 * 1024 * 1024
+_JS_THIRD_PARTY = ("jquery.com", "bootstrapcdn", "google-analytics.com", "googletagmanager.com", "gstatic.com",
+                   "googleapis.com", "facebook.net", "twitter.com", "jsdelivr.net", "cdnjs.cloudflare.com",
+                   "unpkg.com", "hotjar.com", "intercom", "segment.com", "segment.io", "mixpanel.com",
+                   "recaptcha.net", "newrelic.com", "datadoghq", "sentry-cdn.com", "bugsnag", "polyfill.io",
+                   "fontawesome.com", "hs-scripts.com", "clarity.ms", "doubleclick.net")
+# a plain copy of a public library holds nothing of the site
+_JS_LIBRARY_FILE = re.compile(r"(?i)/(?:jquery(?:[.-](?:\d[\d.]*|migrate|ui|slim|min|core))*|bootstrap(?:\.bundle)?(?:[.-]\d[\d.]*)?|"
+                              r"popper|lodash|moment|underscore|modernizr[\w.-]*)(?:\.min)?\.js$")
 
-    Filters out documentation placeholders ("YOUR_API_KEY", "xxxxx"), template
-    variables ({{key}}, ${env.KEY}, process.env.X) and low-entropy strings —
-    minified bundles are full of 32-char hashes that otherwise match generic
-    patterns like the Twilio SID or Mailgun key formats.
-    """
-    if not value:
-        return False
-    v = value.strip().strip('"\'')
-    if len(v) < 8:
-        return False
-    low = v.lower()
 
-    import math
-
-    def entropy_of(s):
-        counts = {}
-        for ch in s:
-            counts[ch] = counts.get(ch, 0) + 1
-        return -sum((c / len(s)) * math.log2(c / len(s)) for c in counts.values())
-
-    # Prefixed, self-identifying tokens (AKIA…, ghp_…, sk_live_…, glpat-…) are
-    # unambiguous by construction, so they are checked first and only against
-    # blatant placeholders — a strict substring filter would otherwise discard
-    # perfectly valid keys that happen to contain a common letter run.
-    STRONG_PREFIX = ("AKIA", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "glpat-",
-                     "sk_live_", "sk_test_", "rk_live_", "xox", "SG.", "shppa_",
-                     "shpss_", "AIza", "ya29.", "eyJ", "sk-", "sq0atp-", "sq0csp-",
-                     "-----BEGIN", "npm_", "dop_v1_", "hvs.", "ATATT", "hf_")
-    OBVIOUS = ("your", "example", "placeholder", "changeme", "redacted",
-               "xxxx", "yyyy", "dummy", "insert", "<your", "notreal")
-    if any(v.startswith(p) for p in STRONG_PREFIX):
-        if any(p in low for p in OBVIOUS):
-            return False
-        return entropy_of(v) >= 2.0
-
-    PLACEHOLDERS = (
-        "your", "example", "sample", "placeholder", "changeme", "change_me",
-        "insert", "dummy", "test_key", "testkey", "fake", "xxxx", "yyyy", "zzzz",
-        "aaaa", "1234567", "abcdef", "none", "null", "undefined", "todo",
-        "redacted", "hidden", "removed", "notreal", "my_", "lorem",
-    )
-    if any(p in low for p in PLACEHOLDERS):
-        return False
-    # template / env-var references, not literal values
-    if any(t in v for t in ("{{", "}}", "${", "<%", "%>", "process.env", "os.environ",
-                            "getenv", "import.meta.env", "REACT_APP_", "VITE_")):
-        return False
-    if v.startswith(("$", "%", "#{", "@")):
-        return False
-    # a single repeated character, or too few distinct characters
-    if len(set(v)) <= 3:
-        return False
-
-    # Connection strings / URLs are meaningful as-is
-    if "://" in v:
+def _js_first_party(netloc, domain):
+    """True for the target's own hosts, including asset hosts that carry its name (github.githubassets.com)."""
+    nl = (netloc or "").lower().split(":")[0]
+    dom = domain.lower().split(":")[0]
+    if not nl or nl == dom or nl.endswith("." + dom):
         return True
+    if any(c in nl for c in _JS_THIRD_PARTY):
+        return False
+    base = _registrable(dom)
+    if nl == base or nl.endswith("." + base):
+        return True
+    brand = base.split(".")[0]
+    return len(brand) >= 4 and brand in nl
 
-    entropy = entropy_of(v)
-    # Generic catches (API Key, Secret Key, Auth Token, Twilio SID…) must look
-    # genuinely random to survive.
-    if entropy < 3.2:
-        return False
-    # pure lowercase hex of exactly 32 chars is usually an asset/build hash
-    if len(v) == 32 and all(c in "0123456789abcdef" for c in low):
-        return False
-    return True
+
+def _webpack_chunks(text):
+    """
+    File names that a webpack runtime builds at run time.
+
+    "static/js/" + ({7:"admin"}[e] || e) + "." + {7:"aa11",453:"cc33"}[e] + ".chunk.js"
+    No file name is written anywhere in that code, so searching for "….js" never
+    found the lazy chunks of a React or Angular app.
+    """
+    out = []
+    pair = re.compile(r"""["']?([\w~.\-/]+)["']?\s*:\s*["']([\w~.\-/]+)["']""")
+    rx = re.compile(r"""["']([\w./\-]*)["']\s*\+\s*(?:\(\s*(\{[^{}]{0,200000}\})\s*\[\w+\]\s*\|\|\s*\w+\s*\)|(\{[^{}]{0,200000}\})\s*\[\w+\]|\w+)"""
+                    r"""\s*\+\s*["']([.\-_]?)["']\s*\+\s*(\{[^{}]{3,200000}\})\s*\[\w+\]\s*\+\s*["']([\w.\-]*\.m?js)["']""")
+    for m in rx.finditer(text):
+        names = dict(pair.findall(m.group(2) or m.group(3) or ""))
+        for cid, h in pair.findall(m.group(5)):
+            out.append(m.group(1) + names.get(cid, cid) + m.group(4) + h + m.group(6))
+    # "" + e + ".chunk.js" with only a list of names
+    for m in re.finditer(r"""["']([\w./\-]*)["']\s*\+\s*\(?(\{[^{}]{3,200000}\})\s*\[\w+\](?:\s*\|\|\s*\w+\s*\))?\s*\+\s*["']([\w.\-]*\.m?js)["']""", text):
+        out += [m.group(1) + v + m.group(3) for _k, v in pair.findall(m.group(2))]
+    return list(dict.fromkeys(out))[:400]
+
+
+def _js_corpus(domain):
+    """
+    The homepage, a few more pages, and every first-party script behind them.
+
+    Returns {"error"} or {"page_url", "sources": [(label, text, url)], "js_files",
+    "source_maps", "counts"}. Built once per scan and shared by the modules.
+    """
+    return _once(("js-corpus", (domain or "").lower()), lambda: _js_corpus_build(domain))
+
+
+def _js_corpus_build(domain):
+    ua = {"User-Agent": DEFAULT_UA}
+    lock = threading.Lock()
+    counts = {"html": 0, "inline_scripts": 0, "js_files": 0, "chunks": 0, "pages": 0, "source_maps": 0}
+    out = {"page_url": None, "sources": [], "js_files": [], "source_maps": [], "counts": counts}
+
+    def get(u):
+        try:
+            r = requests.get(u, timeout=10, verify=False, headers=ua, allow_redirects=True)
+        except Exception:
+            return None
+        return r if r.status_code == 200 and r.content else None
+
+    home = None
+    for scheme in ("https", "http"):
+        try:
+            home = requests.get(f"{scheme}://{domain}/", timeout=10, verify=False, headers=ua, allow_redirects=True)
+            if home.text:
+                break
+        except Exception:
+            continue
+    if home is None or not home.text:
+        return {"error": "Homepage unreachable — nothing to scan"}
+    page_url = out["page_url"] = getattr(home, "url", None) or f"https://{domain}/"
+
+    queue, seen = [], set()
+
+    def add(u, base, kind):
+        try:
+            u = requests.compat.urljoin(base, u.strip()).split("#")[0]
+            p = urlsplit(u)
+        except ValueError:
+            return
+        if p.scheme not in ("http", "https") or not _js_first_party(p.netloc, domain) or _JS_LIBRARY_FILE.search(p.path):
+            return
+        with lock:
+            if u.split("?")[0] not in seen and len(seen) < 1500:
+                seen.add(u.split("?")[0])
+                queue.append((u, kind))
+
+    def read_page(html, url, label):
+        base = url
+        m = re.search(r"""<base[^>]+href=["']([^"']+)["']""", html, re.I)
+        if m:
+            base = requests.compat.urljoin(url, m.group(1))
+        out["sources"].append((label, html[:_JS_MAX_BODY], url))
+        for m in re.finditer(r"""<script[^>]+src\s*=\s*["']?([^"'> ]+)""", html, re.I):
+            add(m.group(1), base, "file")
+        for m in re.finditer(r"<link\b[^>]*>", html, re.I):
+            h = re.search(r"""href\s*=\s*["']?([^"'> ]+\.m?js[^"'> ]*)""", m.group(0), re.I)
+            if h:
+                add(h.group(1), base, "file")
+        for m in re.finditer(r"""["'](/[^"'<>\s]+\.m?js(?:\?[^"'<>\s]{0,80})?)["']""", html):
+            add(m.group(1), base, "file")
+        for m in re.finditer(r"(?is)<script(?![^>]*\bsrc\s*=)[^>]*>(.*?)</script>", html):
+            blk = m.group(1)
+            if blk.strip():
+                counts["inline_scripts"] += 1
+                follow(blk, base, base)
+
+    def follow(text, url, page):
+        """Queue the scripts that this script loads."""
+        for m in re.finditer(r"""(?:\bimport\s*\(?|\bfrom\s*|\brequire\(|importScripts\(|new (?:Shared)?Worker\(|serviceWorker\.register\()\s*["'`]([^"'`\s]{2,200}?)["'`]""", text):
+            s = m.group(1)
+            if s.startswith((".", "/", "http")) and re.search(r"\.m?js(?:\?|$)", s):
+                add(s, url, "chunk")
+        # file names in a manifest: Vite writes "assets/x.js" against the site root or its own folder
+        for m in re.finditer(r"""["']((?:\./|/)?(?:[\w@.\-]+/){0,6}[\w@.\-]{2,100}\.m?js)["']""", text):
+            s = m.group(1)
+            if s.startswith("/"):
+                add(s, page, "chunk")
+            elif s.startswith("./"):
+                add(s, url, "chunk")
+            elif re.search(r"(?i)(?:^|/)(?:assets|static|js|chunks?|build|dist|_next|bundles?|scripts)/|chunk|[.\-][0-9a-f]{8,}\.m?js$|-[\w\-]{8}\.js$", s):
+                folder = s.split("/")[0] + "/"
+                path = urlsplit(url).path
+                if "/" in s and "/" + folder in path:       # /app/assets/a.js names "assets/b.js"
+                    add(path[:path.index("/" + folder) + 1] + s, url, "chunk")
+                else:
+                    add(s, url if "/" not in s else page, "chunk")
+        names = _webpack_chunks(text)
+        if names:
+            pub = re.search(r"""\.p\s*=\s*["']([^"'\s]*)["']""", text)
+            pub = pub.group(1) if pub else ""
+            for n in names:
+                first = n.split("/")[0]
+                path = urlsplit(url).path
+                if not pub and "/" in n and "/" + first + "/" in path:
+                    add(path[:path.index("/" + first + "/") + 1] + n, url, "chunk")
+                else:
+                    add(n, requests.compat.urljoin(page, pub) if pub else (page if "/" in n else url), "chunk")
+
+    read_page(home.text, page_url, "(homepage HTML)")
+    counts["html"] = 1
+
+    # Login and app pages often load bundles that the marketing homepage never does
+    links = []
+    for m in re.finditer(r"""href=["'](/[A-Za-z0-9_\-/.]{1,80})["']""", home.text):
+        p = m.group(1)
+        if p != "/" and p not in links and not re.search(r"(?i)\.(?!html?$|php$|aspx?$|jsp$)\w{2,5}$", p):
+            links.append(p)
+    links.sort(key=lambda p: not re.search(r"(?i)log-?in|sign-?in|app|account|dashboard|portal|admin", p))
+    with _Pool(max_workers=5) as ex:
+        for p, r in zip(links[:5], ex.map(lambda p: get(requests.compat.urljoin(page_url, p)), links[:5])):
+            if r is not None and _js_first_party(urlsplit(r.url).netloc, domain) and r.text != home.text:
+                counts["pages"] += 1
+                read_page(r.text, r.url, f"(page {p})")
+
+    done, maps = 0, []
+
+    def fetch(item):
+        u, kind = item
+        r = get(u)
+        if r is None or _looks_like_html(r.content):
+            return None              # a single-page app answers its HTML for a file that isn't there
+        return u, kind, r.content[:_JS_MAX_BODY].decode("utf-8", "replace")
+
+    with _Pool(max_workers=12) as ex:
+        while queue and done < _JS_MAX_FILES:
+            batch = queue[:_JS_MAX_FILES - done]
+            del queue[:len(batch)]
+            done += len(batch)
+            for got in ex.map(fetch, batch):
+                if not got:
+                    continue
+                u, kind, text = got
+                out["sources"].append((u.split("?")[0][-90:], text, u))
+                out["js_files"].append(u)
+                counts["chunks" if kind == "chunk" else "js_files"] += 1
+                follow(text, u, page_url)
+                sm = re.findall(r"//[#@]\s*sourceMappingURL=([^\s'\"]+)", text[-3000:])
+                if sm and not sm[-1].startswith("data:"):
+                    maps.append((requests.compat.urljoin(u, sm[-1]), True))
+                elif sm:
+                    out["sources"].append((u.split("?")[0][-70:] + " (inline source map)", _map_text(sm[-1])[1], u))
+                elif len(maps) < 60:
+                    # the comment was stripped, the file is often still there
+                    maps.append((u.split("?")[0] + ".map", False))
+        out["not_read"] = len(queue)
+
+        def fetch_map(item):
+            mu, named = item
+            r = get(mu)
+            if r is None or len(r.content) > 60_000_000:
+                return None
+            files, text = _map_text(r.content)
+            return (mu, named, files, text) if files is not None else None
+        for got in ex.map(fetch_map, maps[:60]):
+            if got:
+                mu, named, files, text = got
+                own = [f for f in files if "node_modules" not in f and "webpack/" not in f]
+                out["source_maps"].append({"url": mu, "files": len(files), "original_paths": own[:25],
+                                           "has_source": bool(text), "announced": named})
+                if text:
+                    out["sources"].append((f"(source map) {mu.split('/')[-1][:60]}", text, mu))
+    counts["source_maps"] = len(out["source_maps"])
+    counts["js_files"] += counts["chunks"]
+    return out
+
+
+def _map_text(raw):
+    """(original file names, the site's own original code) from a source map, or (None, "")."""
+    try:
+        if isinstance(raw, str):              # data:application/json;base64,…
+            import base64
+            raw = base64.b64decode(raw.split(",", 1)[1] + "==")
+        data = json.loads(raw)
+        files = [s if isinstance(s, str) else "" for s in data.get("sources") or []]
+        if "mappings" not in data:
+            return None, ""
+        content = data.get("sourcesContent") or []
+        own = [c for f, c in zip(files, content) if isinstance(c, str) and "node_modules" not in f]
+        return files, "\n".join(own)[:30_000_000]
+    except Exception:
+        return None, ""
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SHARED: secret patterns
+# ═══════════════════════════════════════════════════════════════════
+# (type, severity, words one of which must be in the text, pattern). The value is
+# the group "v", or the whole match. _A stands for the assignment: key: "v",
+# "key":"v", 'key' = 'v', key=`v`. Bundles and inline JSON use all of these, and
+# the old patterns only knew the first.
+_A = r"""["'`\]]{0,2}\s*(?:[:=]|=>)\s*["'`]"""
+_B, _E = r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9])"
+_SECRET_DEFS = [
+    # ── cloud ──
+    ("AWS Access Key ID", "critical", ("akia", "asia"), _B + r"(?:AKIA|ASIA)[A-Z2-7][0-9A-Z]{15}" + _E),
+    ("AWS Secret Key", "critical", ("secret",), r"(?i)(?:aws.{0,3})?secret.?access.?key(?:.?id)?" + _A + r"(?P<v>[A-Za-z0-9/+=]{40})[\"'`]"),
+    ("AWS Secret Key", "critical", ("aws",), r"(?i)aws.?secret(?:.?key)?" + _A + r"(?P<v>[A-Za-z0-9/+=]{40})[\"'`]"),
+    ("AWS Session Token", "critical", ("session",), r"(?i)(?:aws.?)?session.?token" + _A + r"(?P<v>[A-Za-z0-9/+=]{100,})[\"'`]"),
+    ("Google API Key", "info", ("aiza",), _B + r"AIza[0-9A-Za-z\-_]{35}" + _E),
+    ("Google Client Secret", "critical", ("gocspx-",), _B + r"GOCSPX-[A-Za-z0-9\-_]{28}"),
+    ("Google OAuth Token", "high", ("ya29.",), _B + r"ya29\.[0-9A-Za-z\-_]{20,}"),
+    ("GCP Service Account JSON", "critical", ("service_account",), r"""["']type["']\s*:\s*["']service_account["']"""),
+    ("Azure Storage Key", "critical", ("accountkey=",), r"(?i)DefaultEndpointsProtocol=https?;AccountName=[a-z0-9]+;AccountKey=[A-Za-z0-9+/=]{80,}"),
+    ("Azure SAS Token", "high", ("sig=",), r"[?&\"'`]sv=\d{4}-\d\d-\d\d&[^\s\"'`<>]{10,300}?sig=[A-Za-z0-9%/+=]{30,}"),
+    ("DigitalOcean Token", "critical", ("do",), _B + r"do[oprt]_v1_[a-f0-9]{64}" + _E),
+    ("Heroku API Key", "high", ("heroku",), r"(?i)heroku.{0,3}(?:api.?)?key" + _A + r"(?P<v>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"),
+    ("Netlify/Vercel Token", "high", ("netlify", "vercel"), r"(?i)(?:netlify|vercel)[\w.\-]{0,12}token" + _A + r"(?P<v>[A-Za-z0-9_\-]{20,})[\"'`]"),
+    ("Cloudinary URL", "critical", ("cloudinary://",), r"cloudinary://[0-9]{10,}:[A-Za-z0-9_\-]{20,}@[A-Za-z0-9_\-]+"),
+    ("HashiCorp Vault Token", "critical", ("hvs.",), _B + r"hvs\.[A-Za-z0-9_\-]{20,}"),
+    ("Doppler Token", "critical", ("dp.",), _B + r"dp\.(?:pt|st|ct|sa|scim|audit)\.(?:[a-z0-9\-_]{2,35}\.)?[A-Za-z0-9]{40,44}" + _E),
+    # ── code hosting, packages ──
+    ("GitHub Token", "critical", ("gh",), _B + r"gh[pousr]_[A-Za-z0-9]{36,255}" + _E),
+    ("GitHub Fine-grained Token", "critical", ("github_pat_",), _B + r"github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{40,}"),
+    ("GitHub Token", "critical", ("github",), r"(?i)github[\w.\-]{0,10}token" + _A + r"(?P<v>[a-f0-9]{40})[\"'`]"),
+    ("GitLab Token", "critical", ("gl",), _B + r"(?:glpat|gldt|glrt|glptt|glcbt)-[A-Za-z0-9_\-.]{20,}"),
+    ("npm Access Token", "critical", ("npm_",), _B + r"npm_[A-Za-z0-9]{36}" + _E),
+    ("PyPI Token", "critical", ("pypi-",), _B + r"pypi-AgE[A-Za-z0-9_\-]{50,}"),
+    ("Atlassian API Token", "critical", ("atatt",), _B + r"ATATT3[A-Za-z0-9_\-=]{20,}"),
+    ("Postman API Key", "critical", ("pmak-",), _B + r"PMAK-[a-f0-9]{24}-[a-f0-9]{34}" + _E),
+    ("Linear API Key", "critical", ("lin_api_",), _B + r"lin_api_[A-Za-z0-9]{40}" + _E),
+    ("Notion Token", "critical", ("ntn_",), _B + r"ntn_[A-Za-z0-9]{40,}" + _E),
+    # ── payments, shops ──
+    ("Stripe Live Secret Key", "critical", ("_live_",), _B + r"[sr]k_live_[0-9a-zA-Z]{24,}"),
+    ("Stripe Test Secret Key", "low", ("_test_",), _B + r"[sr]k_test_[0-9a-zA-Z]{24,}"),
+    ("Stripe Webhook Secret", "high", ("whsec_",), _B + r"whsec_[A-Za-z0-9+/=]{32,}"),
+    ("Shopify Token", "critical", ("shp",), _B + r"shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}" + _E),
+    ("Square Token", "critical", ("sq0",), _B + r"sq0(?:atp-[A-Za-z0-9_\-]{22}|csp-[A-Za-z0-9_\-]{43})"),
+    ("Braintree Token", "critical", ("access_token$",), r"access_token\$production\$[a-z0-9]{16}\$[a-f0-9]{32}"),
+    # ── messaging, mail ──
+    ("Slack Token", "critical", ("xox", "xapp-"), _B + r"(?:xox[abeoprs]-[0-9A-Za-z\-]{20,}|xapp-\d-[A-Z0-9]+-\d+-[a-f0-9]{40,})"),
+    ("Slack Webhook", "high", ("hooks.slack.com",), r"https://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/]{20,}"),
+    ("Discord Webhook", "high", ("/api/webhooks/",), r"https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/\d{17,20}/[A-Za-z0-9_\-]{60,}"),
+    ("Telegram Bot Token", "high", (":aa",), r"(?<![\w:])\d{8,10}:AA[A-Za-z0-9_\-]{33}(?![\w\-])"),
+    ("Twilio Auth Token", "critical", ("twilio", "authtoken", "auth_token"), r"(?i)(?:twilio.{0,3})auth.?token" + _A + r"(?P<v>[a-f0-9]{32})[\"'`]"),
+    ("Twilio Account SID", "info", ("ac",), r"[\"'`/]AC[a-f0-9]{32}(?=[\"'`/])"),
+    ("SendGrid API Key", "critical", ("sg.",), _B + r"SG\.[A-Za-z0-9\-_]{22}\.[A-Za-z0-9\-_]{43}"),
+    ("Mailgun API Key", "critical", ("key-",), r"(?<![\w\-])key-[0-9a-f]{32}" + _E),
+    ("Mailchimp API Key", "critical", ("-us",), _B + r"[0-9a-f]{32}-us\d{1,2}" + _E),
+    # ── AI ──
+    ("OpenAI API Key", "critical", ("t3blbkfj",), _B + r"sk-(?:[a-z]{3,10}-)?[A-Za-z0-9_\-]{20,}T3BlbkFJ[A-Za-z0-9_\-]{20,}"),
+    ("Anthropic API Key", "critical", ("sk-ant-",), _B + r"sk-ant-[a-z]+\d{2}-[A-Za-z0-9_\-]{40,}"),
+    ("HuggingFace Token", "critical", ("hf_",), _B + r"hf_[A-Za-z]{34}" + _E),
+    ("HuggingFace Token", "critical", ("hf_",), _B + r"hf_(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{34}" + _E),
+    ("Groq API Key", "critical", ("gsk_",), _B + r"gsk_[A-Za-z0-9]{52}" + _E),
+    # ── data services ──
+    ("Supabase Secret Key", "critical", ("sb_secret_",), _B + r"sb_secret_[A-Za-z0-9_\-]{20,}"),
+    ("Algolia Admin Key", "critical", ("algolia",), r"(?i)algolia[\w.\-]{0,3}admin[\w.\-]{0,6}key" + _A + r"(?P<v>[a-f0-9]{32})[\"'`]"),
+    ("Mapbox Secret Token", "critical", ("sk.eyj",), _B + r"sk\.eyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}"),
+    ("Airtable Token", "critical", ("pat",), _B + r"pat[A-Za-z0-9]{14}\.[a-f0-9]{64}" + _E),
+    ("Datadog API Key", "high", ("datadog",), r"(?i)datadog[\w.\-]{0,3}(?:api|app)[\w.\-]{0,2}key" + _A + r"(?P<v>[a-f0-9]{32,40})[\"'`]"),
+    ("New Relic Key", "high", ("nrak-", "nraa-"), _B + r"NR(?:AK|AA)-[A-Z0-9a-f]{27,42}" + _E),
+    ("Sentry DSN", "info", ("sentry",), r"https://[a-f0-9]{32}@[a-z0-9.\-]*sentry\.io/\d+"),
+    ("Firebase Database URL", "info", ("firebaseio.com",), r"https://[a-zA-Z0-9\-]+\.firebaseio\.com"),
+    # ── more services, one distinctive prefix each (formats as listed by gitleaks, MIT) ──
+    ("1Password Secret Key", "critical", ("a3-",), _B + r"A3-[A-Z0-9]{6}-(?:[A-Z0-9]{11}|[A-Z0-9]{6}-[A-Z0-9]{5})-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}" + _E),
+    ("1Password Service Token", "critical", ("ops_ey",), _B + r"ops_eyJ[A-Za-z0-9+/]{250,}={0,3}" + _E),
+    ("Adobe Client Secret", "critical", ("p8e-",), _B + r"p8e-[A-Za-z0-9]{32}" + _E),
+    ("age Secret Key", "critical", ("age-secret-key-",), _B + r"AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}" + _E),
+    ("Alibaba Access Key ID", "high", ("ltai",), _B + r"LTAI[A-Za-z0-9]{20}" + _E),
+    ("Artifactory Key", "critical", ("akcp",), _B + r"AKCp[A-Za-z0-9]{69}" + _E),
+    ("Artifactory Token", "critical", ("cmvmd",), _B + r"cmVmd[A-Za-z0-9]{59}" + _E),
+    ("AWS Bedrock Key", "critical", ("absk",), _B + r"ABSK[A-Za-z0-9+/]{109,269}={0,2}" + _E),
+    ("AWS Bedrock Key", "critical", ("bedrock-api-key-",), _B + r"bedrock-api-key-[A-Za-z0-9+/=]{20,}" + _E),
+    ("Authress Key", "critical", ("acc",), _B + r"(?:sc|ext|scauth|authress)_[A-Za-z0-9]{5,30}\.[A-Za-z0-9]{4,6}\.acc[_\-][A-Za-z0-9\-]{10,32}\.[A-Za-z0-9+/_=\-]{30,120}" + _E),
+    ("ClickHouse Cloud Key", "critical", ("4b1d",), _B + r"4b1d[A-Za-z0-9]{38}" + _E),
+    ("Clojars Token", "critical", ("clojars_",), _B + r"(?i:CLOJARS_)[A-Za-z0-9]{60}" + _E),
+    ("Cloudflare Origin CA Key", "critical", ("v1.0-",), _B + r"v1\.0-[a-f0-9]{24}-[a-f0-9]{146}" + _E),
+    ("Databricks Token", "critical", ("dapi",), _B + r"dapi[a-f0-9]{32}(?:-\d)?" + _E),
+    ("Defined Networking Token", "high", ("dnkey-",), _B + r"dnkey-[A-Za-z0-9=_\-]{26}-[A-Za-z0-9=_\-]{52}" + _E),
+    ("Duffel Token", "high", ("duffel_",), _B + r"duffel_(?:test|live)_[A-Za-z0-9_\-=]{43}" + _E),
+    ("Dynatrace Token", "critical", ("dt0c01.",), _B + r"dt0c01\.[A-Za-z0-9]{24}\.[A-Za-z0-9]{64}" + _E),
+    ("EasyPost Key", "high", ("ez",), _B + r"EZ[AT]K[A-Za-z0-9]{54}" + _E),
+    ("Facebook Access Token", "high", ("eaa",), _B + r"EAA[MC][A-Za-z0-9]{100,}" + _E),
+    ("Flutterwave Secret Key", "critical", ("flwseck",), _B + r"FLWSECK_(?:TEST|LIVE)-[A-Za-z0-9]{12,40}" + _E),
+    ("Fly.io Token", "critical", ("fo1_",), _B + r"fo1_[\w\-]{43}" + _E),
+    ("Fly.io Token", "critical", ("fm",), _B + r"fm(?:1[ar]|2)_[A-Za-z0-9+/]{100,}={0,3}" + _E),
+    ("Frame.io Token", "high", ("fio-u-",), _B + r"fio-u-[A-Za-z0-9\-_=]{64}" + _E),
+    ("GoCardless Token", "critical", ("live_",), _B + r"live_[A-Za-z0-9\-_=]{40}" + _E),
+    ("GitLab Token", "critical", ("gl",), _B + r"(?:glft|glsoat|glimt|glagent|gloas|glffct)-[A-Za-z0-9_\-]{20,64}" + _E),
+    ("GitLab Runner Token", "critical", ("gr1348941",), _B + r"GR1348941[\w\-]{20}" + _E),
+    ("Grafana Cloud Token", "critical", ("glc_",), _B + r"glc_[A-Za-z0-9+/]{32,400}={0,3}" + _E),
+    ("Grafana Service Account Token", "critical", ("glsa_",), _B + r"glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}" + _E),
+    ("Grafana API Key", "critical", ("eyjrijoi",), _B + r"eyJrIjoi[A-Za-z0-9]{70,400}={0,3}" + _E),
+    ("Harness Key", "critical", ("at.",), _B + r"(?:pat|sat)\.[A-Za-z0-9_\-]{22}\.[a-zA-Z0-9]{24}\.[A-Za-z0-9]{20}" + _E),
+    ("Terraform Cloud Token", "critical", (".atlasv1.",), _B + r"[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9\-_=]{60,70}" + _E),
+    ("Heroku API Key", "critical", ("hrku-",), _B + r"HRKU-AA[0-9a-zA-Z_\-]{58}" + _E),
+    ("HuggingFace Org Token", "critical", ("api_org_",), _B + r"api_org_[A-Za-z]{34}" + _E),
+    ("Infracost Token", "high", ("ico-",), _B + r"ico-[A-Za-z0-9]{32}" + _E),
+    ("Intra42 Client Secret", "critical", ("s-s4t2",), _B + r"s-s4t2(?:ud|af)-[a-f0-9]{64}" + _E),
+    ("Mailgun Key", "critical", ("pubkey-",), _B + r"pubkey-[a-f0-9]{32}" + _E),
+    ("MaxMind License Key", "high", ("_mmk",), _B + r"[A-Za-z0-9]{6}_[A-Za-z0-9]{29}_mmk" + _E),
+    ("Teams Webhook", "high", (".webhook.office.com",), _B + r"https://[a-z0-9\-]+\.webhook\.office\.com/webhookb2/[a-z0-9\-]{36}@[a-z0-9\-]{36}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9\-]{36}" + _E),
+    ("Netlify Token", "critical", ("nfp_",), _B + r"nfp_[A-Za-z0-9]{36,}" + _E),
+    ("New Relic Key", "high", ("nr",), _B + r"NR(?:II|JS|AL)-[A-Za-z0-9\-]{19,40}" + _E),
+    ("Octopus Deploy Key", "critical", ("api-",), _B + r"API-[A-Z0-9]{26}" + _E),
+    ("OpenShift Token", "critical", ("sha256~",), _B + r"sha256~[\w\-]{43}" + _E),
+    ("Perplexity Key", "critical", ("pplx-",), _B + r"pplx-[A-Za-z0-9]{48}" + _E),
+    ("PlanetScale Token", "critical", ("pscale_",), _B + r"pscale_(?:tkn|oauth|pw)_[A-Za-z0-9=._\-]{32,64}" + _E),
+    ("Prefect Token", "critical", ("pnu_",), _B + r"pnu_[A-Za-z0-9]{36}" + _E),
+    ("Pulumi Token", "critical", ("pul-",), _B + r"pul-[a-f0-9]{40}" + _E),
+    ("ReadMe Token", "high", ("rdme_",), _B + r"rdme_[a-z0-9]{70}" + _E),
+    ("RubyGems Token", "critical", ("rubygems_",), _B + r"rubygems_[a-f0-9]{48}" + _E),
+    ("Scalingo Token", "critical", ("tk-us-",), _B + r"tk-us-[\w\-]{48}" + _E),
+    ("Brevo (Sendinblue) Key", "critical", ("xkeysib-",), _B + r"xkeysib-[a-f0-9]{64}-[A-Za-z0-9]{16}" + _E),
+    ("Sentry Token", "high", ("sntry",), _B + r"sntry(?:s_eyJ[A-Za-z0-9+/=_]{60,}|u_[a-f0-9]{64})" + _E),
+    ("SettleMint Token", "high", ("sm_",), _B + r"sm_(?:aat|pat|sat)_[A-Za-z0-9]{16}" + _E),
+    ("Shippo Token", "critical", ("shippo_",), _B + r"shippo_(?:live|test)_[A-Fa-f0-9]{40}" + _E),
+    ("Slack Config Token", "critical", ("xoxe",), _B + r"xoxe(?:\.xox[bp])?-\d-[A-Za-z0-9]{140,170}" + _E),
+    ("SonarQube Token", "high", ("sq",), _B + r"sq[upa]_[a-f0-9]{40}" + _E),
+    ("Sourcegraph Token", "high", ("sgp_",), _B + r"sgp_(?:(?:[a-fA-F0-9]{16}|local)_)?[a-fA-F0-9]{40}" + _E),
+    ("Square Token", "critical", ("eaaa",), _B + r"EAAA[A-Za-z0-9_\-+=]{22,60}" + _E),
+    ("Twilio API Key", "info", ("sk",), _B + r"SK[0-9a-f]{32}" + _E),
+    ("Twitter Bearer Token", "critical", ("aaaaaaaaaaaaaaaaaaaaa",), _B + r"A{22}[A-Za-z0-9%]{80,100}" + _E),
+    ("Typeform Token", "critical", ("tfp_",), _B + r"tfp_[A-Za-z0-9\-_.=]{59}" + _E),
+    ("HashiCorp Vault Token", "critical", ("hvb.",), _B + r"hvb\.[\w\-]{100,300}" + _E),
+    ("xAI Key", "critical", ("xai-",), _B + r"xai-[A-Za-z0-9]{70,}" + _E),
+    ("Yandex Key", "critical", ("aqvn",), _B + r"AQVN[A-Za-z0-9_\-]{35,38}" + _E),
+    ("Yandex Token", "critical", ("t1.",), _B + r"t1\.[A-Z0-9a-z_\-]+={0,2}\.[A-Z0-9a-z_\-]{86}={0,2}" + _E),
+    ("Yandex AWS Key", "critical", ("yc",), _B + r"YC[a-zA-Z0-9_\-]{38}" + _E),
+    ("Discord Bot Token", "critical", (".",), _B + r"[MNO][A-Za-z\d_\-]{23,27}\.[A-Za-z\d_\-]{6}\.[A-Za-z\d_\-]{27,38}" + _E),
+    # ── with a login inside ──
+    ("Database URL with a login", "critical", ("://",), r"(?i)\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|mssql|rediss?|amqps?|clickhouse|ldaps?|s?ftps?|ssh)://[^\s\"'`<>/:@]{0,80}:[^\s\"'`<>/@]{1,120}@[^\s\"'`<>]{3,200}"),
+    ("Database URL", "medium", ("://",), r"(?i)\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|mssql|rediss?|amqps?|clickhouse)://(?![^\s\"'`<>/@]*@)[a-z0-9][^\s\"'`<>${}]{5,200}"),
+    ("Credentials in URL", "critical", ("@",), r"https?://[A-Za-z0-9._%\-]{2,60}:[^\s\"'`@/<>{}$]{4,80}@[A-Za-z0-9.\-]{3,}"),
+    ("Private Key", "critical", ("private key-----",), r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:\\[rn]|\s)*(?=[A-Za-z0-9+/])"),
+    ("JWT", "high", ("eyj",), r"(?<![A-Za-z0-9_\-.])eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{20,}"),
+    ("Authorization header", "high", ("bearer ", "basic "), r"(?i)authorization[\"'`]?\s*[:=,]\s*[\"'`](?P<v>(?:bearer|basic)\s+[A-Za-z0-9._\-/+=]{16,})[\"'`]"),
+    # ── by the name of the variable ──
+    ("JWT Secret", "critical", ("secret", "jwt"), r"(?i)(?:jwt|token|session|cookie|signing|encryption|hmac)[_.\-]?(?:secret|signing.?key|private.?key)(?:[_.\-]?key)?" + _A + r"(?P<v>[^\"'`\s]{12,200})[\"'`]"),
+    ("API Key", "medium", ("api",), r"(?i)(?:x[_\-])?api[_\-]?(?:key|token)" + _A + r"(?P<v>[A-Za-z0-9\-_.]{16,100})[\"'`]"),
+    ("Secret Key", "high", ("secret",), r"(?i)(?:secret[_\-]?key|(?:client|api|app|consumer|shared)[_\-]?secret)" + _A + r"(?P<v>[^\"'`\s]{16,200})[\"'`]"),
+    ("Auth Token", "high", ("token",), r"(?i)(?:access|auth|bearer|refresh|api|deploy|service)[_\-]?token" + _A + r"(?P<v>[A-Za-z0-9\-_.]{20,300})[\"'`]"),
+    ("Hardcoded Password", "high", ("pass", "pwd"), r"(?i)(?:password|passwd|passphrase|(?<![a-z])pwd|db[_\-]?pass)" + _A + r"(?P<v>[^\"'`\s]{8,64})[\"'`]"),
+    # any other name that ends in key, token or secret: "ETSY_ACCESS_KEY", "sendbirdToken"
+    ("Key or token", "medium", ("key", "token", "secret"), r"(?<![A-Za-z0-9])(?P<n>[A-Za-z][A-Za-z0-9_.\-]{2,40}(?:[Kk]ey|KEY|[Tt]oken|TOKEN|[Ss]ecret|SECRET)(?:_?(?:[Ii][Dd]|[Vv]alue|VALUE))?)" + _A + r"(?P<v>[A-Za-z0-9_\-+/=.]{18,200})[\"'`]"),
+    # ── where to look next ──
+    ("Internal URL", "low", ("10.", "192.168.", "172."), r"https?://(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?::\d+)?(?:/[^\s\"'`<>\\)]*)?(?![\d.])"),
+    ("Internal URL", "low", (".internal", ".corp", ".local", ".intranet", ".lan"), r"(?i)https?://(?:[a-z0-9\-]{1,60}\.)+(?:internal|corp|local|intranet|lan)(?::\d+)?(?:/[^\s\"'`<>\\)]*)?(?=[\s\"'`<>\\)]|$)"),
+]
+_SECRET_RX = [(t, s, k, re.compile(p)) for t, s, k, p in _SECRET_DEFS]
+# These are found by the name of the variable, so the value has to look like a secret
+_NAMED_SECRETS = {"Netlify/Vercel Token", "JWT Secret", "API Key", "Secret Key", "Auth Token", "Hardcoded Password", "Authorization header",
+                  "Key or token"}
+_PLACEHOLDER_RX = re.compile(r"(?i)your|example|sample|placeholder|change.?me|insert|dummy|test.?key|fake|redacted|xxxx|yyyy|0000000|"
+                             r"1234567|abcdef|undefined|lorem|notreal|\*\*\*|todo|enter.|foobar")
+
+
+def _entropy(s):
+    import math
+    counts = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    return -sum((c / len(s)) * math.log2(c / len(s)) for c in counts.values()) if s else 0.0
+
+
+def _jwt_verdict(token):
+    """(type, severity) of a JWT from what it says, or None if it isn't one."""
+    import base64
+
+    def part(p):
+        return json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
+    try:
+        head, body = part(token.split(".")[0]), part(token.split(".")[1])
+    except Exception:
+        return None
+    if not isinstance(head, dict) or "alg" not in head or not isinstance(body, dict):
+        return None
+    role = str(body.get("role", ""))
+    if role == "service_role":
+        return "Supabase service_role key (full database access)", "critical"
+    if role == "anon" and "supabase" in str(body.get("iss", "")):
+        return "Supabase anon key (public by design)", "info"
+    exp = body.get("exp")
+    if isinstance(exp, (int, float)) and exp < time.time():
+        return "JWT (expired)", "info"
+    return "JWT", "high"
+
+
+def _judge_secret(kind, severity, value, line_before="", name=""):
+    """The final (type, severity) for a match, or None when it isn't a secret."""
+    v = value.strip()
+    low = v.lower()
+    if kind == "JWT":
+        return _jwt_verdict(v)
+    if kind in ("GCP Service Account JSON", "Private Key", "Firebase Database URL", "Internal URL", "Database URL"):
+        if kind in ("Internal URL", "Database URL") and re.search(r"(?i)://(?:localhost|127\.|example|host\b|username)", v):
+            return None
+        return kind, severity
+    if kind in ("Database URL with a login", "Credentials in URL"):
+        m = re.match(r"[\w+.\-]+://([^:/@]*):([^@]*)@([^/:?#]+)", v)
+        if not m or "example" in m.group(3).lower() or m.group(3).lower() in ("host", "hostname", "server", "domain.com") or \
+                re.fullmatch(r"(?i)(?:pass(?:word|wd)?|pwd|secret|<.*|\W+|x+)", m.group(2)) or re.search(r"[{}$<>]|%s", m.group(2)):
+            return None
+        return kind, severity
+    if kind not in _NAMED_SECRETS:
+        if re.search(r"(?i)your|example|placeholder|redacted|x{6}|notreal", v) or _entropy(v) < 2.8:
+            return None
+        return kind, severity
+
+    # found by name only
+    if any(t in v for t in ("{{", "}}", "${", "<%", "process.env", "import.meta", "()", "=>", "://")) or v[0] in "$%#@<{(/":
+        return None
+    if kind == "Authorization header":
+        scheme, tok = v.split(None, 1)
+        if scheme.lower() == "basic":
+            import base64
+            try:
+                dec = base64.b64decode(tok + "=" * (-len(tok) % 4)).decode("utf-8")
+            except Exception:
+                return None
+            return ("Basic auth login (" + dec[:60] + ")", "critical") if ":" in dec and dec.isprintable() else None
+        jw = _jwt_verdict(tok) if tok.startswith("eyJ") else None
+        if jw:
+            return "Authorization header: " + jw[0], jw[1]
+        return (kind, severity) if _entropy(tok) >= 3.3 and re.search(r"\d", tok) and not _PLACEHOLDER_RX.search(tok) else None
+    if _PLACEHOLDER_RX.search(low):
+        return None
+    if kind == "Hardcoded Password":
+        # people pick passwords: "P@ssw0rd1" isn't random, but it's real. A label,
+        # a field id ("user-password-input2") or a CSS class is words and dashes.
+        if not re.search(r"\d", v) or not re.search(r"[A-Za-z]", v) or len(set(v)) < 5:
+            return None
+        if re.fullmatch(r"[a-z]+(?:[-_.][a-z]+)+[-_]?\d*", v) or re.search(r"(?i)pass(?:word|wd)?.?(?:input|field|label|text|error|min|max|length|reset)", v):
+            return None
+        return kind, severity
+    if v.startswith("eyJ") and v.count(".") == 2:
+        return None                     # the JWT pattern judges it
+    # words joined by dots, dashes or camel case are names, not keys
+    if not re.search(r"\d", v) or re.fullmatch(r"(?:[A-Za-z]+\d{0,2}[-_.]){2,}[A-Za-z]*\d{0,3}", v):
+        return None
+    if kind == "Key or token":
+        if re.search(r"(?i)search|public|publish|site_?key|(?<![a-z])anon|cache|storage|sort|primary|foreign|partition|transl|i18n|locale|"
+                     r"message|query|hot_?key|lookup|integrity|hash|csrf|xsrf|nonce|state|object|resource|item|row|column|group|track", name):
+            return None
+        # the name says little, so the value has to be clearly random
+        if len(re.findall(r"\d", v)) < 3 or not re.search(r"[A-Za-z]", v) or re.search(r"[a-z]{4,}/|/[a-z]{4,}", v) \
+                or re.search(r"[A-Za-z]{9,}", v) or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f\-]{27}", v) \
+                or _entropy(v) < (3.2 if re.fullmatch(r"[0-9a-f]+", v) else 3.8):
+            return None
+    if _entropy(v) < (3.0 if re.fullmatch(r"[0-9a-f\-]+", v) else 3.4):
+        return None
+    if re.match(r"(?:pk_(?:live|test)_|pk\.|6L[a-zA-Z0-9_\-]{38}$|sb_publishable_|AIza|phc_|G-|UA-|GTM-)", v):
+        return kind + " (public by design)", "info"
+    if re.search(r"(?i)(?:search|public|publishable|site|client|browser|anon)[\w\-]{0,12}$", line_before) and kind == "API Key":
+        return "API Key (public by its name)", "info"
+    return kind, severity
+
+
+def _find_secrets(text, max_per_type=40):
+    """Yield (type, severity, value, start, end) for every secret in a text."""
+    low = text.lower()
+    taken = []                          # a specific match wins over a match by name
+    for kind, severity, words, rx in _SECRET_RX:
+        if not any(w in low for w in words):
+            continue
+        n = 0
+        for m in rx.finditer(text):
+            v = m.groupdict().get("v") or m.group(0)
+            v = v.strip("\"'`?& ")
+            a = m.start("v") if "v" in m.groupdict() and m.group("v") else m.start()
+            b = a + len(v)
+            if any(a < y and x < b for x, y in taken):
+                continue
+            got = _judge_secret(kind, severity, v, text[max(0, m.start() - 40):m.start()],
+                                m.groupdict().get("n") or "")
+            if not got:
+                continue
+            taken.append((a, b))
+            yield got[0], got[1], v, m.start(), m.end()
+            n += 1
+            if n >= max_per_type:
+                break
 
 
 def scan_js_secrets(domain):
     """
-    Scans JS files linked from the homepage for hardcoded secrets.
-    Fetches each file IN MEMORY (no download), scans with 40+ regex patterns.
-    Shows secrets in clear text — no masking.
-    Skips third-party CDNs automatically.
+    Secrets in the JavaScript the site serves: pages, bundles, lazy chunks and
+    source maps, read in memory. Values are shown in clear text.
+
+    A key that is public by design (Google Maps, Supabase anon, Sentry) is an info
+    line. A JWT is decoded: expired is info, a Supabase service_role key critical.
     """
-    import re as _re
-    import urllib.parse as _up
-    import threading as _thr
-
-    SECRET_PATTERNS = [
-        # ── AWS ──────────────────────────────────────────────────────
-        (_re.compile(r'AKIA[0-9A-Z]{16}'),                                                                      "AWS Access Key ID",      "critical"),
-        (_re.compile(r'(?i)(aws.?secret.?access.?key|aws_secret)\s*[:=]\s*["\']?([A-Za-z0-9/+=]{40})["\']?'),  "AWS Secret Key",          "critical"),
-        (_re.compile(r'(?i)aws.?session.?token\s*[:=]\s*["\']([A-Za-z0-9/+=]{100,})["\']'),                    "AWS Session Token",       "critical"),
-        (_re.compile(r'(?i)aws.?account.?id\s*[:=]\s*["\']?(\d{12})["\']?'),                                   "AWS Account ID",          "high"),
-        # ── Google ───────────────────────────────────────────────────
-        # Google browser keys (Maps, Firebase web config) are public by design;
-        # only a key that works on a paid API matters, which needs a manual check.
-        (_re.compile(r'AIza[0-9A-Za-z\-_]{35}'),                                                                "Google API Key",          "info"),
-        (_re.compile(r'(?i)google.?client.?secret\s*[:=]\s*["\']([^"\']{20,})["\']'),                          "Google Client Secret",    "high"),
-        (_re.compile(r'(?i)google.?oauth.?token\s*[:=]\s*["\']([^"\']{20,})["\']'),                            "Google OAuth Token",      "high"),
-        (_re.compile(r'ya29\.[0-9A-Za-z\-_]+'),                                                                 "Google OAuth Token",      "high"),
-        # ── GitHub ───────────────────────────────────────────────────
-        (_re.compile(r'ghp_[A-Za-z0-9]{36}'),                                                                   "GitHub Personal Token",   "critical"),
-        (_re.compile(r'gho_[A-Za-z0-9]{36}'),                                                                   "GitHub OAuth Token",      "critical"),
-        (_re.compile(r'ghs_[A-Za-z0-9]{36}'),                                                                   "GitHub App Token",        "critical"),
-        (_re.compile(r'(?i)github.?token\s*[:=]\s*["\']([A-Za-z0-9_\-]{20,})["\']'),                          "GitHub Token",            "critical"),
-        # ── Stripe ───────────────────────────────────────────────────
-        (_re.compile(r'sk_live_[0-9a-zA-Z]{24,}'),                                                              "Stripe Live Secret Key",  "critical"),
-        (_re.compile(r'sk_test_[0-9a-zA-Z]{24,}'),                                                              "Stripe Test Secret Key",  "high"),
-        (_re.compile(r'rk_live_[0-9a-zA-Z]{24,}'),                                                              "Stripe Restricted Key",   "critical"),
-        # ── Slack ────────────────────────────────────────────────────
-        (_re.compile(r'xox[baprs]-[0-9a-zA-Z\-]{10,}'),                                                        "Slack Token",             "high"),
-        (_re.compile(r'https://hooks\.slack\.com/services/[A-Za-z0-9/]+'),                                      "Slack Webhook",           "high"),
-        # ── Twilio ───────────────────────────────────────────────────
-        (_re.compile(r'AC[a-z0-9]{32}'),                                                                        "Twilio Account SID",      "high"),
-        (_re.compile(r'SK[0-9a-fA-F]{32}'),                                                                     "Twilio API Key",          "high"),
-        # ── SendGrid ─────────────────────────────────────────────────
-        (_re.compile(r'SG\.[A-Za-z0-9\-_]{22}\.[A-Za-z0-9\-_]{43}'),                                         "SendGrid API Key",        "high"),
-        # ── Mailgun / Mailchimp ───────────────────────────────────────
-        (_re.compile(r'key-[0-9a-zA-Z]{32}'),                                                                   "Mailgun API Key",         "high"),
-        (_re.compile(r'(?i)mailchimp.?api.?key\s*[:=]\s*["\']([a-zA-Z0-9\-]{36})["\']'),                      "Mailchimp API Key",       "high"),
-        # ── Firebase ─────────────────────────────────────────────────
-        (_re.compile(r'(?i)(firebase.?api.?key|firebase.?key)\s*[:=]\s*["\']([A-Za-z0-9\-_]{30,})["\']'),     "Firebase API Key",        "info"),
-        (_re.compile(r'https://[a-zA-Z0-9\-]+\.firebaseio\.com'),                                               "Firebase Database URL",   "medium"),
-        # ── JWT ──────────────────────────────────────────────────────
-        (_re.compile(r'eyJ[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+\.?[A-Za-z0-9\-_=]*'),                           "JWT Token",               "high"),
-        (_re.compile(r'(?i)(jwt.?secret|jwt.?key|token.?secret)\s*[:=]\s*["\']([^"\']{16,})["\']'),            "JWT Secret",              "critical"),
-        # ── Database URLs ────────────────────────────────────────────
-        (_re.compile(r'(?i)mongodb(\+srv)?://[^\s"\'<>]{8,}'),                                                  "MongoDB URL",             "critical"),
-        (_re.compile(r'(?i)postgres(ql)?://[^\s"\'<>]{8,}'),                                                    "PostgreSQL URL",          "critical"),
-        (_re.compile(r'(?i)mysql://[^\s"\'<>]{8,}'),                                                            "MySQL URL",               "critical"),
-        (_re.compile(r'(?i)redis://[^\s"\'<>]{8,}'),                                                            "Redis URL",               "high"),
-        (_re.compile(r'(?i)amqp://[^\s"\'<>]{8,}'),                                                             "AMQP/RabbitMQ URL",       "high"),
-        # ── Generic API Keys / Tokens ────────────────────────────────
-        (_re.compile(r'(?i)(api[_\-]?key|apikey|api[_\-]?secret)\s*[:=]\s*["\']([A-Za-z0-9\-_]{16,64})["\']'), "API Key",               "high"),
-        (_re.compile(r'(?i)(secret[_\-]?key|client[_\-]?secret)\s*[:=]\s*["\']([^"\']{16,})["\']'),           "Secret Key",              "high"),
-        (_re.compile(r'(?i)(access[_\-]?token|auth[_\-]?token|bearer[_\-]?token)\s*[:=]\s*["\']([A-Za-z0-9\-_.]{20,})["\']'), "Auth Token", "high"),
-        (_re.compile(r'(?i)(password|passwd|db_pass|db_password)\s*[:=]\s*["\']([^"\']{8,64})["\']'),          "Hardcoded Password",      "high"),
-        # ── Private Keys ─────────────────────────────────────────────
-        (_re.compile(r'-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----'),                                  "Private Key",             "critical"),
-        # ── Internal URLs ────────────────────────────────────────────
-        (_re.compile(r'https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)[:\d/]\S+'), "Internal URL", "medium"),
-        # ── Heroku / Netlify / Vercel ─────────────────────────────────
-        (_re.compile(r'(?i)heroku.?api.?key\s*[:=]\s*["\']([0-9a-fA-F\-]{36})["\']'),                         "Heroku API Key",          "high"),
-        (_re.compile(r'(?i)(netlify|vercel).?token\s*[:=]\s*["\']([A-Za-z0-9_\-]{20,})["\']'),                 "Netlify/Vercel Token",    "high"),
-        # ── Shopify ───────────────────────────────────────────────────
-        (_re.compile(r'shppa_[a-fA-F0-9]{32}'),                                                                 "Shopify Private App Key", "critical"),
-        (_re.compile(r'shpss_[a-fA-F0-9]{32}'),                                                                 "Shopify Shared Secret",   "critical"),
-        # ── AI / LLM providers ────────────────────────────────────────
-        (_re.compile(r'sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}'),                                             "OpenAI API Key",          "critical"),
-        (_re.compile(r'sk-proj-[A-Za-z0-9_\-]{20,}'),                                                           "OpenAI Project Key",      "critical"),
-        (_re.compile(r'sk-ant-api\d{2}-[A-Za-z0-9_\-]{20,}'),                                                   "Anthropic API Key",       "critical"),
-        (_re.compile(r'(?i)hf_[A-Za-z0-9]{34}'),                                                                "HuggingFace Token",       "high"),
-        # ── GitLab / Atlassian / npm / packages ───────────────────────
-        (_re.compile(r'glpat-[A-Za-z0-9_\-]{20}'),                                                              "GitLab Personal Token",   "critical"),
-        (_re.compile(r'npm_[A-Za-z0-9]{36}'),                                                                   "npm Access Token",        "critical"),
-        (_re.compile(r'ATATT[A-Za-z0-9_\-=]{20,}'),                                                             "Atlassian API Token",     "critical"),
-        (_re.compile(r'dop_v1_[a-f0-9]{64}'),                                                                   "DigitalOcean Token",      "critical"),
-        (_re.compile(r'hvs\.[A-Za-z0-9_\-]{20,}'),                                                              "HashiCorp Vault Token",   "critical"),
-        # ── Supabase / Algolia / Mapbox / Cloudinary / Airtable ───────
-        (_re.compile(r'(?i)supabase[._\-]?(?:anon|service[._\-]?role)?[._\-]?key\s*[:=]\s*["\']([A-Za-z0-9._\-]{30,})["\']'), "Supabase Key", "high"),
-        (_re.compile(r'(?i)algolia[._\-]?(?:admin|api)?[._\-]?key\s*[:=]\s*["\']([A-Za-z0-9]{32})["\']'),      "Algolia API Key",         "high"),
-        (_re.compile(r'sk\.eyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}'),                                       "Mapbox Secret Token",     "critical"),
-        (_re.compile(r'cloudinary://[0-9]{10,}:[A-Za-z0-9_\-]{20,}@[A-Za-z0-9_\-]+'),                           "Cloudinary URL",          "critical"),
-        (_re.compile(r'(?i)airtable[._\-]?api[._\-]?key\s*[:=]\s*["\'](key[A-Za-z0-9]{14})["\']'),             "Airtable API Key",        "high"),
-        (_re.compile(r'pat[A-Za-z0-9]{14}\.[a-f0-9]{64}'),                                                      "Airtable PAT",            "critical"),
-        # ── Payments ──────────────────────────────────────────────────
-        (_re.compile(r'sq0atp-[A-Za-z0-9_\-]{22}'),                                                             "Square Access Token",     "critical"),
-        (_re.compile(r'sq0csp-[A-Za-z0-9_\-]{43}'),                                                             "Square OAuth Secret",     "critical"),
-        (_re.compile(r'access_token\$production\$[a-z0-9]{16}\$[a-f0-9]{32}'),                                  "Braintree Token",         "critical"),
-        # ── Messaging / bots ──────────────────────────────────────────
-        (_re.compile(r'\d{9,10}:AA[A-Za-z0-9_\-]{33}'),                                                         "Telegram Bot Token",      "high"),
-        (_re.compile(r'https://discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_\-]+'),                         "Discord Webhook",         "high"),
-        (_re.compile(r'(?i)twilio[._\-]?auth[._\-]?token\s*[:=]\s*["\']([a-f0-9]{32})["\']'),                  "Twilio Auth Token",       "critical"),
-        # ── Monitoring / infra ────────────────────────────────────────
-        (_re.compile(r'https://[a-f0-9]{32}@[a-z0-9.\-]*sentry\.io/\d+'),                                       "Sentry DSN (with key)",   "medium"),
-        (_re.compile(r'(?i)datadog[._\-]?api[._\-]?key\s*[:=]\s*["\']([a-f0-9]{32})["\']'),                    "Datadog API Key",         "high"),
-        (_re.compile(r'(?i)new[._\-]?relic[._\-]?(?:license|api)[._\-]?key\s*[:=]\s*["\']([A-Za-z0-9]{40})["\']'), "New Relic Key",       "high"),
-        # ── Azure / cloud storage ─────────────────────────────────────
-        (_re.compile(r'DefaultEndpointsProtocol=https;AccountName=[A-Za-z0-9]+;AccountKey=[A-Za-z0-9+/=]{80,}'), "Azure Storage Key",      "critical"),
-        (_re.compile(r'(?i)"type"\s*:\s*"service_account"'),                                                    "GCP Service Account JSON","critical"),
-        (_re.compile(r'(?i)sas[._\-]?token\s*[:=]\s*["\'](sv=[^"\']{20,})["\']'),                              "Azure SAS Token",         "high"),
-        # ── Basic auth in URLs ────────────────────────────────────────
-        (_re.compile(r'https?://[A-Za-z0-9._%\-]{2,40}:[^\s"\'@/]{4,40}@[A-Za-z0-9.\-]{3,}'),                   "Credentials in URL",      "critical"),
-    ]
-
-    SKIP_CDNS = [
-        "jquery", "bootstrap", "google-analytics", "googletagmanager",
-        "facebook.net", "twitter", "cdn.jsdelivr", "cdnjs.cloudflare",
-        "unpkg.com", "ajax.googleapis", "hotjar", "intercom",
-        "segment.io", "mixpanel", "recaptcha", "cloudflare.com/ajax",
-        "newrelic", "datadog", "sentry-cdn", "bugsnag",
-    ]
-
-    result = {"domain": domain, "js_files": [], "secrets": [], "total": 0,
+    if not HAS_REQUESTS:
+        return {"error": "requests required"}
+    corpus = _js_corpus(domain)
+    result = {"domain": domain, "js_files": [], "secrets": [], "total": 0, "source_maps": [], "firebase": [],
               "sources": {"inline_scripts": 0, "js_files": 0, "html": 0, "chunks": 0}}
-
-    UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"}
-    MAX_FILES = 60
-
-    # The site's own brand token, e.g. "github" for github.com — asset hosts such
-    # as github.githubassets.com or static.shop-cdn.net belong to the target even
-    # though the netloc is not the domain itself. Only skipping the *known*
-    # third-party CDNs (rather than requiring an exact domain match) is what lets
-    # us actually reach a modern site's real application bundles.
-    brand = domain.split(".")[0].lower()
-
-    def is_first_party(netloc):
-        if not netloc:
-            return True
-        nl = netloc.lower()
-        if any(c in nl for c in SKIP_CDNS):
-            return False
-        if domain in nl or nl.endswith("." + domain):
-            return True
-        if len(brand) >= 4 and brand in nl:
-            return True          # github.githubassets.com, corp-cdn.net, …
-        if any(nl.startswith(p) for p in ("assets.", "static.", "cdn.", "js.", "media.")):
-            return True
-        return False
-
-    def absolutise(url, scheme, base_netloc=None):
-        url = url.strip()
-        if url.startswith("//"):
-            return "https:" + url
-        if url.startswith(("http://", "https://")):
-            return url
-        if url.startswith("/"):
-            return f"{scheme}://{base_netloc or domain}{url}"
-        return f"{scheme}://{base_netloc or domain}/" + url.lstrip("./")
-
-    sources = []          # (label, text) pairs that get scanned
-    js_urls = set()
-
-    # ── Step 1: homepage — scan the HTML itself, every inline script, and
-    #    collect JS from <script src>, <link rel=preload/modulepreload>, and
-    #    plain "....js" strings in the markup. ─────────────────────────────
-    html, used_scheme = None, "https"
-    for scheme in ["https", "http"]:
-        try:
-            resp = requests.get(f"{scheme}://{domain}", timeout=9, verify=False,
-                                allow_redirects=True, headers=UA)
-            if resp.status_code == 200 and resp.text:
-                html, used_scheme = resp.text, scheme
-                break
-        except Exception:
-            continue
-
-    if html:
-        sources.append(("(homepage HTML)", html[:800_000]))
-        result["sources"]["html"] = 1
-
-        # inline <script> blocks — a very common home for config objects
-        for m in _re.finditer(r'(?is)<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>', html):
-            blk = m.group(1)
-            if blk and blk.strip():
-                result["sources"]["inline_scripts"] += 1
-                sources.append((f"(inline script #{result['sources']['inline_scripts']})",
-                                blk[:400_000]))
-
-        # <script src>, preloaded modules, and any bare .js reference
-        patterns = [
-            r'<script[^>]+src=["\']([^"\'> ]+)["\']',
-            r'<link[^>]+(?:rel=["\'](?:modulepreload|preload)["\'][^>]*)href=["\']([^"\']+\.m?js[^"\']*)["\']',
-            r'<link[^>]+href=["\']([^"\']+\.m?js[^"\']*)["\'][^>]*rel=["\'](?:modulepreload|preload)["\']',
-            r'["\'](/[^"\'<>\s]+\.m?js(?:\?[^"\'<>\s]{0,60})?)["\']',
-        ]
-        for pat in patterns:
-            for m in _re.finditer(pat, html, _re.I):
-                raw = m.group(1).strip()
-                if not raw or any(c in raw.lower() for c in SKIP_CDNS):
-                    continue
-                u = absolutise(raw, used_scheme)
-                if is_first_party(_up.urlparse(u).netloc):
-                    js_urls.add(u)
-
-    if not js_urls and not sources:
-        result["error"] = "Homepage unreachable — nothing to scan"
+    if corpus.get("error"):
+        result["error"] = corpus["error"]
         return result
+    result.update(js_files=list(corpus["js_files"]), source_maps=[dict(m) for m in corpus["source_maps"]],
+                  sources=dict(corpus["counts"]))
+    if corpus.get("not_read"):
+        result["sources"]["not_read"] = corpus["not_read"]
 
-    # ── Step 1b: a few more first-party pages. Login and app pages often load
-    #    bundles the marketing homepage never does. ──────────────────────────
-    if html:
-        extra_pages = []
-        for m in _re.finditer(r'href=["\'](/[A-Za-z0-9_\-/]{1,60})["\']', html):
-            pth = m.group(1)
-            if pth != "/" and not _re.search(r'\.(css|png|jpe?g|svg|ico|woff2?|pdf|xml)$', pth, _re.I) \
-                    and pth not in extra_pages:
-                extra_pages.append(pth)
-        prio = [p for p in extra_pages if _re.search(r'login|signin|app|account|dashboard|portal|admin', p, _re.I)]
-        extra_pages = (prio + [p for p in extra_pages if p not in prio])[:5]
-
-        def _page_js(pth):
-            try:
-                pr = requests.get(f"{used_scheme}://{domain}{pth}", timeout=8, verify=False,
-                                  allow_redirects=True, headers=UA)
-            except Exception:
-                return []
-            if pr.status_code != 200 or not pr.text:
-                return []
-            out = []
-            for m2 in _re.finditer(r'<script[^>]+src=["\']([^"\'> ]+)["\']', pr.text, _re.I):
-                raw = m2.group(1).strip()
-                if raw and not any(c in raw.lower() for c in SKIP_CDNS):
-                    u2 = absolutise(raw, used_scheme)
-                    if is_first_party(_up.urlparse(u2).netloc):
-                        out.append(u2)
-            return out
-        if extra_pages:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
-                for lst in ex.map(_page_js, extra_pages):
-                    js_urls.update(lst)
-            result["sources"]["pages"] = len(extra_pages)
-
-    # ── Step 2: fetch the JS files, then follow one level of webpack/Vite
-    #    chunk references found inside them (that is where SPA secrets live). ──
-    _lock = _thr.Lock()
-    fetched = set()
-    map_urls = set()
-
-    def fetch_js(u, collect_chunks=False):
-        if u in fetched or len(fetched) >= MAX_FILES:
-            return []
-        fetched.add(u)
-        try:
-            r = requests.get(u, timeout=9, verify=False, headers=UA)
-            if r.status_code != 200 or not r.text:
-                return []
-            body = r.text[:800_000]
-        except Exception:
-            return []
-        with _lock:
-            sources.append((u.split("?")[0][-70:], body))
-            result["js_files"].append(u)
-            # A source map holds the original, unminified source (comments,
-            # config, internal URLs). Queue it when the bundle points at one.
-            sm = _re.search(r'//[#@]\s*sourceMappingURL=([^\s\'"]+\.map)\s*$', body[-600:], _re.M)
-            if sm and not sm.group(1).startswith("data:"):
-                map_urls.add(_up.urljoin(u, sm.group(1)))
-        if not collect_chunks:
-            return []
-        # chunk manifests: "static/js/453.9f2a.chunk.js", "/assets/index-ab12.js"
-        found = []
-        base_netloc = _up.urlparse(u).netloc
-        for m in _re.finditer(r'["\']([\w./\-]{3,120}?\.m?js)(?:\?[\w=&.\-]{0,40})?["\']', body):
-            cand = m.group(1)
-            if any(c in cand.lower() for c in SKIP_CDNS):
+    best, order = {}, []
+    rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    dom = domain.lower()
+    for label, text, url in corpus["sources"]:
+        for kind, severity, value, a, b in _find_secrets(text):
+            if kind == "Internal URL" and f"//{dom}" in value:
+                continue                    # the site's own address (a target on a private IP)
+            start = max(text.rfind("\n", 0, a) + 1, a - 70)
+            line = text[start:b + 40].split("\n")[0].strip()[:220]
+            s = best.get(value)
+            if s:                           # the same key in ten chunks is one key
+                if label not in s["also_in"] and label != s["file"] and len(s["also_in"]) < 10:
+                    s["also_in"].append(label)
+                if rank[severity] < rank[s["severity"]]:
+                    s["type"], s["severity"] = kind, severity
                 continue
-            if not any(k in cand for k in ("chunk", "static/js", "assets/", "/js/", "bundle", "main", "vendor", "app")):
-                continue
-            cu = absolutise(cand, used_scheme, base_netloc)
-            if is_first_party(_up.urlparse(cu).netloc) and cu not in fetched:
-                found.append(cu)
-        return found[:40]
+            best[value] = {"type": kind, "severity": severity, "value": value[:2000], "file": label,
+                           "url": url, "line": line, "also_in": []}
+            order.append(value)
+    unique = [best[v] for v in order]
 
-    primary = list(js_urls)[:MAX_FILES]
-    chunk_lists = []
-    if primary:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-            chunk_lists = list(ex.map(lambda u: fetch_js(u, True), primary))
-
-    chunks = []
-    for lst in chunk_lists:
-        for c in lst:
-            if c not in fetched and c not in chunks:
-                chunks.append(c)
-    chunks = chunks[:max(0, MAX_FILES - len(fetched))]
-    if chunks:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-            list(ex.map(lambda u: fetch_js(u, False), chunks))
-        result["sources"]["chunks"] = len(chunks)
-
-    result["sources"]["js_files"] = len(result["js_files"])
-
-    # ── Step 2b: source maps. Their sourcesContent is the original code. ──
-    result["source_maps"] = []
-
-    def fetch_map(mu):
-        try:
-            r = requests.get(mu, timeout=9, verify=False, headers=UA)
-            if r.status_code != 200 or len(r.content) > 25_000_000:
-                return None
-            data = r.json()
-        except Exception:
-            return None
-        if not isinstance(data, dict) or "mappings" not in data:
-            return None
-        files = [s for s in (data.get("sources") or []) if isinstance(s, str)]
-        content = data.get("sourcesContent") or []
-        joined = "\n".join(c for c in content if isinstance(c, str))[:3_000_000]
-        return {"url": mu, "files": len(files),
-                "original_paths": [f for f in files if "node_modules" not in f][:25],
-                "has_source": bool(joined), "_text": joined}
-
-    if map_urls:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-            for m in ex.map(fetch_map, sorted(map_urls)[:15]):
-                if not m:
-                    continue
-                if m["_text"]:
-                    sources.append((f"(source map) {m['url'].split('/')[-1][:60]}", m.pop("_text")))
-                else:
-                    m.pop("_text", None)
-                result["source_maps"].append(m)
-        result["sources"]["source_maps"] = len(result["source_maps"])
-
-    # ── Step 3: scan every collected source ─────────────────────────────────
-    def scan_text(label, content):
-        for pattern, secret_type, severity in SECRET_PATTERNS:
-            for match in pattern.finditer(content):
-                # Pick the most meaningful capture: the longest group, falling
-                # back to the whole match. (Some patterns have small optional
-                # groups such as "(\\+srv)" that must not be taken as the value.)
-                value = match.group(0)
-                try:
-                    groups = [g for g in (match.groups() or ()) if g]
-                    if groups:
-                        longest = max(groups, key=len)
-                        if len(longest) >= max(8, len(match.group(0)) // 3):
-                            value = longest
-                except Exception:
-                    pass
-                value = (value or "").strip()
-                if not _plausible_secret(value, secret_type):
-                    continue
-                if secret_type == "Internal URL" and f"//{domain}" in value:
-                    continue          # the site's own address (a target on a private IP)
-                start = content.rfind('\n', 0, match.start()) + 1
-                end = content.find('\n', match.end())
-                line = content[start:end if end > 0 else start + 160].strip()[:160]
-                with _lock:
-                    result["secrets"].append({
-                        "type": secret_type,
-                        "severity": severity,
-                        "value": value[:200],       # clear text, no masking
-                        "file": label,
-                        "line": line,
-                    })
-
-    for label, text in sources:
-        try:
-            scan_text(label, text)
-        except Exception:
-            pass
-
-    # Deduplicate: one finding per (type + value) pair
-    seen, unique = set(), []
-    for s in result["secrets"]:
-        key = (s["type"], s["value"][:40])
-        if key not in seen:
-            seen.add(key)
-            unique.append(s)
-
-    # ── Step 4: Firebase Realtime Databases the code talks to: are they open? ──
+    # Firebase Realtime Databases the code talks to: are they open?
     fb_hosts = set()
-    for _lbl, text in sources:
-        for m in _re.finditer(r'https?://([a-z0-9\-]{3,80}(?:\.firebaseio\.com|-default-rtdb\.[a-z0-9\-]+\.firebasedatabase\.app))', text, _re.I):
+    for _lbl, text, _u in corpus["sources"]:
+        for m in re.finditer(r'https?://([a-z0-9\-]{3,80}(?:\.firebaseio\.com|-default-rtdb\.[a-z0-9\-]+\.firebasedatabase\.app))', text, re.I):
             fb_hosts.add(m.group(1).lower())
-    result["firebase"] = []
     if fb_hosts:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        with _Pool(max_workers=5) as ex:
             for fb in ex.map(_firebase_rtdb_check, sorted(fb_hosts)[:10]):
                 result["firebase"].append(fb)
                 if fb["state"] == "open":
@@ -12065,16 +17096,16 @@ def scan_js_secrets(domain):
                                    "value": fb["url"], "file": "(live check)",
                                    "line": ("top-level keys: " + ", ".join(fb["keys"][:12])) if fb["keys"]
                                            else "database answers anonymously but is empty"})
-
-    if any(s["type"] in ("Google API Key", "Firebase API Key") for s in unique):
+    hidden = [m for m in result["source_maps"] if m["has_source"] and m["original_paths"]]
+    if hidden:
+        unique.append({"type": "Source map with the original code", "severity": "low", "value": hidden[0]["url"],
+                       "file": f"{len(hidden)} map(s)", "line": "original files: " + ", ".join(hidden[0]["original_paths"][:6])})
+    if any(s["severity"] == "info" and s["type"].startswith("Google") for s in unique):
         result["note"] = ("Google and Firebase browser keys are public by design and shown as info. "
                           "One only matters if it works on a paid API it was not restricted from.")
-
-    result["secrets"] = sorted(
-        unique,
-        key=lambda x: {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(x["severity"], 4)
-    )
-    result["total"] = len(result["secrets"])
+    result["secrets"] = sorted(unique, key=lambda x: rank.get(x["severity"], 5))
+    # public keys are listed, but they are not secrets
+    result["total"] = sum(1 for x in unique if x["severity"] != "info")
     return result
 
 
@@ -12239,7 +17270,7 @@ def scan_http_inspect(domain):
         elif any(t in ct for t in ("text", "json", "xml", "javascript", "html")):
             txt = (resp.text or "")[:1500]
             # Mojibake guard: real markup is mostly printable ASCII.
-            printable = sum(1 for c in txt[:400] if 32 <= ord(c) < 127 or c in "\r\n\t")
+            printable = sum(1 for c in txt[:400] if (c.isprintable() and c != "\ufffd") or c in "\r\n\t")
             if txt and printable / max(1, len(txt[:400])) > 0.75:
                 body_preview = txt
             else:
@@ -12263,7 +17294,14 @@ def scan_http_inspect(domain):
     }
 
     # ── COOKIES + security flags ──
-    for c in resp.cookies:
+    # from every hop: login cookies are often set on the redirect itself
+    jar = {}
+    for hop in list(resp.history) + [resp]:
+        for c in hop.cookies:
+            jar[(c.name, c.domain, c.path)] = c
+    # test the page the visitor lands on, not the redirect in front of it
+    probe_url = resp.url if _covers(domain, urlsplit(resp.url).hostname) else f"{scheme_used}://{domain}"
+    for c in jar.values():
         issues = []
         if not c.secure:
             issues.append("no Secure flag")
@@ -12286,11 +17324,13 @@ def scan_http_inspect(domain):
 
     # ── ALLOWED METHODS (OPTIONS) + CORS ──
     try:
-        o = requests.options(f"{scheme_used}://{domain}", headers=REQ_HEADERS,
+        o = requests.options(probe_url, headers=REQ_HEADERS,
                              timeout=8, verify=False, allow_redirects=False)
         allow = o.headers.get("Allow") or o.headers.get("Access-Control-Allow-Methods") or ""
         methods = [m.strip().upper() for m in allow.split(",") if m.strip()]
-        risky = [m for m in methods if m in ("PUT", "DELETE", "TRACE", "TRACK", "PATCH", "CONNECT")]
+        # Access-Control-Allow-Methods is what browsers may ask for from another
+        # site, not what the server accepts, so it is listed but not called risky
+        risky = [] if not o.headers.get("Allow") else [m for m in methods if m in ("PUT", "DELETE", "TRACE", "TRACK", "PATCH", "CONNECT")]
         result["methods"] = {"status": o.status_code, "allowed": methods, "risky": risky,
                              "raw": allow[:200]}
     except Exception:
@@ -12298,7 +17338,7 @@ def scan_http_inspect(domain):
 
     try:
         probe_origin = "https://kumo-recon.example"
-        c = requests.get(f"{scheme_used}://{domain}",
+        c = requests.get(probe_url,
                          headers=dict(REQ_HEADERS, Origin=probe_origin),
                          timeout=8, verify=False, allow_redirects=False)
         acao = c.headers.get("Access-Control-Allow-Origin", "")
@@ -12373,270 +17413,252 @@ def scan_http_inspect(domain):
     return result
 
 
+_CI_DOC_HOSTS = ("mozilla.org", "w3.org", "w3schools.com", "html5rocks.com", "stackoverflow.com", "stackexchange.com",
+                 "caniuse.com", "npmjs.com", "npmjs.org", "jquery.com", "reactjs.org", "react.dev", "legacy.reactjs.org",
+                 "angular.io", "angular.dev", "g.co", "goo.gl", "vuejs.org", "nextjs.org", "developer.chrome.com",
+                 "developer.android.com", "developer.apple.com", "docs.microsoft.com", "learn.microsoft.com", "aka.ms",
+                 "developers.google.com", "web.dev", "wikipedia.org", "schema.org", "opensource.org", "gnu.org",
+                 "apache.org", "creativecommons.org", "github.io", "readthedocs.io", "medium.com", "css-tricks.com",
+                 "ecma-international.org", "whatwg.org", "ietf.org", "tc39.es", "tc39.github.io", "unicode.org",
+                 "json-schema.org", "momentjs.com", "lodash.com", "underscorejs.org", "bit.ly", "fb.me", "xmlsoap.org",
+                 "openoffice.org", "purl.org", "xmlns.com", "sizzlejs.com", "getbootstrap.com", "popper.js.org",
+                 "example.com", "example.org", "example.net")
+_CI_API = re.compile(r"(?i)(?:^|/)(?:api|rest|graphql|gql|oauth2?|auth|v\d{1,2}|rpc|ajax|wp-json|odata|webhooks?)(?:/|$|\?)|/token\b|\.(?:php|aspx?|jsp|do|action|ashx|asmx)(?:\?|$)")
+_CI_STATIC = re.compile(r"(?i)\.(?:css|js|mjs|jsx|tsx?|vue|map|png|jpe?g|gif|svg|webp|ico|bmp|avif|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|ogg|"
+                        r"pdf|zip|gz|scss|less|html?|md|wasm|webmanifest)(?:[?#].*)?$")
+_CI_MIME = re.compile(r"(?i)^/?(?:text|image|application|audio|video|font|multipart|model|message)/[\w.+\-*;= ]+$")
+# A quote, then no spaces or quotes up to the same quote. The match consumes only
+# the first quote: an apostrophe in a text ("can't") would otherwise pair up with
+# the next one and swallow every route in between.
+_CI_STRING = re.compile(r"""([\"'`])(?=((?:\$\{[^{}`]{0,120}\}|[^\s\"'`<>]){2,300})\1)""")
+_CI_ROUTE = re.compile(r"/[A-Za-z0-9_{][A-Za-z0-9_\-/.%~{}:@+]{1,149}(?:\?[^\s\"'`<>]{0,100})?")
+_CI_REL = re.compile(r"(?:[A-Za-z0-9_\-]+/){0,7}[A-Za-z0-9_\-{}.]+(?:\?[^\s\"'`<>]{0,100})?")
+_CI_HOST = re.compile(r"(?i)(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}|localhost|(?:\d{1,3}\.){3}\d{1,3}")
+_CI_CLOUD = [
+    ("AWS S3", re.compile(r"(?i)(?<![\w.\-])((?:[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]\.)s3(?:[.\-](?:dualstack\.)?[a-z0-9\-]+)?\.amazonaws\.com(?:\.cn)?)")),
+    ("AWS S3", re.compile(r"(?i)(?<![\w.\-])(s3(?:[.\-][a-z0-9\-]+)?\.amazonaws\.com/[a-z0-9][a-z0-9._\-]{2,62})")),
+    ("AWS S3", re.compile(r"(?i)\b(s3://[a-z0-9][a-z0-9._\-]{2,62})")),
+    ("Google Cloud Storage", re.compile(r"(?i)\b(storage\.(?:googleapis|cloud\.google)\.com/(?!v\d)[a-z0-9][a-z0-9._\-]{2,62}|[a-z0-9][a-z0-9._\-]{2,62}\.storage\.googleapis\.com|gs://[a-z0-9][a-z0-9._\-]{2,62})")),
+    ("Firebase / GCP bucket", re.compile(r"(?i)(?<![\w.\-])([a-z0-9][a-z0-9\-]{3,60}\.(?:appspot\.com|firebasestorage\.app))")),
+    ("Azure Blob", re.compile(r"(?i)\b([a-z0-9]{3,24}\.(?:blob|file|queue|table|dfs)\.core\.windows\.net(?:/[a-z0-9$\-]{1,63})?)")),
+    ("Firebase", re.compile(r"(?i)(?<![\w.\-])([a-z0-9][a-z0-9\-]{3,60}\.(?:firebaseio\.com|firebaseapp\.com|web\.app))")),
+    ("Cloudflare R2", re.compile(r"(?i)(?<![\w.\-])((?:[a-z0-9.\-]{1,80}\.)?r2\.cloudflarestorage\.com(?:/[a-z0-9.\-]{3,63})?|pub-[0-9a-f]{32}\.r2\.dev)")),
+    ("DigitalOcean Spaces", re.compile(r"(?i)(?<![\w.\-])([a-z0-9][a-z0-9.\-]{2,62}\.[a-z]{3}\d\.(?:cdn\.)?digitaloceanspaces\.com)")),
+    ("Backblaze B2", re.compile(r"(?i)(?<![\w.\-])([a-z0-9][a-z0-9\-]{5,49}\.s3\.[a-z0-9\-]+\.backblazeb2\.com)")),
+]
+_CI_STRONG_COMMENT = re.compile(r"(?i)\b(?:password|passwd|credentials?|secret|api[_\s\-]?key|backdoor|hard-?coded|remove (?:this )?(?:before|in prod)|"
+                                r"remove\b.{0,60}\bbefore|before (?:release|prod\w*|launch|go.?live)|temporary (?:login|password|access|fix)|"
+                                r"do not (?:commit|ship|share|deploy)|not for production|bypass|disable auth|vulnerab|insecure)\b")
+_CI_WEAK_COMMENT = re.compile(r"\b(?:TODO|FIXME|HACK|XXX)\b")
+
+
 def scan_content_intel(domain):
     """
-    Content Intelligence — scrapes the homepage HTML + all first-party JS
-    files for *interesting* material, not just secrets:
-      • Endpoints & relative paths (LinkFinder-style)
-      • Absolute URLs split into internal vs external / third-party sources
-      • API endpoints (/api, /graphql, /v1, /oauth, /token ...)
-      • Database connection URIs (mongodb, postgres, mysql, redis, jdbc ...)
-      • Cloud storage (AWS S3 / GCS / Azure Blob / Firebase)
-      • Emails, public IP addresses, internal hostnames
-      • Sensitive hints (JWTs, private keys, auth headers, basic-auth URLs,
-        source maps, credential-like assignments, risky code comments)
-
-    Detection/inventory only — for recon on assets you are authorized to test.
+    What the pages and the JavaScript reveal, next to secrets: API routes, other
+    hosts, databases, storage buckets, e-mail addresses, IP addresses, internal
+    names and comments. Reads the same files as js_secrets (lazy chunks and source
+    maps included), and uses the same secret patterns.
     """
     if not HAS_REQUESTS:
         return {"error": "requests required"}
-
-    import re as _re
-    import urllib.parse as _up
-    import threading as _thr
-
-    UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"}
-    MAX_JS, MAX_PER_CAT, PER_FILE_LIMIT = 20, 200, 800_000
-
-    RE_ENDPOINT = _re.compile(
-        r'''(?:"|')((?:[a-zA-Z][a-zA-Z0-9+.\-]{1,9}://|//)[^\s"'<>]{2,}'''
-        r'''|/[a-zA-Z0-9_\-][a-zA-Z0-9_\-/.%?=&:@]{1,120}'''
-        r'''|[a-zA-Z0-9_\-/]{1,40}\.(?:json|js|php|aspx?|jsp|action|do|xml|txt|yml|yaml|env|config|bak|sql|graphql|api)(?:\?[^\s"'<>]{0,80})?)(?:"|')''')
-    RE_FULLURL   = _re.compile(r'https?://[^\s"\'<>\\)]{4,200}')
-    RE_DB        = _re.compile(r'(?i)\b((?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|rediss?|amqp|elasticsearch|clickhouse|cassandra|couchbase|ldaps?|ftp|jdbc:[a-z0-9]+)://[^\s"\'<>]{4,180})')
-    RE_S3        = _re.compile(r'(?i)\b([a-z0-9][a-z0-9.\-]{1,60}\.s3(?:[.\-][a-z0-9\-]+)?\.amazonaws\.com|s3://[a-z0-9._\-]{3,63}|s3[.\-][a-z0-9\-]*\.amazonaws\.com/[a-z0-9._\-]{3,63})')
-    RE_GCS       = _re.compile(r'(?i)\b(storage\.googleapis\.com/[a-z0-9._\-]{3,63}|[a-z0-9._\-]{3,63}\.storage\.googleapis\.com)')
-    RE_AZURE     = _re.compile(r'(?i)\b([a-z0-9]{3,40}\.blob\.core\.windows\.net(?:/[^\s"\'<>]{0,80})?)')
-    RE_FIREBASE  = _re.compile(r'(?i)\b([a-z0-9\-]{3,60}\.(?:firebaseio\.com|firebaseapp\.com|web\.app))')
-    RE_EMAIL     = _re.compile(r'\b[a-zA-Z0-9._%+\-]{1,64}@[a-zA-Z0-9.\-]{2,60}\.[a-zA-Z]{2,12}\b')
-    RE_IPV4      = _re.compile(r'\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b')
-    RE_INTHOST   = _re.compile(r'(?i)\b((?:[a-z0-9\-]{1,40}\.)+(?:local|internal|intranet|corp|lan|staging|localhost)(?::\d{2,5})?)\b')
-    RE_JWT       = _re.compile(r'\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}')
-    RE_PRIVKEY   = _re.compile(r'-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----')
-    RE_AUTHHDR   = _re.compile(r'(?i)authorization["\']?\s*[:=]\s*["\']?(?:bearer|basic)\s+[A-Za-z0-9._\-/+=]{8,}')
-    RE_BASICAUTH = _re.compile(r'https?://[^\s"\'<>/:@]{1,40}:[^\s"\'<>/:@]{1,40}@[^\s"\'<>]{3,}')
-    RE_SOURCEMAP = _re.compile(r'(?i)sourceMappingURL=([^\s"\'*]{2,120})')
-    RE_CREDASSIGN= _re.compile(r'(?i)\b(password|passwd|pwd|secret|token|api[_\-]?key|access[_\-]?key|auth|private[_\-]?key|client[_\-]?secret)["\']?\s*[:=]\s*["\']([^"\'\s]{4,80})["\']')
-    RE_COMMENT   = _re.compile(r'(?i)(?:(?<![:/])//|/\*|<!--)\s*([^\n\r*]{0,160}?\b(?:todo|fixme|hack|xxx|password|secret|api[_\s\-]?key|deprecated|backdoor|do not|remove before|temporary|hardcoded|debug)\b[^\n\r*]{0,120})')
-    RE_SCRIPTSRC = _re.compile(r'(?i)<script[^>]+src=["\']([^"\'> ]+)["\']')
-    RE_INLINE    = _re.compile(r'(?is)<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>')
-    API_HINT     = _re.compile(r'(?i)(/api/|/api$|/graphql|/v\d+/|/rest/|/oauth|/token\b|/auth/|/gql\b)')
-    # Low-value static assets we don't want cluttering the endpoint/URL lists.
-    STATIC_RE    = _re.compile(r'(?i)\.(?:css|js|mjs|map|png|jpe?g|gif|svg|webp|ico|bmp|avif|'
-                               r'woff2?|ttf|eot|otf|mp4|webm|mp3|wav|ogg|pdf|zip|gz|woff|json)(?:[?#].*)?$')
-    def _is_static(s):
-        try:
-            return bool(STATIC_RE.search(s.split("?")[0].split("#")[0]))
-        except Exception:
-            return False
-
-    SKIP_CDNS = ["jquery","bootstrap","google-analytics","googletagmanager","facebook.net",
-                 "cdn.jsdelivr","cdnjs.cloudflare","unpkg.com","ajax.googleapis","gstatic.com",
-                 "hotjar","intercom","segment.io","mixpanel","recaptcha","newrelic","datadog",
-                 "sentry-cdn","bugsnag","polyfill.io","fontawesome"]
-
-    # Documentation / reference domains that show up inside library comments &
-    # JSDoc (e.g. MDN URLs like .../Web/API/... match the "/api/" hint). These
-    # are noise, never the target's own infrastructure — drop them entirely.
-    DOC_HOSTS = ("developer.mozilla.org", "mozilla.org", "w3.org", "w3schools.com",
-                 "html5rocks.com", "stackoverflow.com", "stackexchange.com",
-                 "caniuse.com", "npmjs.com", "npmjs.org", "jquery.com", "reactjs.org",
-                 "react.dev", "angular.io", "vuejs.org", "developer.chrome.com",
-                 "developer.android.com", "developer.apple.com", "docs.microsoft.com",
-                 "learn.microsoft.com", "developers.google.com", "web.dev", "wikipedia.org",
-                 "schema.org", "opensource.org", "gnu.org", "creativecommons.org",
-                 "github.io", "readthedocs.io", "medium.com", "css-tricks.com")
-
-    def _is_doc_host(h):
-        return any(h == d or h.endswith("." + d) for d in DOC_HOSTS)
-
-    def host_of(u):
-        try:
-            return _up.urlparse(u if "://" in u else "http://" + u).netloc.lower().split(":")[0]
-        except Exception:
-            return ""
-
-    def is_internal(h):
-        return (not h) or h == domain or h.endswith("." + domain)
-
-    def norm(u, scheme):
-        u = u.strip()
-        if u.startswith("//"):   return "https:" + u
-        if u.startswith(("http://", "https://")): return u
-        if u.startswith("/"):    return f"{scheme}://{domain}{u}"
-        return f"{scheme}://{domain}/" + u.lstrip("./")
-
-    # ── gather sources ──
-    sources, js_urls = [], []
-    homepage, used_scheme = None, "https"
-    for scheme in ("https", "http"):
-        try:
-            r = requests.get(f"{scheme}://{domain}", timeout=8, verify=False,
-                             allow_redirects=True, headers=UA)
-            if r.text:
-                homepage, used_scheme = r.text, scheme
-                break
-        except Exception:
-            continue
-    if homepage is None:
+    corpus = _js_corpus(domain)
+    if corpus.get("error"):
         return {"error": "Homepage unreachable — nothing to scrape"}
+    limit = 400
+    dom = domain.lower().split(":")[0]
+    base = _registrable(dom)
+    page = corpus["page_url"]
+    cats = {k: {} for k in ("endpoints", "urls_internal", "urls_external", "api_endpoints", "databases", "cloud_storage",
+                            "emails", "ip_addresses", "internal_hosts", "sensitive")}
 
-    sources.append(("(homepage HTML)", homepage[:PER_FILE_LIMIT]))
-    inline_n = 0
-    for m in RE_INLINE.finditer(homepage):
-        blk = m.group(1)
-        if blk and blk.strip():
-            inline_n += 1
-            sources.append(("(inline script)", blk[:PER_FILE_LIMIT]))
-
-    seen_js = set()
-    for m in RE_SCRIPTSRC.finditer(homepage):
-        raw = m.group(1)
-        if any(c in raw.lower() for c in SKIP_CDNS):
-            continue
-        u = norm(raw, used_scheme)
-        if is_internal(host_of(u)) and u not in seen_js:
-            seen_js.add(u); js_urls.append(u)
-        if len(js_urls) >= MAX_JS:
-            break
-
-    _lock = _thr.Lock()
-    def fetch_js(u):
-        try:
-            r = requests.get(u, timeout=8, verify=False, headers=UA)
-            if r.status_code == 200 and r.text:
-                with _lock:
-                    sources.append((u.split("?")[0][-80:], r.text[:PER_FILE_LIMIT]))
-        except Exception:
-            pass
-    if js_urls:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-            list(ex.map(fetch_js, js_urls))
-
-        # Follow one level of webpack/Vite chunk references. SPAs load a small
-        # entry bundle that names dozens of chunks, and the interesting material
-        # (DB URIs, internal hosts, API routes) lives in those chunks.
-        chunk_urls, seen_chunks = [], set(js_urls)
-        for label, text in list(sources):
-            if not label.endswith((".js", ".mjs")) and "(inline" not in label:
-                continue
-            for m in _re.finditer(r'["\']([\w./\-]{3,120}?\.m?js)(?:\?[\w=&.\-]{0,40})?["\']', text or ""):
-                cand = m.group(1)
-                if any(c in cand.lower() for c in SKIP_CDNS):
-                    continue
-                if not any(k in cand for k in ("chunk", "static/js", "assets/", "/js/",
-                                               "bundle", "main", "vendor", "app")):
-                    continue
-                cu = norm(cand, used_scheme)
-                if is_internal(host_of(cu)) and cu not in seen_chunks:
-                    seen_chunks.add(cu)
-                    chunk_urls.append(cu)
-        chunk_urls = chunk_urls[:MAX_JS]
-        if chunk_urls:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-                list(ex.map(fetch_js, chunk_urls))
-            js_urls = list(js_urls) + chunk_urls
-
-    # ── extract ──
-    cats = {k: {} for k in ("endpoints", "urls_internal", "urls_external", "api_endpoints",
-                            "databases", "cloud_storage", "emails", "ip_addresses",
-                            "internal_hosts", "sensitive")}
-
-    def put(cat, value, src, extra=None):
+    def put(cat, value, src, **extra):
         value = (value or "").strip()
-        if not value:
-            return
-        d = cats[cat]
-        # Sensitive values (tokens, JWTs, credentials, keys) shown in full;
-        # other categories capped to keep the payload sane.
-        cap = 2000 if cat == "sensitive" else 300
-        if value not in d and len(d) < MAX_PER_CAT:
-            d[value] = dict({"value": value[:cap], "source": src}, **(extra or {}))
+        if value and value not in cats[cat] and len(cats[cat]) < limit:
+            cats[cat][value] = {"value": value[:2000 if cat == "sensitive" else 300], "source": src, **extra}
+
+    def own(h):
+        return h == dom or h == base or h.endswith("." + base)
 
     def add_url(u, label):
-        """Route a URL: internal (keep non-static full URL) vs external (collapse
-        to unique host — the valuable 'who does this site talk to' signal)."""
-        h = host_of(u)
-        if _is_doc_host(h):
-            return   # MDN / W3C / docs references in library comments — noise
-        is_api = bool(API_HINT.search(u))
-        if is_internal(h):
-            if is_api:
-                put("api_endpoints", u, label)
-            if not _is_static(u):
+        u = u.rstrip(".,;)")
+        try:
+            h = (urlsplit(u).hostname or "").lower()
+        except ValueError:
+            return
+        if not _CI_HOST.fullmatch(h) or h in ("localhost", "127.0.0.1", "0.0.0.0"):
+            return
+        if any(h == d or h.endswith("." + d) for d in _CI_DOC_HOSTS) and not own(h):
+            return
+        path = urlsplit(u).path
+        api = bool(_CI_API.search(path)) or u.startswith("ws") or h.startswith("api.")
+        if api and not _CI_STATIC.search(path):
+            put("api_endpoints", u, label)
+        if own(h):
+            if not _CI_STATIC.search(path):
                 put("urls_internal", u, label)
+            if h != dom and re.match(r"(?:dev|develop|stag|stg|test|qa|uat|preprod|pre|int|sandbox|demo|beta|internal|admin)[\w\-]*\.", h):
+                put("internal_hosts", h, label, kind="non-production or internal name")
         else:
-            # collapse third-party asset URLs to their host
-            if is_api and not _is_static(u):
-                put("api_endpoints", u, label)
-            put("urls_external", h or u, label)
+            put("urls_external", h, label)
 
-    for label, text in sources:
-        if not text:
-            continue
-        for m in RE_ENDPOINT.finditer(text):
-            ep = m.group(1)
-            if not ep or len(ep) < 2:
+    def add_route(s, label, before=""):
+        if _CI_MIME.match(s) or _CI_STATIC.search(s):
+            return
+        if s.startswith("/"):
+            if not _CI_ROUTE.fullmatch(s) or s.endswith((":", "@", "+")) or "//" in s:
+                return
+            plain = re.sub(r"\{[^}]*\}", "", s)
+            if _CI_API.search(plain) and re.search(r"[A-Za-z]{2}", plain):
+                put("api_endpoints", s, label)
+                put("endpoints", s, label)
+            elif re.search(r"/[A-Za-z][A-Za-z_\-]{2,}", plain):          # not "/60" or "/a"
+                put("endpoints", s, label)
+        elif _CI_REL.fullmatch(s) and (re.match(r"(?i)(?:api|rest|graphql|oauth2?|ajax|wp-json|odata|v\d{1,2})/[A-Za-z]", s)
+                                       or (re.search(r"(?i)^[\w\-/]+\.(?:php|aspx?|jsp|do|ashx|asmx)(?:\?|$)", s)
+                                           # "comment.php" is also a colour name in a code editor
+                                           and ("/" in s or re.search(r"(?i)(?:url|action|href|src|open|get|post|ajax|load|fetch|location)\W{1,6}$", before)))):
+            put("api_endpoints", s, label)
+            put("endpoints", s, label)
+
+    def template(s):
+        """`${this.base}/users/${id}/pdf` -> "/users/{id}/pdf"."""
+        s = re.sub(r"\$\{([^{}]{0,120})\}", lambda m: "{" + ((re.findall(r"[A-Za-z_]\w*", m.group(1)) or ["x"])[-1])[:24] + "}", s)
+        return re.sub(r"^\{\w+\}(?=/)", "", s)
+
+    for label, text, url in corpus["sources"]:
+        is_html = label.startswith(("(homepage", "(page"))
+        for m in _CI_STRING.finditer(text):
+            s = m.group(2)
+            if "/" not in s and "." not in s:
                 continue
-            if ep.startswith(("http://", "https://", "//")):
-                add_url(ep if "://" in ep else "https:" + ep, label)
-            elif "://" in ep:
-                # non-web scheme (mongodb://, ftp://, ws://…) — handled by the
-                # dedicated database/cloud categories, not the endpoint list
-                continue
+            if m.group(1) == "`" and "${" in s:
+                s = template(s)
+            s = s.replace("\\/", "/")
+            if re.match(r"(?:https?|wss?)://|//[a-z0-9\-]+\.", s, re.I):
+                add_url(("https:" + s) if s.startswith("//") else s, label)
             else:
-                if API_HINT.search(ep):
-                    put("api_endpoints", ep, label)
-                if not _is_static(ep):     # drop .css/.js/img/font endpoints
-                    put("endpoints", ep, label)
-        for m in RE_FULLURL.finditer(text):
+                add_route(s, label, text[max(0, m.start() - 14):m.start()])
+        for m in re.finditer(r"(?:https?|wss?)://[^\s\"'`<>\\){}|^]{4,300}", text):
             add_url(m.group(0), label)
-        for m in RE_DB.finditer(text):
-            put("databases", m.group(1), label, {"kind": "database uri", "severity": "critical"})
-        for rx, kind in ((RE_S3, "AWS S3"), (RE_GCS, "Google Cloud Storage"),
-                         (RE_AZURE, "Azure Blob"), (RE_FIREBASE, "Firebase")):
-            for m in rx.finditer(text):
-                put("cloud_storage", m.group(1), label, {"kind": kind})
-        for m in RE_EMAIL.finditer(text):
-            put("emails", m.group(0), label)
-        for m in RE_IPV4.finditer(text):
-            ip = m.group(0)
-            if ip not in ("0.0.0.0", "127.0.0.1") and not ip.startswith(("0.", "255.")):
-                put("ip_addresses", ip, label)
-        for m in RE_INTHOST.finditer(text):
-            put("internal_hosts", m.group(1), label)
-        for m in RE_JWT.finditer(text):
-            put("sensitive", m.group(0), label, {"kind": "JWT token", "severity": "high"})
-        for m in RE_PRIVKEY.finditer(text):
-            put("sensitive", m.group(0), label, {"kind": "Private key", "severity": "critical"})
-        for m in RE_AUTHHDR.finditer(text):
-            put("sensitive", m.group(0), label, {"kind": "Authorization header", "severity": "high"})
-        for m in RE_BASICAUTH.finditer(text):
-            put("sensitive", m.group(0), label, {"kind": "Basic-auth URL", "severity": "high"})
-        for m in RE_SOURCEMAP.finditer(text):
-            put("sensitive", m.group(1), label, {"kind": "Source map", "severity": "low"})
-        for m in RE_CREDASSIGN.finditer(text):
-            val = m.group(2)
-            put("sensitive", f"{m.group(1)} = {val}", label,
-                {"kind": "Credential-like assignment", "severity": "high"})
-        for m in RE_COMMENT.finditer(text):
-            put("sensitive", m.group(1).strip()[:140], label, {"kind": "Risky code comment", "severity": "low"})
+        if is_html:
+            for m in re.finditer(r"""(?:href|action|data-[\w\-]*(?:url|href|api|endpoint)[\w\-]*)\s*=\s*["']([^"'#\s]{2,300})["']""", text, re.I):
+                v = m.group(1)
+                if re.match(r"https?://|//", v):
+                    add_url(("https:" + v) if v.startswith("//") else v, label)
+                else:
+                    add_route(v, label, "href=")
 
-    result = {
-        "domain": domain,
-        "sources_scanned": {"html": 1, "inline_scripts": inline_n,
-                            "js_files": len(js_urls), "js_urls": js_urls[:40]},
-        "categories": {k: list(v.values()) for k, v in cats.items()},
-        "counts": {k: len(v) for k, v in cats.items()},
-    }
+        for m in re.finditer(r"(?i)\b((?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|mssql|rediss?|amqps?|elasticsearch|clickhouse|cassandra|"
+                             r"couchbase|ldaps?|s?ftps?|jdbc:[a-z0-9]+(?::\w+)?)://[a-z0-9][^\s\"'`<>${}]{4,180})", text):
+            v = m.group(1)
+            if not re.search(r"(?i)://(?:localhost|127\.|example|host\b|username)", v):
+                put("databases", v, label, kind="database address", severity="critical" if re.search(r"://[^/]*:[^/]*@|password=", v, re.I) else "medium")
+        for kind, rx in _CI_CLOUD:
+            for m in rx.finditer(text):
+                put("cloud_storage", m.group(1), label, kind=kind)
+        for m in re.finditer(r"(?<![\w.%+\-/:@])([a-zA-Z0-9][a-zA-Z0-9._%+\-]{0,63}@(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,12})\b(?!\()", text.replace("mailto:", "mailto ")):
+            v = m.group(1)
+            d = v.split("@")[1].lower()
+            if re.search(r"(?i)\.(?:png|jpe?g|gif|svg|webp|avif|ico|css|m?js|jsx|tsx?|json|map|woff2?|mp4|html?|vue)$|@\d+x\.", v) or \
+                    re.match(r"(?:.*\.)?(?:example\.\w+|domain\.\w+|email\.com|company\.com|yourdomain\.\w+|test\.com|sentry\.io|\w+\.local)$", d):
+                continue
+            before = text[max(0, m.start() - 90):m.start()]
+            if re.search(r"(?i)@author|@license|copyright|licen[sc]ed|\(c\)|/\*!|contributors?:", before) and not own(d):
+                continue                  # the author of a library, not of the site
+            put("emails", v.lower(), label, **({"kind": "target's own domain"} if own(d) else {}))
+        for m in re.finditer(r"""(://|@|["'`])((?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d))(?=[:/"'`]|$)""", text):
+            ip = m.group(2)
+            o = [int(x) for x in ip.split(".")]
+            if o[0] in (0, 127, 255) or o[0] >= 224 or ip in ("1.2.3.4", "1.1.1.1", "8.8.8.8", "192.168.0.1", "192.168.1.1"):
+                continue
+            private = o[0] == 10 or (o[0] == 172 and 16 <= o[1] <= 31) or (o[0] == 192 and o[1] == 168)
+            if m.group(1) not in ("://", "@") and not private and (max(o) < 100 or re.search(r"(?i)version|\bver\b|build|release", text[max(0, m.start() - 25):m.start()])):
+                continue                  # "4.17.21.1" is a version
+            put("ip_addresses", ip, label, kind="private address" if private else "public address")
+        for m in re.finditer(r"""(?i)(?:://|@|["'`])((?:[a-z0-9][a-z0-9\-]{1,40}\.){1,5}(?:local|internal|intranet|corp|lan)|[a-z0-9][a-z0-9\-]{1,40}\.(?:local|internal|intranet|corp|lan))(?::\d{2,5})?(?=["'`/?#])""", text):
+            h = m.group(1).lower()
+            if m.group(0)[0] in "\"'`" and h.endswith(".local") and not re.search(r"[\d\-]", h):
+                continue                  # "sidebar.changes.local" is a translation key
+            put("internal_hosts", h, label)
+
+        for kind, sev, value, a, b in _find_secrets(text, 25):
+            if sev != "info" and not kind.startswith(("Internal URL", "Database URL")):
+                put("sensitive", value, label, kind=kind, severity=sev)
+        mapped = label.startswith("(source map)")
+        for m in re.finditer(r"<!--(.{4,600}?)-->" if is_html else r"/\*(.{4,600}?)\*/|(?<![:\"'`/\\])//([^\n\r\"'`]{6,200})", text, re.S if is_html else 0):
+            c = re.sub(r"\s+", " ", next(g for g in m.groups() if g)).strip(" *-")
+            if _CI_STRONG_COMMENT.search(c) or ((is_html or mapped) and _CI_WEAK_COMMENT.search(c)):
+                if not re.search(r"(?i)licen[sc]e|copyright|eslint|@param|webpack|sourceMapping|istanbul", c) and len(cats["sensitive"]) < 120:
+                    put("sensitive", c[:200], label, kind="Code comment", severity="low")
+    for m in corpus["source_maps"]:
+        put("sensitive", m["url"], "(source map)", kind="Source map", severity="low")
+
+    counts = corpus["counts"]
+    result = {"domain": domain,
+              "sources_scanned": {"html": 1 + counts["pages"], "inline_scripts": counts["inline_scripts"],
+                                  "js_files": len(corpus["js_files"]), "source_maps": counts["source_maps"],
+                                  "js_urls": corpus["js_files"][:40]},
+              "categories": {k: list(v.values()) for k, v in cats.items()},
+              "counts": {k: len(v) for k, v in cats.items()}}
     result["total"] = sum(result["counts"].values())
     return result
-
 
 
 # ═══════════════════════════════════════════════════════════════════
 # MODULE: API ENDPOINT FUZZER
 # ═══════════════════════════════════════════════════════════════════
+_API_SECRET_KEY = re.compile(r"(?i)^(?:.*_)?(?:password|passwd|pwd|password_?hash|secret|client_?secret|api_?key|secret_?key|"
+                             r"private_?key|access_?token|refresh_?token|auth_?token|totp_?secret)$")
+
+
+_API_CHANGES = re.compile(r"(?i)create|delete|drop|reset|log-?out|sign-?out|remove|update|purge|flush|clear|shutdown|restart|"
+                          r"import|install|init|exec|run|send|cancel|approve|unsubscribe|seed|migrat")
+
+
+def _api_content_severity(r):
+    """
+    Severity of an API answer from what it returns: (severity, note).
+
+    "/users answers 200" was reported high even when it returned the shop's
+    public product list. Now it takes secrets (high) or several people's
+    contact details (medium) in the answer; everything else is an inventory line.
+    """
+    if r.status_code != 200:
+        return "info", "the route exists but asks for a login or other input"
+    try:
+        data = json.loads(r.content[:2_000_000])
+    except Exception:
+        text = _resp_part(r, "body")[:20000]
+        if re.search(r"(?m)^# (?:HELP|TYPE) \w+", text):
+            return "low", "Prometheus metrics"
+        return "info", ""
+    secrets, people, left = set(), set(), [4000]
+
+    def walk(node):
+        left[0] -= 1
+        if left[0] < 0:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(v, str):
+                    if _API_SECRET_KEY.match(str(k)) and 4 <= len(v) <= 4000 and " " not in v \
+                            and re.search(r"\d", v) and set(v) != {"*"}:
+                        secrets.add(str(k))
+                    elif re.fullmatch(r"[^@\s]+@[^@\s]+\.\w{2,}", v):
+                        people.add(v.lower())
+                else:
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node[:500]:
+                walk(v)
+    walk(data)
+    if secrets:
+        return "high", "the answer contains " + ", ".join(sorted(secrets)[:4])
+    if len(people) >= 3:
+        return "medium", f"the answer lists {len(people)} e-mail addresses"
+    return "info", "public JSON, nothing sensitive seen"
+
+
 def scan_api_fuzzer(domain):
     """
     Smart API discovery.
@@ -12688,6 +17710,9 @@ def scan_api_fuzzer(domain):
         ("/actuator/health",                  "Spring Actuator health",    "medium"),
         ("/actuator/env",                     "Spring Actuator env",       "critical"),
         ("/actuator/mappings",                "Spring Actuator mappings",  "high"),
+        ("/actuator/prometheus",              "Spring Actuator prometheus", "medium"),
+        ("/management/prometheus",            "Spring management prometheus", "medium"),
+        ("/management/env",                   "Spring management env",     "critical"),
         ("/manifest.json",                    "App manifest",              "info"),
         ("/api/config",                       "API config",                "high"),
         ("/config.json",                      "Config JSON",               "high"),
@@ -12736,6 +17761,9 @@ def scan_api_fuzzer(domain):
         ("/graphql",        "GraphQL under base",   "high"),
     ]
 
+    domain = _web_host(domain)
+    _catch_all_type = ""
+
     # Baseline: probe a random path to detect catch-all servers
     _rnd = "/" + "".join(random.choices(_str.ascii_lowercase, k=12))
     base_url = None
@@ -12749,6 +17777,11 @@ def scan_api_fuzzer(domain):
         """Catch-all / soft-404 response — carries no information."""
         if r is None:
             return True
+        # JSON on a site whose catch-all is an HTML page is a real answer, even
+        # when the two happen to have about the same size
+        ct = r.headers.get("Content-Type", "").split(";")[0].lower()
+        if ("json" in ct) != ("json" in _catch_all_type):
+            return False
         if _catch_all_status is not None and r.status_code == _catch_all_status \
            and abs(len(r.content) - _catch_all_size) <= max(256, _catch_all_size * 0.15):
             return True
@@ -12761,6 +17794,7 @@ def scan_api_fuzzer(domain):
                 verify=False, allow_redirects=False, headers=UA_H)
             _catch_all_status = _br.status_code
             _catch_all_size   = len(_br.content)
+            _catch_all_type   = _br.headers.get("Content-Type", "").lower()
             scheme_used = scheme
             break
         except Exception:
@@ -12789,7 +17823,7 @@ def scan_api_fuzzer(domain):
                 return (base, f"{scheme}://{domain}{base}", r.status_code, len(r.content))
         return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+    with _Pool(max_workers=12) as ex:
         for found in ex.map(_probe_base, API_BASES):
             if found:
                 result["bases_found"].append(
@@ -12813,22 +17847,51 @@ def scan_api_fuzzer(domain):
             body = r.text[:400]
         except Exception:
             body = ""
-        low = body.lower()
-        # Require it to actually look like a spec/doc, not the site's HTML shell
-        looks_real = (
-            "json" in ct or "yaml" in ct
-            or body.strip().startswith(("{", "[", "openapi", "swagger"))
-            or any(k in low for k in ("swagger", "openapi", "graphiql", "redoc",
-                                      "\"paths\"", "actuator", "wp-json", "_links",
-                                      "issuer", "authorization_endpoint"))
-        )
-        if not looks_real:
-            return None
+        if r.status_code in (401, 403):      # it exists, but nothing is exposed
+            if "json" not in ct and r.status_code == 403:
+                return None
+            name, sev = name + " [login required]", "info"
+        else:
+            text = _resp_part(r, "body")
+            proof = {
+                "spec": r"""["']?(?:swagger|openapi)["']?\s*:\s*["']?\d""",
+                "swagger-ui": r"SwaggerUIBundle|swagger-ui(?:-bundle|-standalone-preset)?(?:\.min)?\.(?:js|css)",
+                "/redoc": r"<redoc\b|<script[^>]+redoc[\w.\-]*\.js|Redoc\.init",
+                "/.well-known/openid-configuration": r'"issuer"\s*:',
+                "/.well-known/oauth-authorization-server": r'"issuer"\s*:',
+                "/.well-known/security.txt": r"(?im)^contact\s*:",
+                "/wp-json": r'"namespaces"\s*:\s*\[',
+                "/manifest.json": r'"(?:start_url|short_name|icons)"\s*:',
+                "/env.js": r"window\.|globalThis\.|self\.",
+            }
+            if path in ("/api/config", "/config.json"):
+                if "json" not in ct and not text.lstrip().startswith("{"):
+                    return None
+                sev, note = _api_content_severity(r)
+            elif path == "/env.js" and _looks_like_html(r.content):
+                return None
+            elif "swagger-ui" in path or path in proof:
+                if not re.search(proof.get(path) or proof["swagger-ui"], text):
+                    return None
+                if ("swagger-ui" in path or path == "/redoc") and not _looks_like_html(r.content):
+                    return None
+                sev = "low" if ("swagger-ui" in path or path == "/redoc") else "info"
+            elif path.startswith(("/actuator", "/management")) or path in ("/graphiql", "/playground", "/wp-json/wp/v2/users"):
+                verdict = _endpoint_verdict(r, path, domain)
+                if not verdict:
+                    return None
+                sev = verdict[0]
+            elif path == "/_next/data":
+                return None                # the bare folder never answers with data
+            else:
+                if not re.search(proof["spec"], text[:4000]) or not re.search(r"""["']?paths["']?\s*:""", text):
+                    return None
+                sev = "low"
         return {"path": path, "name": name, "severity": sev,
                 "status": r.status_code, "size": len(r.content),
                 "content_type": ct[:40]}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+    with _Pool(max_workers=12) as ex:
         for s in ex.map(_probe_spec, ROOT_SPECS):
             if s:
                 result["specs"].append(s)
@@ -12837,44 +17900,32 @@ def scan_api_fuzzer(domain):
     # Guessing is a fallback; the app's bundles usually name the exact routes.
     discovered_paths = set()
     try:
-        import re as _re2
-        html = requests.get(f"{scheme_used}://{domain}", timeout=8, verify=False,
-                            headers=UA_H, allow_redirects=True).text[:600_000]
-        js_srcs = []
-        for m in _re2.finditer(r'<script[^>]+src=["\']([^"\'> ]+)["\']', html, _re2.I):
-            u = m.group(1).strip()
-            if u.startswith("//"):
-                u = "https:" + u
-            elif u.startswith("/"):
-                u = f"{scheme_used}://{domain}{u}"
-            elif not u.startswith("http"):
-                u = f"{scheme_used}://{domain}/{u.lstrip('./')}"
-            js_srcs.append(u)
-        blobs = [html]
-
-        def _grab(u):
-            try:
-                rr = requests.get(u, timeout=7, verify=False, headers=UA_H)
-                if rr.status_code == 200:
-                    return rr.text[:400_000]
-            except Exception:
-                pass
-            return ""
-        if js_srcs:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                blobs.extend([b for b in ex.map(_grab, js_srcs[:12]) if b])
-
-        API_PATH_RE = _re2.compile(
-            r'["\'](/(?:api|rest|v\d|graphql|oauth|auth|wp-json|_api|services?)'
-            r'[A-Za-z0-9_\-/.]{0,60})["\']')
-        for b in blobs:
-            for m in API_PATH_RE.finditer(b):
-                p = m.group(1)
-                if 3 < len(p) <= 70 and not p.endswith((".js", ".css", ".png", ".svg", ".map")):
+        for _label, text, _u in _js_corpus(domain).get("sources") or []:
+            for m in _CI_STRING.finditer(text):
+                p = m.group(2).replace("\\/", "/")
+                if m.group(1) == "`":
+                    p = re.sub(r"^\$\{[^{}]{0,120}\}(?=/)", "", p)
+                if re.fullmatch(r"/(?:api|rest|v\d|graphql|oauth|auth|wp-json|_api|services?|ajax)(?:/[A-Za-z0-9_\-/.]{0,80})?", p) \
+                        and len(p) > 3 and not _CI_STATIC.search(p) and not _API_CHANGES.search(p):
                     discovered_paths.add(p)
     except Exception:
         pass
-    discovered_paths = sorted(discovered_paths)[:40]
+    # A published spec names every route. GET routes without parameters are read
+    # like the ones from the JavaScript; anything that sounds like it changes
+    # something is left alone (a GET /createdb exists in the wild).
+    for sp in result["specs"]:
+        if sp["status"] != 200 or "spec" not in sp["name"].lower() and "docs" not in sp["name"].lower():
+            continue
+        try:
+            doc = requests.get(f"{scheme_used}://{domain}{sp['path']}", timeout=8, verify=False, headers=UA_H).json()
+            servers = doc.get("servers") or [{}]
+            prefix = doc.get("basePath") or urlsplit(str((servers[0] or {}).get("url") or "")).path
+            for route, ops in list((doc.get("paths") or {}).items())[:200]:
+                if isinstance(ops, dict) and "get" in ops and "{" not in route and not _API_CHANGES.search(route):
+                    discovered_paths.add((str(prefix).rstrip("/") + "/" + str(route).lstrip("/"))[:120])
+        except Exception:
+            continue
+    discovered_paths = sorted(discovered_paths)[:60]
 
     def _probe_discovered(path):
         try:
@@ -12886,15 +17937,13 @@ def scan_api_fuzzer(domain):
             return None
         if not _looks_api(r):
             return None
-        sev = "high" if any(k in path.lower() for k in
-                            ("admin", "user", "token", "key", "secret", "config",
-                             "debug", "internal", "export", "backup")) else "medium"
-        return {"path": path, "name": "Discovered in JS", "severity": sev,
+        sev, note = _api_content_severity(r)
+        return {"path": path, "name": "Discovered in the site's JavaScript or API spec", "severity": sev,
                 "status": r.status_code, "size": len(r.content),
-                "source": "js_discovery"}
+                "note": note, "source": "js_discovery"}
 
     if discovered_paths:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        with _Pool(max_workers=12) as ex:
             for d in ex.map(_probe_discovered, discovered_paths):
                 if d:
                     result["discovered"].append(d)
@@ -12919,17 +17968,26 @@ def scan_api_fuzzer(domain):
             if not is_json or _looks_soft_404(r):
                 continue
             if r.status_code in (200, 400) and any(k in body for k in ("__typename", "\"data\"", "\"errors\"", "graphql")):
-                introspection = "__typename" in body or '"data"' in r.text
+                # {__typename} works on every GraphQL server, so it only proves
+                # that this is GraphQL. Ask for the schema to know more.
+                introspection = False
+                try:
+                    ri = requests.post(f"{scheme}://{domain}{gql}",
+                                       json={"query": "{__schema{queryType{name}}}"}, timeout=6, verify=False,
+                                       headers={"Content-Type": "application/json", "User-Agent": DEFAULT_UA})
+                    introspection = bool(((ri.json() or {}).get("data") or {}).get("__schema"))
+                except Exception:
+                    pass
                 return {
                     "path": gql, "status": r.status_code,
-                    "severity": "high" if introspection else "medium",
+                    "severity": "low" if introspection else "info",
                     "size": len(r.content),
                     "detail": ("GraphQL — introspection enabled" if introspection
-                               else "GraphQL — returns errors (restricted)"),
+                               else "GraphQL endpoint, introspection is off"),
                 }
         return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+    with _Pool(max_workers=5) as ex:
         for g in ex.map(_probe_gql, ["/graphql", "/api/graphql", "/v1/graphql", "/query", "/gql"]):
             if g:
                 result["graphql"] = g
@@ -12962,6 +18020,8 @@ def scan_api_fuzzer(domain):
                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
                              "Accept": "application/json"}
                 )
+                if r.status_code in (401, 403) and r.status_code == _api_ca_status:
+                    return               # everything under this base is locked
                 # Identical to the response for a random path → not a discovery
                 if _api_ca_status is not None and r.status_code == _api_ca_status \
                    and abs(len(r.content) - _api_ca_size) <= max(32, _api_ca_size * 0.10):
@@ -12969,10 +18029,10 @@ def scan_api_fuzzer(domain):
                 if _looks_soft_404(r):
                     return
                 if r.status_code in (200, 401, 403, 405, 422):
-                    actual = sev
-                    if r.status_code in (401, 403):
-                        actual = {"critical": "high", "high": "medium",
-                                  "medium": "low"}.get(sev, sev)
+                    # a page under an API base is the site's own page
+                    if r.status_code == 200 and _looks_like_html(r.content) and path not in ("/docs", "/swagger", "/redoc"):
+                        return
+                    actual, note = _api_content_severity(r)
                     with _lock:
                         result["endpoints"].append({
                             "path":     f"{result['base_found']}{path}",
@@ -12980,12 +18040,13 @@ def scan_api_fuzzer(domain):
                             "severity": actual,
                             "status":   r.status_code,
                             "json":     "json" in r.headers.get("Content-Type", ""),
+                            "note":     note,
                             "size":     len(r.content),
                         })
             except Exception:
                 pass
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=15) as ex:
+        with _Pool(max_workers=15) as ex:
             list(ex.map(check_ep, ENDPOINTS))
 
         # Final safety net: many endpoints sharing one status AND size are the
@@ -13164,8 +18225,8 @@ _CMS_PATHS = {
         ("/.wp-config.php.swp", "wp-config vim swap", "critical", "file"),
         ("/wp-content/debug.log", "WordPress debug log", "high", "file"),
         ("/wp-content/backup-db/", "database backup directory listing", "critical", "dir"),
-        ("/wp-content/uploads/", "uploads directory listing", "medium", "dir"),
-        ("/wp-content/plugins/", "plugins directory listing", "medium", "dir"),
+        ("/wp-content/uploads/", "uploads directory listing", "low", "dir"),
+        ("/wp-content/plugins/", "plugins directory listing", "low", "dir"),
         ("/wp-admin/install.php", "installer reachable", "critical", "page"),
         ("/wp-admin/setup-config.php", "setup wizard reachable", "critical", "page"),
         ("/wp-admin/maint/repair.php", "database repair page enabled", "high", "page"),
@@ -13187,7 +18248,7 @@ _CMS_PATHS = {
         ("/core/install.php", "installer reachable", "critical", "page"),
         ("/install.php", "installer reachable", "critical", "page"),
         ("/update.php", "update script reachable without login", "high", "page"),
-        ("/sites/default/files/", "files directory listing", "medium", "dir"),
+        ("/sites/default/files/", "files directory listing", "low", "dir"),
         ("/user/register", "open self-registration", "low", "page"),
     ],
     "prestashop": [
@@ -13199,7 +18260,7 @@ _CMS_PATHS = {
         ("/install/",                      "installer still present",               "critical", "page"),
         ("/admin/",                        "default admin directory not renamed",   "high", "page"),
         ("/var/logs/",                     "application log directory listing",     "high", "dir"),
-        ("/modules/",                      "modules directory listing",             "medium", "dir"),
+        ("/modules/",                      "modules directory listing",             "low", "dir"),
         ("/docs/CHANGELOG.txt",            "version changelog",                     "low", "file"),
     ],
     "magento": [
@@ -13289,8 +18350,9 @@ _CMS_PATH_MARKERS = {
     "/admin":                       [(b"Magento", b"login[username]"), (b"Magento", b"form_key")],
 }
 
-_DIRLIST_MARKERS = (b"Index of /", b"<title>Index of", b"Parent Directory",
-                    b"[To Parent Directory]")
+# A listing says so in its title or heading; an article can contain the words
+_DIRLIST_RE = re.compile(rb"(?i)<(?:title|h1)>\s*Index of /|\[To Parent Directory\]|<title>Directory listing for /")
+_DIRLIST_FILE_RE = re.compile(rb"(?i)href=[\"'][^\"'?]+\.(?:sql|gz|tgz|zip|bz2|7z|rar|tar|bak|dump|log|csv|xml|txt|json)[\"']")
 
 
 def _markers_ok(content, markers):
@@ -13328,6 +18390,12 @@ def _cms_detect(domain, home=None, base_sigs=None):
     except Exception:
         body = ""
     headers = "\n".join(f"{k}: {v}" for k, v in r.headers.items()).lower()
+    # An image hosted on someone else's WordPress is not this site's WordPress.
+    # Paths seen only inside URLs of other sites count 1, so they need the
+    # login page below to agree. (Sites that serve assets from a CDN still pass.)
+    reg = _registrable(domain.split(":")[0])
+    own = re.sub(r'(?i)(?:https?:)?\\?/\\?/([a-z0-9.\-]+)[^\s"\'<>)]*',
+                 lambda m: m.group(0) if "." not in m.group(1) or _registrable(m.group(1)) == reg else " ", body)
 
     scores, hits = {}, {}
     for cms, sigs in _CMS_SIGNALS.items():
@@ -13335,6 +18403,10 @@ def _cms_detect(domain, home=None, base_sigs=None):
         for weight, where, pattern, label in sigs:
             hay = headers if where == "header" else body
             if re.search(pattern, hay, re.I):
+                if where == "body" and "generator" not in pattern and not re.search(pattern, own, re.I):
+                    total += 1
+                    found.append(f"{label} (on another host)")
+                    continue
                 total += weight
                 found.append(f"{label} ({where})")
         if total:
@@ -13353,7 +18425,7 @@ def _cms_detect(domain, home=None, base_sigs=None):
             if all(n in content for n in need):
                 return cms, label
             return None
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        with _Pool(max_workers=4) as ex:
             for res in ex.map(_try, _CMS_LOGIN_FALLBACKS.items()):
                 if res:
                     cms, label = res
@@ -13370,6 +18442,34 @@ def _cms_detect(domain, home=None, base_sigs=None):
         out["cms"] = best
         out["confidence"] = "high" if scores[best] >= 5 else "medium"
     return out
+
+
+_CMS_BASE_ANCHORS = {
+    "wordpress": r'wp-(?:content|includes)/', "joomla": r'media/(?:system|jui)/',
+    "drupal": r'(?:sites/(?:default|all)/|core/(?:misc|modules|themes)/)', "prestashop": r'(?:modules/ps_|themes/_core/)',
+    "magento": r'(?:static/(?:version\d+/)?frontend/|skin/frontend/)',
+}
+
+
+def _cms_base(domain, cms, home):
+    """
+    Folder the CMS is installed in: "" for the root, "/blog" for example.com/blog.
+
+    Every check used to start at the root, so a WordPress in /blog was
+    recognised from its asset paths and then nothing about it was found.
+    """
+    pat = _CMS_BASE_ANCHORS.get(cms)
+    if home is None or not pat:
+        return ""
+    body = (home.text or "").replace("\\/", "/")
+    counts = {}
+    for m in re.finditer(r'(?i)(?:(?:https?:)?//([a-z0-9.\-]+)(?::\d+)?)?((?:/[\w\-~.]+){0,4})/' + pat, body):
+        if m.group(1) and _registrable(m.group(1)) != _registrable(domain.split(":")[0]):
+            continue
+        counts[m.group(2)] = counts.get(m.group(2), 0) + 1
+    if not counts or "" in counts:
+        return ""
+    return max(counts, key=lambda k: counts[k])
 
 
 def _cms_version(domain, cms, home=None, base_sigs=None):
@@ -13428,7 +18528,8 @@ def _cms_latest(cms):
                 latest = m.group(1) if m else None
     except Exception:
         latest = None
-    _CMS_LATEST_CACHE[cms] = latest
+    if latest:                       # a failed lookup is asked again next time
+        _CMS_LATEST_CACHE[cms] = latest
     return latest
 
 
@@ -13534,13 +18635,13 @@ def _xmlrpc_check(domain, base_sigs, findings):
         methods = re.findall(r'<string>([\w.]+)</string>', rp.text or "")
     risky = [m for m in ("system.multicall", "pingback.ping", "wp.getUsersBlogs")
              if m in methods]
-    sev = "medium" if ("system.multicall" in risky or "pingback.ping" in risky) else "low"
+    sev = "low"           # every default WordPress has it
     detail = "XML-RPC is enabled."
     if methods:
         detail += f" {len(methods)} methods exposed"
         if risky:
             detail += (": " + ", ".join(risky)
-                       + " (multicall lets one request try hundreds of passwords; "
+                       + " (multicall sped up password guessing before WordPress 4.4; "
                          "pingback can be abused to make the site send requests).")
         else:
             detail += "."
@@ -13610,7 +18711,7 @@ def _cms_enumerate_wordpress(domain, findings, home=None):
     if out["users"]:
         findings.append({
             "name": "WordPress user enumeration",
-            "severity": "medium", "path": out["user_source"],
+            "severity": "low", "path": out["user_source"],
             "detail": f"{len(out['users'])} username(s) exposed via {out['user_source']}: "
                       + ", ".join(u["slug"] for u in out["users"][:6]),
             "confidence": "confirmed",
@@ -13642,7 +18743,7 @@ def _cms_enumerate_wordpress(domain, findings, home=None):
 
     todo = [(i, k) for k in ("plugins", "themes") for i in out[k]]
     if todo:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        with _Pool(max_workers=8) as ex:
             list(ex.map(lambda a: _ver(a[0], a[1]), todo))
     return out
 
@@ -13691,7 +18792,7 @@ def _wordfence_feed():
     path = os.path.join(cache_dir, "wordfence-scanner.json")
     try:
         if os.path.exists(path) and _t.time() - os.path.getmtime(path) < 86400:
-            with open(path) as fh:
+            with open(path, encoding="utf-8") as fh:
                 return json.load(fh)
     except Exception:
         pass
@@ -13701,7 +18802,7 @@ def _wordfence_feed():
             return None
         data = r.json()
         os.makedirs(cache_dir, exist_ok=True)
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         return data
     except Exception:
@@ -13783,8 +18884,10 @@ def _cms_probe_paths(domain, cms, base_sigs, brand, findings):
             if path.endswith((".bak", "~", ".old", ".save", ".swp")) and _looks_like_html(content):
                 return None
         elif kind == "dir":
-            if status != 200 or not any(m in content for m in _DIRLIST_MARKERS):
+            if status != 200 or not _DIRLIST_RE.search(content):
                 return None
+            if sev in ("critical", "high") and not _DIRLIST_FILE_RE.search(content):
+                sev = "low"              # listed, but there is no backup or log in it
             markers = _CMS_PATH_MARKERS.get(path)
             if markers and not _markers_ok(content, markers):
                 return None
@@ -13815,7 +18918,7 @@ def _cms_probe_paths(domain, cms, base_sigs, brand, findings):
         }
 
     items = _CMS_PATHS.get(cms, [])
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    with _Pool(max_workers=8) as ex:
         for res in ex.map(one, items):
             if res:
                 findings.append(res)
@@ -13835,6 +18938,7 @@ def scan_cms(domain):
     if not HAS_REQUESTS:
         return {"error": "requests required"}
 
+    domain = _web_host(domain)
     # One homepage fetch and one catch-all baseline, shared by every step.
     home = _cms_get(domain, "/")
     base_sigs = _catchall_baseline(domain)
@@ -13882,6 +18986,15 @@ def scan_cms(domain):
 
     cms = det["cms"]
     findings = result["findings"]
+    root, base = domain, _cms_base(domain, cms, home)
+    if base:
+        # from here on "domain" is example.com/blog: every path is built on it
+        sub = _cms_get(root + base, "/")
+        if sub is not None and sub.status_code == 200:
+            home = sub
+        domain = root + base
+        result["base_path"] = base
+        base_sigs = _catchall_baseline(root, prefix=base)
 
     ver = _cms_version(domain, cms, home=home, base_sigs=base_sigs)
     result["version"] = ver["version"]
@@ -13915,7 +19028,7 @@ def scan_cms(domain):
 
     brand = None
     try:
-        brand = _site_brand(domain, home) if home is not None else None
+        brand = _site_brand(root, home) if home is not None else None
     except Exception:
         pass
 
@@ -13925,6 +19038,9 @@ def scan_cms(domain):
         _xmlrpc_check(domain, base_sigs, findings)
         result["paths_probed"] += 1
         enum = _cms_enumerate_wordpress(domain, findings, home=home)
+        if base and not enum["users"]:
+            # core files in /wp, site at the root: the REST API is at the root
+            enum["users"] = _cms_enumerate_wordpress(root, findings, home=home)["users"]
         result["users"] = enum["users"]
         result["plugins"] = enum["plugins"]
         result["themes"] = enum["themes"]
@@ -13943,6 +19059,10 @@ def scan_cms(domain):
         result["users"] = _drupal_jsonapi_users(domain, findings)
         result["paths_probed"] += 1
 
+    if base:
+        for f in findings:
+            if str(f.get("path") or "").startswith("/") and base not in f["path"]:
+                f["path"] = base + f["path"]
     counts = {}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
@@ -14235,7 +19355,8 @@ def scan_control_panels(domain):
               "cdn": None, "cdn_note": "", "findings": [], "notes": [],
               "service_hosts": []}
 
-    ips = resolve(domain) or {}
+    bare = domain.split(":")[0]           # a target may carry a port
+    ips = resolve(bare) or {}
     target_ip = (ips.get("v4") or [None])[0]
     if not target_ip:
         result["error"] = "cannot resolve domain"
@@ -14259,7 +19380,7 @@ def scan_control_panels(domain):
 
     def _open(port):
         try:
-            with socket.create_connection((target_ip, port), timeout=2.5):
+            with _create_connection((target_ip, port), timeout=2.5):
                 return port
         except Exception:
             return None
@@ -14279,7 +19400,7 @@ def scan_control_panels(domain):
             f"connected to the other {len(to_connect)} here.")
     opened = set()
     if to_connect:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(to_connect))) as ex:
+        with _Pool(max_workers=min(16, len(to_connect))) as ex:
             opened = {p for p in ex.map(_open, to_connect) if p}
     result["ports_open"] = sorted(known_open | opened)
     result["ports_connected"] = len(to_connect)
@@ -14290,13 +19411,13 @@ def scan_control_panels(domain):
     for name, panel in _PANELS.items():
         for port in panel["ports"]:
             if port in result["ports_open"]:
-                jobs.append((name, domain, port, "/"))
+                jobs.append((name, bare, port, "/"))
         for path in panel["paths"]:
             jobs.append((name, domain, None, path))
 
     # cPanel's own service hostnames
     for sub in _CPANEL_SERVICE_HOSTS:
-        host = f"{sub}.{domain}"
+        host = f"{sub}.{bare}"
         sips = _host_ips(host)
         if not sips:
             continue
@@ -14331,7 +19452,7 @@ def scan_control_panels(domain):
 
     found = []
     if jobs:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        with _Pool(max_workers=10) as ex:
             found = [x for x in ex.map(probe, jobs) if x]
 
     # One panel per (host, port): Webmin and Virtualmin share 10000, Hestia and
@@ -14434,6 +19555,9 @@ def _origin_candidates(domain):
             if why not in cands[ip]:
                 cands[ip].append(why)
 
+    # Mail and origin names live on the main domain, not under www.
+    domain = _registrable(domain)
+
     # MX hosts: mail is very often on the same box as the site
     for a in dns_query(domain, "MX") or []:
         host = (a.get("data") or "").split()[-1].rstrip(".")
@@ -14459,7 +19583,7 @@ def _origin_candidates(domain):
     def look(sub):
         host = f"{sub}.{domain}"
         return host, _host_ips(host)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+    with _Pool(max_workers=10) as ex:
         for host, ips in ex.map(look, _ORIGIN_HOSTS):
             for ip in ips:
                 add(ip, host)
@@ -14467,7 +19591,7 @@ def _origin_candidates(domain):
     # subdomains already enumerated in this scan (shared, not re-queried)
     try:
         inv = _ONCE.get(("subdomains", domain.lower()))
-        rows = (inv["val"] or {}).get("resolved", []) if inv and inv["ev"].is_set() else []
+        rows = (inv["val"] or {}).get("resolved", []) if inv and inv["ev"].is_set() and inv.get("ok", True) else []
         for row in rows:
             for ip in row.get("ips") or ([row["ip"]] if row.get("ip") not in (None, "-") else []):
                 add(ip, row["subdomain"])
@@ -14532,7 +19656,7 @@ def scan_origin(domain):
     def chk(ip):
         v, d = _origin_verify(ip, domain, ref_title, ref_body)
         return {"ip": ip, "sources": cands[ip], "verdict": v, "detail": d}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    with _Pool(max_workers=8) as ex:
         result["candidates"] = list(ex.map(chk, order))
     result["origins"] = [c for c in result["candidates"] if c["verdict"] in ("confirmed", "likely")]
     for c in result["origins"]:
@@ -14600,6 +19724,65 @@ _TAKEOVER_EXTRA_CNAMES = {
     "Mashery": ["mashery.com"],
 }
 
+# The list itself, built in. It used to be read only from a data/ file that is
+# not in the repository, so a fresh clone had no fingerprints and could never
+# report a claimable service. `--update-takeover` still wins when it was run.
+# Source: can-i-take-over-xyz by EdOverflow and contributors, CC BY 4.0
+# (reduced to the fields used here).
+_TAKEOVER_BUILTIN = [
+    # service, vulnerable, needs NXDOMAIN, CNAME suffixes, unclaimed-page text
+    ('AWS/Elastic Beanstalk', True, True, ['elasticbeanstalk.com'], 'NXDOMAIN'),
+    ('AWS/S3', True, False, ['s3.amazonaws.com'], 'The specified bucket does not exist'),
+    ('Agile CRM', True, False, ['agilecrm.com'], 'Sorry, this page is no longer available.'),
+    ('Airee.ru', True, False, ['airee.ru'], 'Ошибка 402. Сервис Айри.рф не оплачен'),
+    ('Anima', True, False, ['animaapp.io'], 'The page you were looking for does not exist.'),
+    ('Bitbucket', True, False, ['bitbucket.io'], 'Repository not found'),
+    ('Campaign Monitor', True, False, [], 'Trying to access your account?'),
+    ('Canny', True, False, [], 'Company Not Found` `There is no such company. Did you enter the right URL?'),
+    ('Cargo Collective', True, False, [], '404 Not Found'),
+    ('Digital Ocean', True, False, [], 'Domain uses DO name servers with no records in DO.'),
+    ('Discourse', True, True, ['trydiscourse.com'], 'NXDOMAIN'),
+    ('Frontify', False, False, [], '404 - Page Not Found` `Oops… looks like you got lost'),
+    ('Gemfury', True, False, ['furyns.com'], '404: This page could not be found.'),
+    ('Getresponse', True, False, [], 'With GetResponse Landing Pages, lead generation has never been easier'),
+    ('Ghost', True, False, ['ghost.io'], 'Site unavailable\\.&#124;Failed to resolve DNS path for this host'),
+    ('Github', False, False, [], "There isn't a GitHub Pages site here."),
+    ('HatenaBlog', True, False, ['hatenablog.com'], '404 Blog is not found'),
+    ('Help Juice', True, False, ['helpjuice.com'], "We could not find what you're looking for."),
+    ('Help Scout', True, False, ['helpscoutdocs.com'], 'No settings were found for this company:'),
+    ('Helprace', True, False, ['helprace.com'], 'HTTP_STATUS=301'),
+    ('Heroku', False, False, [], 'No such app'),
+    ('Intercom', False, False, [], "Uh oh. That page doesn't exist."),
+    ('JetBrains', True, False, ['youtrack.cloud'], 'is not a registered InCloud YouTrack'),
+    ('Landingi', False, False, [], 'It looks like you’re lost...'),
+    ('LaunchRock', True, False, ['launchrock.com'], 'HTTP_STATUS=500'),
+    ('Mashery', False, False, [], 'Unrecognized domain'),
+    ('Microsoft Azure', True, True, ['azure-api.net', 'azurecontainer.io', 'azurecr.io', 'azuredatalakestore.net', 'azureedge.net', 'azurehdinsight.net', 'azurewebsites.net', 'blob.core.windows.net', 'cloudapp.azure.com', 'cloudapp.net', 'database.windows.net', 'redis.cache.windows.net', 'search.windows.net', 'servicebus.windows.net', 'visualstudio.com'], 'NXDOMAIN'),
+    ('Netlify', False, False, [], 'Not Found - Request ID:'),
+    ('Ngrok', True, False, ['ngrok.io'], 'Tunnel .*.ngrok.io not found'),
+    ('Pantheon', True, False, [], '404 error unknown site!'),
+    ('Pingdom', True, False, [], "Sorry, couldn't find the status page"),
+    ('Readme.io', True, False, ['readme.io'], 'The creators of this project are still working on making everything perfect!'),
+    ('Readthedocs', True, False, [], 'The link you have followed or the URL that you entered does not exist.'),
+    ('Shopify', False, False, [], 'Sorry, this shop is currently unavailable.'),
+    ('Short.io', True, False, [], 'Link does not exist'),
+    ('SmartJobBoard', True, False, [], 'This job board website is either expired or its domain name is invalid.'),
+    ('Smartling', False, False, [], 'Domain is not configured'),
+    ('Smugsmug', True, False, [], ''),
+    ('Strikingly', True, False, ['s.strikinglydns.com'], 'PAGE NOT FOUND.'),
+    ('Surge.sh', True, False, ['na-west1.surge.sh'], 'project not found'),
+    ('SurveySparrow', True, False, ['surveysparrow.com'], 'Account not found.'),
+    ('Tilda', False, False, [], 'Please renew your subscription'),
+    ('Tumblr', False, False, [], "Whatever you were looking for doesn't currently exist at this address"),
+    ('Uberflip', True, False, ['read.uberflip.com'], "The URL you've accessed does not provide a hub."),
+    ('Uptimerobot', True, False, ['stats.uptimerobot.com'], 'page not found'),
+    ('Vercel', False, False, [], 'DEPLOYMENT_NOT_FOUND.'),
+    ('Webflow', False, False, [], "The page you are looking for doesn't exist or has been moved."),
+    ('Wix', False, False, [], "Looks Like This Domain Isn't Connected To A Website Yet!"),
+    ('Wordpress', True, False, ['wordpress.com'], 'Do you want to register .*.wordpress.com?'),
+    ('Worksites', True, False, ['worksites.net'], 'Hello! Sorry, but the website you&rsquo;re looking for doesn&rsquo;t exist.'),
+]
+
 _TAKEOVER_DB = None
 
 
@@ -14615,6 +19798,9 @@ def _takeover_db():
             raw = json.load(fh)
     except Exception:
         raw = []
+    if not raw:
+        raw = [{"service": n, "vulnerable": v, "nxdomain": nx, "cname": cn, "fingerprint": fp}
+               for n, v, nx, cn, fp in _TAKEOVER_BUILTIN]
     db = []
     for e in raw:
         status = (e.get("status") or "").lower()
@@ -14629,7 +19815,8 @@ def _takeover_db():
             "service": e.get("service"),
             "status": "vulnerable" if e.get("vulnerable") else "edge case",
             "cnames": sorted(set(cnames)),
-            "fingerprint": e.get("fingerprint") or "",
+            # the list writes the regex "|" as an HTML entity in places
+            "fingerprint": (e.get("fingerprint") or "").replace("&#124;", "|"),
             "nxdomain": bool(e.get("nxdomain")),
             "discussion": e.get("discussion") or "",
         })
@@ -14644,6 +19831,10 @@ def _takeover_service(cname):
         for suf in e["cnames"]:
             if c == suf or c.endswith("." + suf):
                 return e
+    # bucket.s3-website-eu-west-1.amazonaws.com, bucket.s3.eu-west-3.amazonaws.com:
+    # the region sits inside the name, so a suffix cannot match these
+    if re.search(r'(^|\.)s3[.\-][a-z0-9.\-]*amazonaws\.com$', c):
+        return next((e for e in _takeover_db() if e["service"] == "AWS/S3"), None)
     return None
 
 
@@ -14765,11 +19956,12 @@ def _ns_takeover(domain):
 def scan_takeover(domain):
     """Subdomain takeover: dangling CNAMEs, unclaimed services, unregistered NS domains."""
     inv = scan_subdomains(domain) or {}
-    names = sorted(set([domain, f"www.{domain}"] + list(inv.get("subdomains") or [])))
+    names = sorted(n for n in set([domain, f"www.{domain}"] + list(inv.get("subdomains") or []))
+                   if not _excluded(n))
     cap = _env_int("KUMO_TAKEOVER_MAX", 400, 0)
     names = names[:cap]
     results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
+    with _Pool(max_workers=20) as ex:
         for res in ex.map(lambda n: _safe(_takeover_check, n), names):
             if res:
                 results.append(res)
@@ -14831,6 +20023,36 @@ def _surface_rank(row):
     return -score, row["subdomain"]
 
 
+# What a subdomain is scanned with: the modules that look at one host
+HOST_MODULES = ['screenshot', 'dns', 'ssl', 'headers', 'wafw00f', 'ports', 'whatweb', 'robots', 'endpoints', 'cms',
+                'panels', 'nuclei', '2shell', 'shodan', 'js_secrets', 'content_intel', 'http_inspect', 'api_fuzzer', 'favicon']
+
+
+def sweep_result(inventory, results, cap):
+    """The sweep's card from {host: {module: result}}, one full scan per subdomain."""
+    rows = {r.get("subdomain"): r for r in (inventory or {}).get("resolved") or []}
+    live = (inventory or {}).get("live_hosts") or []
+    hosts, findings = [], []
+    for host, res in results.items():
+        seen, mine = set(), []
+        for f in flatten_findings(res):
+            key = (f["cve"] + "|" + f["name"]).lower()
+            if f["severity"] in ("critical", "high", "medium") and key not in seen and f["module"] not in ("headers", "http_inspect"):
+                seen.add(key)
+                mine.append(f)
+        cms = res.get("cms") if isinstance(res.get("cms"), dict) else {}
+        hosts.append({"host": host, "http": (rows.get(host) or {}).get("http"), "findings": mine,
+                      "cms": f"{cms.get('cms_name') or cms.get('cms')} {cms.get('version') or ''}".strip() if cms.get("cms") else None})
+        findings += [dict(f, host=host, name=f"[{host}] {f['name']}") for f in mine]
+    counts = {}
+    for f in findings:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    return {"live_total": len(live), "swept": len(hosts), "cap": cap, "hosts": hosts, "findings": findings,
+            "severity_counts": counts, "total_found": len(findings),
+            "note": (f"Scanned {len(hosts)} of {len(live)} live subdomains, most interesting first "
+                     f"(--surface-max or KUMO_SURFACE_MAX to change)." if live else "No live subdomains to sweep.")}
+
+
 def scan_surface(domain):
     """Run the high-signal checks on the most interesting live subdomains."""
     inv = scan_subdomains(domain) or {}
@@ -14868,7 +20090,7 @@ def scan_surface(domain):
 
     hosts = []
     if picked:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        with _Pool(max_workers=4) as ex:
             hosts = list(ex.map(sweep, picked))
     findings = []
     for h in hosts:
@@ -14986,7 +20208,7 @@ def _2s_get(domain, path, timeout=8, allow_redirects=True, port=None, scheme=Non
     """GET over https then http (or one given scheme), optionally on a port."""
     if not HAS_REQUESTS:
         return None
-    host = f"{domain.split(':')[0]}:{port}" if port else domain
+    host = f"{domain.split(':')[0]}:{port}" if port else _web_host(domain)
     h = dict(_CMS_UA)
     if headers:
         h.update(headers)
@@ -15341,7 +20563,7 @@ def _cacti_check(domain, home_text=""):
     bases = ["/cacti/", "/"]
     for base in bases:
         txt = home_text if base == "/" and home_text else _2s_text(_2s_get(domain, base, timeout=8), 200000)
-        if not re.search(r'Login to Cacti|The Cacti Group|cactiLogin|name=["\']login_password', txt):
+        if not re.search(r'<title>[^<]*Login to Cacti|name=["\']login_password|class=["\']cactiLogin', txt):
             continue
         if "Cacti" not in txt:
             continue
@@ -15520,7 +20742,7 @@ def scan_2shell(domain):
     if fp.get("nginx") or fp.get("openresty"):
         jobs["h2"] = lambda: _supports_alpn(domain, 443, "h2")
     res = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    with _Pool(max_workers=8) as ex:
         futs = {ex.submit(fn): k for k, fn in jobs.items()}
         for fu in concurrent.futures.as_completed(futs):
             try:
@@ -15556,7 +20778,12 @@ def scan_2shell(domain):
     # ── NGINX2Shell beyond the HTTP/2 rule
     if "nginx2shell" not in cov:
         nv, orv = fp.get("nginx"), fp.get("openresty")
-        if nv and _vcmp(nv, "0.5.33") >= 0 and _vcmp(nv, "1.31.8") <= 0 and not (
+        if nv and _distro_backports(home):
+            add("nginx2shell", f"NGINX2Shell: nginx {nv} (distro package: check its version)", "info",
+                f"nginx {nv} comes from a distribution that patches without changing the number. "
+                f"Compare the package version with the distribution's advisory.", confidence="fingerprint")
+            cov["nginx2shell"] = ("verify", f"nginx {nv}, distro package")
+        elif nv and _vcmp(nv, "0.5.33") >= 0 and _vcmp(nv, "1.31.8") <= 0 and not (
                 (nv.startswith("1.30.") and _vcmp(nv, "1.30.7") >= 0)):
             add("nginx2shell", "NGINX2Shell: nginx version in the affected range (config dependent)",
                 "medium", (f"nginx {nv} predates the 1.30.7 / 1.31.9 fixes. HTTP/2 isn't negotiated, so the "
@@ -15872,12 +21099,22 @@ def run_scan(domain, modules=None, fast=False, callback=None, user_agent=None, h
     token = set_http_profile(domain, user_agent=user_agent, headers=headers)
     net = set_network_options(domain, proxy=proxy, rate=rate, timeout=timeout)
     cache = http_cache_begin(domain)
-    try:
-        return _run_scan(domain, modules, fast, callback, workers=workers)
-    finally:
+    futures = []
+
+    def _release():
+        # Modules that are still running after Ctrl+C keep the proxy, the rate
+        # and the headers until they stop, so nothing goes out without them.
+        concurrent.futures.wait(futures)
         http_cache_end(cache)
         clear_http_profile(domain, token)
         clear_network_options(net)
+    try:
+        return _run_scan(domain, modules, fast, callback, workers=workers, futures=futures)
+    finally:
+        if all(f.done() for f in futures):
+            _release()
+        else:
+            threading.Thread(target=_release, daemon=True).start()
 
 
 def _intel_ports(result, key):
@@ -15892,7 +21129,7 @@ def _intel_ports(result, key):
     return out
 
 
-def _run_scan(domain, modules, fast, callback, workers=None):
+def _run_scan(domain, modules, fast, callback, workers=None, futures=None):
     """
     Run modules in parallel, like the web UI does.
 
@@ -15914,6 +21151,7 @@ def _run_scan(domain, modules, fast, callback, workers=None):
         shared_expect("ports", domain)      # the panel scan reuses it
     results = {}
     cb_lock = threading.Lock()
+    cancelled = threading.Event()
     workers = workers or _env_int("KUMO_WORKERS", 12, 1, 64)
 
     def _finish(key, desc, result):
@@ -15921,9 +21159,11 @@ def _run_scan(domain, modules, fast, callback, workers=None):
             result = enrich_result(result)
         except Exception:
             pass
-        results[key] = result
-        if callback:
-            with cb_lock:
+        with cb_lock:
+            if cancelled.is_set():
+                return
+            results[key] = result
+            if callback:
                 callback(key, desc, result)
 
     def _one(key, desc, func, wait_for=None):
@@ -15945,8 +21185,10 @@ def _run_scan(domain, modules, fast, callback, workers=None):
         _finish(key, desc, result)
         return result
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(to_run) or 1))) as ex:
-        futs = {}
+    # Not a "with" block: that waits for every running module on Ctrl+C.
+    ex = _Pool(max_workers=max(1, min(workers, len(to_run) or 1)))
+    futs = {}
+    try:
         for key in [k for k in to_run if k in ("shodan", "censys")]:
             desc, func = to_run[key]
             futs[key] = ex.submit(_one, key, desc, func)
@@ -15955,7 +21197,20 @@ def _run_scan(domain, modules, fast, callback, workers=None):
                 continue
             wait_for = {k: f for k, f in futs.items()} if key == "ports" else None
             futs[key] = ex.submit(_one, key, desc, func, wait_for)
-        concurrent.futures.wait(list(futs.values()))
+        if futures is not None:
+            futures.extend(futs.values())
+        # In short waits: on Windows, Ctrl+C cannot interrupt one without an end
+        left = set(futs.values())
+        while left:
+            left = concurrent.futures.wait(left, timeout=0.3).not_done
+    except BaseException:
+        cancelled.set()
+        if futures is not None and not futures:
+            futures.extend(futs.values())
+        shared_put("ports", domain, None)      # the panel module may be waiting for it
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    ex.shutdown(wait=True)
 
     return {k: results[k] for k in to_run if k in results}
 
@@ -15963,6 +21218,28 @@ def _run_scan(domain, modules, fast, callback, workers=None):
 # ═══════════════════════════════════════════════════════════════
 # REPORTS: flatten, export (json/jsonl/csv/md), history, diff
 # ═══════════════════════════════════════════════════════════════
+
+def _email_security_rows(es):
+    """SPF and DMARC problems as findings. The card shows them, exports did not."""
+    rows = []
+    for key, label in (("spf", "SPF"), ("dmarc", "DMARC")):
+        x = es.get(key)
+        if not isinstance(x, dict) or x.get("lookup_failed"):
+            continue
+        pol = str(x.get("policy") or "")
+        if not x.get("found"):
+            rows.append({"name": f"{label} record missing", "severity": "medium",
+                         "detail": "Anyone can send mail that claims to come from this domain."})
+        elif x.get("valid") is False:
+            rows.append({"name": f"{label} record invalid", "severity": "medium",
+                         "detail": "; ".join(x.get("notes") or []) or pol})
+        elif key == "spf" and pol.startswith("+all"):
+            rows.append({"name": "SPF allows any sender (+all)", "severity": "high", "detail": x.get("record")})
+        elif key == "dmarc" and pol.startswith("none"):
+            rows.append({"name": "DMARC policy is none (not enforcing)", "severity": "low",
+                         "detail": x.get("record")})
+    return rows
+
 
 def flatten_findings(results):
     """Every finding of every module as flat rows {module, severity, name, url, detail, ...}."""
@@ -15975,8 +21252,18 @@ def flatten_findings(results):
             v = res.get(key)
             if isinstance(v, list):
                 lists.append((key, v))
-        if mod == "email_security" or (mod == "ssl" and "issues" in res):
-            pass
+        for key in ("specs", "endpoints", "discovered"):       # API fuzzer
+            if mod == "api_fuzzer" and isinstance(res.get(key), list):
+                lists.append((key, res[key]))
+        if mod == "api_fuzzer" and isinstance(res.get("graphql"), dict):
+            lists.append(("graphql", [{**res["graphql"], "name": "GraphQL endpoint"}]))
+        if mod == "content_intel":
+            cats = res.get("categories") or {}
+            lists.append(("content", [{**x, "name": x.get("kind"), "url": x.get("source")}
+                                      for c in ("databases", "sensitive") for x in cats.get(c) or []
+                                      if isinstance(x, dict)]))
+        if mod == "dns":
+            lists.append(("email", _email_security_rows(res.get("email_security") or {})))
         for key, lst in lists:
             for f in lst:
                 if not isinstance(f, dict):
@@ -16001,10 +21288,18 @@ def flatten_findings(results):
 
 
 def build_report(domain, results, modules, elapsed):
-    return {"tool": "Kumo", "target": domain,
-            "timestamp": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+    return {"tool": "Kumo", "version": VERSION, "target": domain,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "modules": list(modules), "duration": f"{elapsed:.1f}s",
             "findings": flatten_findings(results), "results": results}
+
+
+def _csv_safe(v):
+    """
+    Page titles, paths and header values come from the target. A cell starting
+    with = + - or @ runs as a formula in Excel, so those get a leading quote.
+    """
+    return "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
 
 def write_report(path, report):
@@ -16022,7 +21317,7 @@ def write_report(path, report):
             w = csv.DictWriter(fh, fieldnames=cols)
             w.writeheader()
             for r in rows:
-                w.writerow({"target": report.get("target"), **{k: r.get(k, "") for k in cols[1:]}})
+                w.writerow({"target": report.get("target"), **{k: _csv_safe(r.get(k, "")) for k in cols[1:]}})
     elif ext in (".md", ".markdown"):
         counts = {}
         for r in rows:
@@ -16054,7 +21349,11 @@ def _history_dir(domain):
 def save_history(report):
     """Keep every scan, so the next one can be diffed against it. Returns the path."""
     d = _history_dir(report["target"])
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)      # reports hold leaked secrets in clear text
+    except OSError:
+        pass
     stem = os.path.join(d, report["timestamp"].replace(":", "").replace("-", ""))
     path, n = stem + ".json", 1
     while os.path.exists(path):
@@ -16072,7 +21371,10 @@ def load_previous(domain, ref="last", exclude=None):
     d = _history_dir(domain)
     if not os.path.isdir(d):
         return None
-    files = sorted(f for f in os.listdir(d) if f.endswith(".json"))
+    def _order(f):
+        stem, _, n = f[:-5].partition("-")      # 20261201T000000Z-10.json
+        return stem, int(n) if n.isdigit() else 0
+    files = sorted((f for f in os.listdir(d) if f.endswith(".json")), key=_order)
     files = [f for f in files if not exclude or os.path.join(d, f) != exclude]
     if not files:
         return None
@@ -16080,29 +21382,56 @@ def load_previous(domain, ref="last", exclude=None):
         return json.load(fh)
 
 
-def _report_sets(report):
-    res = report.get("results") or {}
+def _report_sets(report, only):
+    """Subdomains, ports and findings of a report, from the modules in `only`."""
+    res = {k: v for k, v in (report.get("results") or {}).items() if k in only}
     subs = set((res.get("subdomains") or {}).get("subdomains") or [])
     subs |= {r.get("subdomain") for r in (res.get("brute") or {}).get("found") or [] if r.get("subdomain")}
     ports = set()
     for p in (res.get("ports") or {}).get("open") or []:
         if isinstance(p, dict) and p.get("port"):
             ports.add(int(p["port"]))
-    finds = {(f["module"], f["name"]) for f in (report.get("findings") or flatten_findings(res))}
+    finds = {(f["module"], f["name"]): f["severity"] for f in flatten_findings(res)}
     return subs, ports, finds
 
 
 def diff_reports(old, new):
-    """What changed between two scans of the same target."""
-    os_, op, of = _report_sets(old)
-    ns, np_, nf = _report_sets(new)
-    sev = {(f["module"], f["name"]): f["severity"] for f in (new.get("findings") or [])}
+    """
+    What changed between two scans of the same target.
+
+    Only modules that finished in both scans are compared. Otherwise a quick
+    `-m dns --diff` after a full scan, or one module timing out, listed every
+    finding as fixed and every port as closed.
+    """
+    def finished(rep):
+        return {k for k, v in (rep.get("results") or {}).items()
+                if isinstance(v, dict) and not (v.get("error") and not v.get("findings"))}
+    a, b = finished(old), finished(new)
+    both = a & b
+    # the two subdomain modules only mean something as a pair
+    if ("subdomains" in a) != ("subdomains" in b) or ("brute" in a) != ("brute" in b):
+        subs_ok = False
+    else:
+        subs_ok = True
+    os_, op, of = _report_sets(old, both)
+    ns, np_, nf = _report_sets(new, both)
+    gone, unsure = (os_ - ns, set()) if subs_ok else (set(), set())
+    # a name is only gone if a source that knew it was asked again
+    seen_by = ((old.get("results") or {}).get("subdomains") or {}).get("attribution") or {}
+    asked = ((new.get("results") or {}).get("subdomains") or {}).get("sources_used")
+    if asked is not None:
+        for n in list(gone):
+            srcs = seen_by.get(n) or []
+            if srcs and not any(x in asked or x.startswith("deep:") for x in srcs):
+                gone.discard(n)
+                unsure.add(n)
     return {
         "since": old.get("timestamp"),
-        "new_subdomains": sorted(ns - os_), "gone_subdomains": sorted(os_ - ns),
+        "new_subdomains": sorted(ns - os_) if subs_ok else [], "gone_subdomains": sorted(gone),
+        "unconfirmed_subdomains": sorted(unsure),
         "new_ports": sorted(np_ - op), "closed_ports": sorted(op - np_),
-        "new_findings": sorted([{"module": m, "name": n, "severity": sev.get((m, n), "info")}
-                                for m, n in nf - of], key=lambda x: (x["module"], x["name"])),
-        "fixed_findings": sorted([{"module": m, "name": n} for m, n in of - nf],
-                                 key=lambda x: (x["module"], x["name"])),
+        "new_findings": [{"module": m, "name": n, "severity": nf[(m, n)]}
+                         for m, n in sorted(set(nf) - set(of))],
+        "fixed_findings": [{"module": m, "name": n} for m, n in sorted(set(of) - set(nf))],
+        "not_compared": sorted(a ^ b),
     }

@@ -90,21 +90,18 @@ def to_rule(t):
         return None
 
     sev = t["severity"] if t["severity"] in gen_rules.SEV_RANK else "info"
-    statuses = t["statuses"] or [200]
-    if 200 not in statuses:
-        statuses = sorted(set(statuses + [200]))
+    conv = gen_rules.convert_matchers(t["file"])
+    if not conv:
+        return None
 
     return {
         "id": t["id"][:60],
         "name": t["name"][:80],
         "severity": sev,
         "path": path,
-        "matchers_condition": "and",
+        "matchers_condition": conv[0],
         "description": f"{t['name'][:110]} (ported from nuclei template {t['file']})",
-        "matchers": [
-            {"type": "status", "status": statuses[:4]},
-            {"type": "word", "part": "all", "words": words[:8], "condition": "or"},
-        ],
+        "matchers": conv[1],
         "origin": "nuclei-unauth",
     }
 

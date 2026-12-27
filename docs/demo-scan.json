@@ -36,16 +36,20 @@
       "spf": {
         "found": true,
         "policy": "-all (strict)",
-        "record": "v=spf1 include:_spf.corp.demo -all"
+        "record": "v=spf1 include:_spf.corp.demo -all",
+        "valid": true
       },
       "dmarc": {
         "found": true,
         "policy": "p=quarantine",
-        "record": "v=DMARC1; p=quarantine; rua=mailto:soc@corp.demo"
+        "record": "v=DMARC1; p=quarantine; rua=mailto:soc@corp.demo",
+        "valid": true
       },
       "dkim": {
         "found": false,
-        "selector": ""
+        "selector": "",
+        "selectors_tried": 89,
+        "selectors_found": []
       }
     }
   },
@@ -88,8 +92,8 @@
   "ssl": {
     "common_name": "corp.demo",
     "issuer": "Let's Encrypt R11",
-    "valid_until": "2026-11-25",
-    "days_left": 61,
+    "valid_until": "2027-02-24",
+    "days_left": 59,
     "protocol": "TLSv1.3",
     "cipher": "TLS_AES_256_GCM_SHA384",
     "cipher_bits": 256,
@@ -171,9 +175,10 @@
         "confidence": "high",
         "evidence": [
           "cf-ray header",
-          "__cfduid cookie",
+          "server: cloudflare",
           "403 on probe"
-        ]
+        ],
+        "score": 10
       }
     ]
   },
@@ -203,7 +208,7 @@
         "port": 3306,
         "service": "mysql",
         "risk": "critical",
-        "version": "8.0.35",
+        "version": "5.7.44",
         "banner": "5.7.44-log MySQL Community Server",
         "source": "shodan_censys"
       },
@@ -224,7 +229,7 @@
   },
   "whatweb": {
     "url": "https://corp.demo",
-    "total_detected": 14,
+    "total_detected": 12,
     "detected": {
       "Web Server": [
         "nginx 1.24.0"
@@ -237,7 +242,9 @@
       ],
       "JavaScript": [
         "jQuery 3.6.0",
-        "React 18.2.0"
+        "React 18.2.0",
+        "Angular 17.3.1",
+        "core-js 3.36.0"
       ],
       "Analytics": [
         "Google Analytics",
@@ -288,9 +295,7 @@
       "https://corp.demo/sitemap.xml",
       "https://corp.demo/sitemap-news.xml"
     ],
-    "security_txt": {
-      "found": false
-    }
+    "security_txt": null
   },
   "endpoints": {
     "total_probed": 84,
@@ -434,7 +439,10 @@
         "rule_id": "prometheus-metrics",
         "source": "rule_playbook"
       }
-    ]
+    ],
+    "rules_run": 652,
+    "exposure_paths": 141,
+    "rule_requests": 486
   },
   "shodan": {
     "api_key_used": false,
@@ -443,14 +451,14 @@
       "total_cves": 4,
       "critical_cves": [
         {
-          "cve": "CVE-2026-19478",
-          "cvss": 9.8,
+          "cve": "CVE-2021-44228",
+          "cvss": 10.0,
           "ip": "203.0.113.24"
         },
         {
           "cve": "CVE-2025-49001",
           "cvss": 9.1,
-          "ip": "203.0.113.25"
+          "ip": "203.0.113.24"
         }
       ]
     },
@@ -469,19 +477,28 @@
         ],
         "cves": [
           {
-            "id": "CVE-2026-19478",
-            "cvss": 9.8,
-            "summary": "Unauthenticated project listing discloses private repositories."
+            "id": "CVE-2021-44228",
+            "cvss": 10.0,
+            "severity": "critical",
+            "summary": "Apache Log4j2 JNDI features do not protect against attacker controlled LDAP endpoints.",
+            "kev": true,
+            "epss": 0.97
           },
           {
             "id": "CVE-2025-49001",
             "cvss": 9.1,
-            "summary": "JWT authentication bypass allows full API access."
+            "severity": "critical",
+            "summary": "JWT authentication bypass allows full API access.",
+            "kev": false,
+            "epss": 0.41
           },
           {
             "id": "CVE-2025-31720",
             "cvss": 7.5,
-            "summary": "Denial of service via malformed request header."
+            "severity": "high",
+            "summary": "Denial of service via malformed request header.",
+            "kev": false,
+            "epss": 0.02
           }
         ]
       },
@@ -497,9 +514,12 @@
         ],
         "cves": [
           {
-            "id": "CVE-2026-27796",
+            "id": "CVE-2023-31419",
             "cvss": 6.5,
-            "summary": "Information disclosure through an unauthenticated integrations endpoint."
+            "severity": "medium",
+            "summary": "Elasticsearch: a crafted query string can cause a stack overflow.",
+            "kev": false,
+            "epss": 0.05
           }
         ]
       }
@@ -533,46 +553,168 @@
       {
         "subdomain": "api.corp.demo",
         "ip": "203.0.113.30",
+        "ips": [
+          "203.0.113.30"
+        ],
         "alive": true,
-        "sensitive": false
+        "sensitive": false,
+        "http": {
+          "status": 200,
+          "title": "Corp API",
+          "server": "nginx",
+          "url": "https://api.corp.demo/",
+          "platforms": []
+        }
       },
       {
         "subdomain": "vpn.corp.demo",
         "ip": "203.0.113.40",
+        "ips": [
+          "203.0.113.40"
+        ],
         "alive": true,
-        "sensitive": true
+        "sensitive": true,
+        "http": {
+          "status": 200,
+          "title": "Remote access",
+          "server": "nginx",
+          "url": "https://vpn.corp.demo/",
+          "platforms": []
+        }
       },
       {
         "subdomain": "staging.corp.demo",
         "ip": "203.0.113.41",
+        "ips": [
+          "203.0.113.41"
+        ],
         "alive": true,
-        "sensitive": true
-      },
-      {
-        "subdomain": "mail.corp.demo",
-        "ip": "203.0.113.50",
-        "alive": true,
-        "sensitive": false
+        "sensitive": true,
+        "http": {
+          "status": 200,
+          "title": "Staging: Corp Portal",
+          "server": "Apache",
+          "url": "https://staging.corp.demo/",
+          "platforms": []
+        }
       },
       {
         "subdomain": "jenkins.corp.demo",
         "ip": "203.0.113.42",
+        "ips": [
+          "203.0.113.42"
+        ],
         "alive": true,
-        "sensitive": true
+        "sensitive": true,
+        "http": {
+          "status": 403,
+          "title": "Jenkins",
+          "server": "Jetty",
+          "url": "https://jenkins.corp.demo/",
+          "platforms": []
+        }
       },
       {
-        "subdomain": "cdn.corp.demo",
-        "ip": "203.0.113.60",
+        "subdomain": "mail.corp.demo",
+        "ip": "203.0.113.50",
+        "ips": [
+          "203.0.113.50"
+        ],
         "alive": true,
-        "sensitive": false
+        "sensitive": false,
+        "http": {
+          "status": 200,
+          "title": "Webmail",
+          "server": "nginx",
+          "url": "https://mail.corp.demo/",
+          "platforms": []
+        }
       },
       {
-        "subdomain": "m.corp.demo",
-        "ip": "203.0.113.24",
+        "subdomain": "dev.corp.demo",
+        "ip": "203.0.113.70",
+        "ips": [
+          "203.0.113.70"
+        ],
         "alive": true,
-        "sensitive": false
+        "sensitive": false,
+        "http": {
+          "status": 200,
+          "title": "Dev build",
+          "server": "nginx",
+          "url": "https://dev.corp.demo/",
+          "platforms": []
+        }
+      },
+      {
+        "subdomain": "git.corp.demo",
+        "ip": "203.0.113.71",
+        "ips": [
+          "203.0.113.71"
+        ],
+        "alive": true,
+        "sensitive": false,
+        "http": {
+          "status": 200,
+          "title": "Sign in",
+          "server": "nginx",
+          "url": "https://git.corp.demo/",
+          "platforms": []
+        }
+      },
+      {
+        "subdomain": "grafana.corp.demo",
+        "ip": "203.0.113.72",
+        "ips": [
+          "203.0.113.72"
+        ],
+        "alive": true,
+        "sensitive": false,
+        "http": {
+          "status": 302,
+          "title": "Grafana",
+          "server": "grafana",
+          "url": "https://grafana.corp.demo/",
+          "platforms": []
+        }
       }
-    ]
+    ],
+    "live_hosts": [
+      "api.corp.demo",
+      "vpn.corp.demo",
+      "staging.corp.demo",
+      "jenkins.corp.demo",
+      "mail.corp.demo",
+      "dev.corp.demo",
+      "git.corp.demo",
+      "grafana.corp.demo"
+    ],
+    "live_http": 8,
+    "sources_used": [
+      "crt.sh",
+      "Cert Spotter",
+      "Shodan InternetDB"
+    ],
+    "subdomains": [
+      "api.corp.demo",
+      "vpn.corp.demo",
+      "staging.corp.demo",
+      "jenkins.corp.demo",
+      "mail.corp.demo",
+      "dev.corp.demo",
+      "git.corp.demo",
+      "grafana.corp.demo"
+    ],
+    "source_counts": {
+      "crt.sh": 131,
+      "Cert Spotter": 97,
+      "Shodan InternetDB": 12
+    },
+    "source_unique": {
+      "crt.sh": 29,
+      "Cert Spotter": 11,
+      "Shodan InternetDB": 3
+    }
   },
   "brute": {
     "total_checked": 2048,
@@ -607,36 +749,302 @@
     ]
   },
   "breachintel": {
+    "domain": "corp.demo",
+    "sources": {
+      "hudsonrock": {
+        "status": "ok",
+        "total_employees": 7,
+        "total_clients": 42,
+        "third_parties": 18,
+        "total_records": 67,
+        "last_employee_compromised": "2026-11-30",
+        "last_user_compromised": "2026-12-19",
+        "stealer_families": {
+          "RedLine": 21,
+          "Lumma": 17,
+          "Raccoon": 9,
+          "Vidar": 6,
+          "StealC": 4
+        },
+        "employee_urls": [
+          {
+            "url": "https://vpn.corp.demo/login",
+            "occurrence": 9
+          },
+          {
+            "url": "https://mail.corp.demo/owa",
+            "occurrence": 5
+          },
+          {
+            "url": "https://jenkins.corp.demo/login",
+            "occurrence": 3
+          },
+          {
+            "url": "https://git.corp.demo/users/sign_in",
+            "occurrence": 2
+          }
+        ],
+        "client_urls": [
+          {
+            "url": "https://www.corp.demo/account/login",
+            "occurrence": 31
+          },
+          {
+            "url": "https://api.corp.demo/oauth/token",
+            "occurrence": 8
+          }
+        ],
+        "employee_passwords": {
+          "total": 19,
+          "too_weak": 3,
+          "weak": 11,
+          "medium": 2,
+          "strong": 3
+        },
+        "antiviruses": {
+          "total": 7,
+          "found_pct": 42.8,
+          "list": [
+            {
+              "name": "Windows Defender",
+              "count": 3
+            },
+            {
+              "name": "AVG Antivirus",
+              "count": 1
+            }
+          ]
+        },
+        "third_party_domains": [
+          {
+            "domain": "partner-portal.example",
+            "occurrence": 6
+          },
+          {
+            "domain": "hr-suite.example",
+            "occurrence": 4
+          }
+        ]
+      },
+      "projectdiscovery": {
+        "status": "ok",
+        "employees": 4,
+        "customers": 29,
+        "devices": 31,
+        "combolists": 6,
+        "last_employee_leak": "2026-10",
+        "employee_samples": [
+          {
+            "username": "n*********y@corp.demo",
+            "password": "S********4",
+            "date": "2026-10-14",
+            "url": "https://vpn.corp.demo/login"
+          },
+          {
+            "username": "s*****t@corp.demo",
+            "password": "W*******!",
+            "date": "2026-08-02",
+            "url": "https://mail.corp.demo/owa"
+          }
+        ]
+      },
+      "proxynova_comb": {
+        "status": "ok",
+        "total_count": 3,
+        "unique_count": 3,
+        "weak_password_count": 2,
+        "parsed": [
+          {
+            "email": "support@corp.demo",
+            "password": "Wel●●●●●●●",
+            "pw_len": 10,
+            "has_password": true
+          },
+          {
+            "email": "contact@corp.demo",
+            "password": "cor●●●●●",
+            "pw_len": 8,
+            "has_password": true
+          },
+          {
+            "email": "n.delaunay@corp.demo",
+            "password": "Spr●●●●●●●●",
+            "pw_len": 11,
+            "has_password": true
+          }
+        ],
+        "unique_emails": []
+      },
+      "hibp": {
+        "domain_breaches": []
+      }
+    },
+    "emails": [
+      {
+        "email": "n.delaunay@corp.demo",
+        "hudsonrock": {
+          "compromised": true,
+          "status": "ok",
+          "date_compromised": "2026-11-30",
+          "computer_name": "CORP-LT-0412",
+          "operating_system": "Windows 11 Pro",
+          "antiviruses": [
+            "Windows Defender"
+          ],
+          "top_passwords": [
+            "S********4"
+          ],
+          "total_corporate_services": 6,
+          "total_user_services": 38
+        },
+        "breaches": {
+          "status": "ok",
+          "names": [
+            "Adobe",
+            "LinkedIn",
+            "Dropbox"
+          ],
+          "sources": [
+            "XposedOrNot"
+          ]
+        },
+        "projectdiscovery": {
+          "status": "ok",
+          "total": 5,
+          "last_leak": "2026-10",
+          "sites": [
+            "vpn.corp.demo",
+            "git.corp.demo"
+          ],
+          "passwords": [
+            "S********4"
+          ]
+        },
+        "comb_password": "x",
+        "hibp": {
+          "status": "needs a key",
+          "breaches": []
+        },
+        "links": {
+          "hudsonrock": "https://cavalier.hudsonrock.com/?email=n.delaunay@corp.demo",
+          "projectdiscovery": "https://api.projectdiscovery.io/?email=n.delaunay@corp.demo",
+          "hibp": "https://haveibeenpwned.com/unifiedsearch/n.delaunay%40corp.demo"
+        }
+      },
+      {
+        "email": "support@corp.demo",
+        "hudsonrock": {
+          "compromised": false,
+          "status": "ok"
+        },
+        "breaches": {
+          "status": "ok",
+          "names": [
+            "Canva"
+          ],
+          "sources": [
+            "XposedOrNot"
+          ]
+        },
+        "projectdiscovery": {
+          "status": "ok",
+          "total": 2,
+          "last_leak": "2026-08",
+          "sites": [
+            "mail.corp.demo"
+          ],
+          "passwords": [
+            "W*******!"
+          ]
+        },
+        "comb_password": "x",
+        "hibp": {
+          "status": "needs a key",
+          "breaches": []
+        },
+        "links": {
+          "hudsonrock": "https://cavalier.hudsonrock.com/?email=support@corp.demo",
+          "projectdiscovery": "https://api.projectdiscovery.io/?email=support@corp.demo",
+          "hibp": "https://haveibeenpwned.com/unifiedsearch/support%40corp.demo"
+        }
+      },
+      {
+        "email": "contact@corp.demo",
+        "hudsonrock": {
+          "compromised": false,
+          "status": "ok"
+        },
+        "breaches": {
+          "status": "ok",
+          "names": [],
+          "sources": [
+            "XposedOrNot"
+          ]
+        },
+        "projectdiscovery": {
+          "status": "ok",
+          "total": 0
+        },
+        "comb_password": "x",
+        "hibp": {
+          "status": "needs a key",
+          "breaches": []
+        },
+        "links": {
+          "hudsonrock": "https://cavalier.hudsonrock.com/?email=contact@corp.demo",
+          "projectdiscovery": "https://api.projectdiscovery.io/?email=contact@corp.demo",
+          "hibp": "https://haveibeenpwned.com/unifiedsearch/contact%40corp.demo"
+        }
+      },
+      {
+        "email": "soc@corp.demo",
+        "hudsonrock": {
+          "compromised": false,
+          "status": "ok"
+        },
+        "breaches": {
+          "status": "ok",
+          "names": [],
+          "sources": [
+            "XposedOrNot"
+          ]
+        },
+        "projectdiscovery": {
+          "status": "ok",
+          "total": 0
+        },
+        "comb_password": "",
+        "hibp": {
+          "status": "needs a key",
+          "breaches": []
+        },
+        "links": {
+          "hudsonrock": "https://cavalier.hudsonrock.com/?email=soc@corp.demo",
+          "projectdiscovery": "https://api.projectdiscovery.io/?email=soc@corp.demo",
+          "hibp": "https://haveibeenpwned.com/unifiedsearch/soc%40corp.demo"
+        }
+      }
+    ],
     "summary": {
-      "total_infostealer_hits": 7,
-      "total_employees_leaked": 23,
-      "total_clients_leaked": 4,
-      "total_emails_found": 34,
+      "total_infostealer_hits": 49,
+      "total_employees_leaked": 7,
+      "total_clients_leaked": 29,
+      "total_emails_found": 4,
+      "breach_names": [],
       "critical_findings": [
         {
-          "source": "Hudson Rock",
-          "type": "Infostealer infection",
-          "detail": "7 employee machines infected — corporate credentials for vpn.corp.demo captured, last seen 2026-08-30."
-        },
-        {
-          "source": "HaveIBeenPwned",
-          "type": "Credential breach",
-          "detail": "23 employee addresses appear across 4 breach corpora, most recently in 2025."
+          "source": "hudsonrock",
+          "type": "employees_infected_infostealer",
+          "detail": "7 employee machines infected, last: 2026-11-30"
         }
       ]
     },
-    "sources": {
-      "hudsonrock": {
-        "found": true,
-        "employees": 7,
-        "clients": 4
-      },
-      "hibp": {
-        "found": true,
-        "breaches": 4
-      }
-    },
-    "osint_links": []
+    "osint_links": {
+      "HaveIBeenPwned Domain": "https://haveibeenpwned.com/DomainSearch",
+      "ProxyNova COMB": "https://www.proxynova.com/tools/comb/?query=corp.demo",
+      "IntelX": "https://intelx.io/?s=corp.demo",
+      "DeHashed": "https://dehashed.com/search?query=corp.demo"
+    }
   },
   "email_harvest": {
     "domain": "corp.demo",
@@ -658,7 +1066,7 @@
     "favicon_url": "https://corp.demo/favicon.ico",
     "size_bytes": 15406,
     "hash_md5": "9f2c1d4b8e7a3056c1f9b2d4e8a71c30",
-    "hash_shodan": "-1274855244",
+    "hash_shodan": -1274855244,
     "technology": "WordPress",
     "search_links": {
       "Shodan": "https://www.shodan.io/search?query=http.favicon.hash%3A-1274855244",
@@ -674,21 +1082,24 @@
         "url": "https://corp-demo-backups.s3.amazonaws.com",
         "severity": "critical",
         "status": 200,
-        "files": 1284
+        "files": 1284,
+        "bucket": "corp-demo-backups"
       },
       {
         "name": "corpdemo-assets",
         "provider": "AWS S3",
         "url": "https://corpdemo-assets.s3.amazonaws.com",
         "severity": "medium",
-        "status": 403
+        "status": 403,
+        "bucket": "corpdemo-assets"
       },
       {
         "name": "corp-demo-static",
         "provider": "Google Cloud Storage",
         "url": "https://storage.googleapis.com/corp-demo-static",
         "severity": "medium",
-        "status": 403
+        "status": 403,
+        "bucket": "corp-demo-static"
       }
     ]
   },
@@ -727,14 +1138,16 @@
         "file": "static/js/vendor.91cd.js",
         "line": "Sentry.init({ dsn: \"https://****@o12345.ingest.sentry.io/456\" });"
       }
-    ]
+    ],
+    "total": 3
   },
   "http_inspect": {
     "summary": {
       "final_status": 200,
       "final_url": "https://corp.demo/",
       "hops": 2,
-      "tls": "TLSv1.3"
+      "tls": "TLSv1.3",
+      "resp_headers": 6
     },
     "redirect_chain": [
       {
@@ -769,35 +1182,86 @@
         "name": "analytics_id",
         "secure": false,
         "httponly": false,
-        "samesite": "None"
+        "samesite": "None",
+        "issues": [
+          "no Secure flag",
+          "readable by scripts"
+        ]
       }
     ],
     "cors": {
-      "acao": "*",
-      "credentials": false,
-      "risk": "medium"
+      "allow_origin": "*",
+      "allow_credentials": false,
+      "severity": "medium",
+      "issue": "Any site can read the answers"
     },
     "notable_headers": [
       {
-        "header": "server",
-        "value": "nginx/1.24.0"
+        "name": "server",
+        "value": "nginx/1.24.0",
+        "note": "version disclosed",
+        "severity": "low"
       },
       {
-        "header": "x-powered-by",
-        "value": "PHP/8.2.4"
+        "name": "x-powered-by",
+        "value": "PHP/8.2.4",
+        "note": "version disclosed",
+        "severity": "low"
       },
       {
-        "header": "cf-ray",
-        "value": "8f2c1d4b8e7a3056-TUN"
+        "name": "access-control-allow-origin",
+        "value": "*",
+        "note": "any site can read answers",
+        "severity": "medium"
       }
     ],
     "request": {
-      "method": "GET",
-      "url": "https://corp.demo/"
+      "http_line": "GET / HTTP/1.1",
+      "headers": [
+        {
+          "name": "Host",
+          "value": "corp.demo"
+        },
+        {
+          "name": "User-Agent",
+          "value": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        },
+        {
+          "name": "Accept",
+          "value": "*/*"
+        }
+      ]
     },
     "response": {
       "status": 200,
-      "size": 48211
+      "size": 48211,
+      "elapsed_ms": 184,
+      "headers": [
+        {
+          "name": "server",
+          "value": "nginx/1.24.0"
+        },
+        {
+          "name": "x-powered-by",
+          "value": "PHP/8.2.4"
+        },
+        {
+          "name": "content-type",
+          "value": "text/html; charset=UTF-8"
+        },
+        {
+          "name": "strict-transport-security",
+          "value": "max-age=31536000; includeSubDomains"
+        },
+        {
+          "name": "cf-ray",
+          "value": "8f2c1d4b8e7a3056-AMS"
+        },
+        {
+          "name": "access-control-allow-origin",
+          "value": "*"
+        }
+      ]
     }
   },
   "content_intel": {
@@ -816,33 +1280,78 @@
     },
     "categories": {
       "internal_hosts": [
-        "internal-api.corp.demo",
-        "ldap.corp.internal",
-        "jenkins.corp.demo"
+        {
+          "value": "internal-api.corp.demo",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        },
+        {
+          "value": "ldap.corp.internal",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        },
+        {
+          "value": "jenkins.corp.demo",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        }
       ],
       "api_endpoints": [
-        "/api/v2/accounts",
-        "/api/v2/transfers",
-        "/api/internal/admin"
+        {
+          "value": "/api/v2/accounts",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        },
+        {
+          "value": "/api/v2/transfers",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        },
+        {
+          "value": "/api/internal/admin",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        }
       ],
       "cloud_storage": [
-        "corp-demo-backups.s3.amazonaws.com"
+        {
+          "value": "corp-demo-backups.s3.amazonaws.com",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        }
       ],
       "databases": [
-        "mysql://db01.corp.internal:3306"
+        {
+          "value": "mysql://db01.corp.internal:3306",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        }
       ],
       "emails": [
-        "soc@corp.demo",
-        "dev@corp.demo"
+        {
+          "value": "soc@corp.demo",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        },
+        {
+          "value": "dev@corp.demo",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        }
       ],
       "urls_internal": [
-        "/wp-admin/admin-ajax.php",
-        "/api/v2/health",
-        "/assets/config.js"
+        {
+          "value": "/wp-admin/admin-ajax.php",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        },
+        {
+          "value": "/api/v2/health",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        },
+        {
+          "value": "/assets/config.js",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        }
       ],
       "ip_addresses": [
-        "10.12.4.18",
-        "203.0.113.24"
+        {
+          "value": "10.12.4.18",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        },
+        {
+          "value": "203.0.113.24",
+          "source": "https://corp.demo/static/js/main.4f2a.js"
+        }
       ]
     }
   },
@@ -850,8 +1359,12 @@
     "total": 11,
     "base_found": "/api/v2",
     "bases_found": [
-      "/api/v1",
-      "/api/v2"
+      {
+        "path": "/api/v1"
+      },
+      {
+        "path": "/api/v2"
+      }
     ],
     "graphql": {
       "path": "/graphql",
@@ -879,46 +1392,66 @@
       {
         "path": "/api/v2/accounts",
         "status": 401,
-        "auth": true
+        "auth": true,
+        "severity": "info",
+        "size": 92,
+        "name": "API route"
       },
       {
         "path": "/api/v2/transfers",
         "status": 401,
-        "auth": true
+        "auth": true,
+        "severity": "info",
+        "size": 92,
+        "name": "API route"
       },
       {
         "path": "/api/v2/health",
         "status": 200,
-        "auth": false
+        "auth": false,
+        "severity": "info",
+        "size": 92,
+        "name": "API route"
       },
       {
         "path": "/api/internal/admin",
         "status": 200,
         "auth": false,
-        "risk": "high"
+        "risk": "high",
+        "severity": "high",
+        "size": 8841,
+        "name": "Internal admin route"
       }
     ],
     "endpoints": [
       {
         "path": "/api/v2/accounts",
         "status": 401,
-        "size": 92
+        "size": 92,
+        "severity": "info",
+        "name": "API route"
       },
       {
         "path": "/api/v2/transfers",
         "status": 401,
-        "size": 92
+        "size": 92,
+        "severity": "info",
+        "name": "API route"
       },
       {
         "path": "/api/v2/health",
         "status": 200,
-        "size": 47
+        "size": 47,
+        "severity": "info",
+        "name": "API route"
       },
       {
         "path": "/api/internal/admin",
         "status": 200,
         "size": 8841,
-        "risk": "high"
+        "risk": "high",
+        "severity": "high",
+        "name": "Internal admin route"
       }
     ]
   },
@@ -930,18 +1463,31 @@
     ],
     "certificates": [
       {
+        "name": "corp.demo",
+        "cn": "corp.demo",
+        "common_name": "corp.demo",
         "subject": "corp.demo",
         "issuer": "Let's Encrypt R11",
-        "validity": "2026-08-26 → 2026-11-25"
+        "not_after": "2027-02-24",
+        "expires": "2027-02-24"
       },
       {
+        "name": "*.corp.demo",
+        "cn": "*.corp.demo",
+        "common_name": "*.corp.demo",
         "subject": "*.corp.demo",
         "issuer": "Let's Encrypt R11",
-        "validity": "2026-07-14 → 2026-10-12"
+        "not_after": "2027-01-10",
+        "expires": "2027-01-10"
       }
     ],
     "links": {
-      "Censys": "https://search.censys.io/hosts/203.0.113.24"
+      "search_platform": "https://search.censys.io/search?q=corp.demo",
+      "certificates": "https://search.censys.io/certificates?q=corp.demo"
+    },
+    "summary": {
+      "ips_found": 2,
+      "certs_found": 2
     }
   },
   "screenshot": {
@@ -1334,6 +1880,159 @@
         "EmailRep",
         "https://emailrep.io/query/corp.demo"
       ]
+    ]
+  },
+  "cms": {
+    "cms": "wordpress",
+    "cms_name": "WordPress",
+    "version": "6.4.2",
+    "version_source": "readme.html",
+    "confidence": "high",
+    "signals": [
+      "wp-content paths",
+      "generator tag",
+      "wp-json"
+    ],
+    "addons": [
+      "WooCommerce"
+    ],
+    "findings": [
+      {
+        "severity": "medium",
+        "name": "User list readable",
+        "path": "/wp-json/wp/v2/users",
+        "url": "https://corp.demo/wp-json/wp/v2/users",
+        "status": 200,
+        "size": 1840
+      },
+      {
+        "severity": "low",
+        "name": "XML-RPC enabled",
+        "path": "/xmlrpc.php",
+        "url": "https://corp.demo/xmlrpc.php",
+        "status": 405,
+        "size": 42
+      }
+    ],
+    "severity_counts": {
+      "medium": 1,
+      "low": 1
+    },
+    "users": [
+      {
+        "slug": "admin",
+        "name": "Site Admin"
+      },
+      {
+        "slug": "n-delaunay",
+        "name": "N. Delaunay"
+      }
+    ],
+    "plugins": [
+      {
+        "name": "contact-form-7",
+        "version": "5.8.4"
+      },
+      {
+        "name": "woocommerce",
+        "version": "8.4.0"
+      }
+    ],
+    "themes": [
+      {
+        "name": "astra",
+        "version": "4.5.2"
+      }
+    ],
+    "paths_probed": 46,
+    "latest_version": "7.2"
+  },
+  "panels": {
+    "cdn": null,
+    "cdn_note": "",
+    "panels": [
+      {
+        "panel": "cPanel",
+        "port": 2083,
+        "path": "/",
+        "url": "https://corp.demo:2083/",
+        "status": 200,
+        "size": 36211,
+        "severity": "medium",
+        "version": "",
+        "signals": [
+          "title",
+          "login form"
+        ]
+      },
+      {
+        "panel": "phpMyAdmin",
+        "path": "/phpmyadmin/",
+        "url": "https://corp.demo/phpmyadmin/",
+        "status": 200,
+        "size": 18344,
+        "severity": "high",
+        "version": "5.2.1",
+        "signals": [
+          "title",
+          "pma cookie"
+        ]
+      }
+    ],
+    "findings": [],
+    "severity_counts": {
+      "high": 1,
+      "medium": 1
+    },
+    "total_found": 2,
+    "unexplained_ports": []
+  },
+  "takeover": {
+    "checked": 148,
+    "fingerprints": 48,
+    "results": [
+      {
+        "verdict": "vulnerable",
+        "subdomain": "promo.corp.demo",
+        "service": "AWS/S3",
+        "cname": "promo-corp-demo.s3.amazonaws.com",
+        "evidence": "NoSuchBucket"
+      }
+    ],
+    "findings": [
+      {
+        "severity": "high",
+        "name": "Subdomain takeover: promo.corp.demo (AWS/S3)",
+        "path": ""
+      }
+    ],
+    "severity_counts": {
+      "high": 1
+    },
+    "total_found": 1
+  },
+  "origin": {
+    "cdn": "Cloudflare",
+    "front_ip": "203.0.113.24",
+    "candidates": [
+      {
+        "ip": "203.0.113.88",
+        "verdict": "confirmed",
+        "sources": [
+          "mail.corp.demo",
+          "SPF record"
+        ],
+        "detail": "same title and page as the site"
+      }
+    ],
+    "findings": [
+      {
+        "severity": "medium",
+        "name": "Origin server reachable behind the CDN: 203.0.113.88"
+      }
+    ],
+    "origins": [
+      "203.0.113.88"
     ]
   }
 }

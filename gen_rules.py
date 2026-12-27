@@ -7,6 +7,7 @@ product identification with vulnerability evidence and never rely on a bare
 status code.
 """
 import json
+import os
 import re
 from collections import defaultdict
 
@@ -70,6 +71,57 @@ def clean_words(words):
     return uniq
 
 
+def _dsl(x):
+    x = x.replace("to_lower(", "lower(").replace("tolower(", "lower(")
+    x = re.sub(r"\|\|", " or ", x)
+    x = re.sub(r"&&", " and ", x)
+    return re.sub(r"!(?!=)", " not ", x).strip()
+
+
+def convert_matchers(file):
+    """
+    (matchers_condition, matchers) copied from the template itself, or None.
+
+    Reading only the words lost what made the templates precise: 287 of 367
+    ported rules had an "and" turned into "or", a header check or a negative
+    matcher dropped. The YAML is parsed properly now and every matcher is kept.
+    A template that needs more than one request, or a matcher Kumo doesn't have
+    (interactsh, favicon hash), is not ported at all.
+    """
+    import yaml                      # developer dependency: pip install pyyaml
+    import mine_templates
+    with open(os.path.join(mine_templates.ROOT, file), encoding="utf-8") as fh:
+        http = (yaml.safe_load(fh) or {}).get("http") or []
+    if len(http) != 1 or http[0].get("raw") or http[0].get("payloads") or not http[0].get("matchers"):
+        return None
+    parts = {"response": "all", "raw": "all", "all_headers": "header"}
+    out = []
+    for m in http[0]["matchers"]:
+        kind = m.get("type")
+        part = parts.get(m.get("part", "body"), m.get("part", "body"))
+        if part not in ("body", "header", "all", "content_type"):
+            return None
+        extra = {"negative": True} if m.get("negative") else {}
+        case = {} if m.get("case-insensitive") or part != "body" else {"case_sensitive": True}
+        cond = m.get("condition", "or")
+        if kind == "status":
+            out.append({"type": "status", "status": list(m["status"]), **extra})
+        elif kind in ("word", "regex"):
+            key = "words" if kind == "word" else "regex"
+            vals = [str(v) for v in m[key]]
+            if any("{{" in v for v in vals):
+                return None
+            out.append({"type": kind, "part": part, key: vals, "condition": cond, **case, **extra})
+        elif kind == "dsl":
+            exprs = [_dsl(d) for d in m["dsl"]]
+            if any(re.search(r"mmh3|md5\(|interactsh|compare_versions|duration|_\d\b", d) for d in exprs):
+                return None
+            out.append({"type": "dsl", "dsl": exprs, "condition": cond, **extra})
+        else:
+            return None
+    return http[0].get("matchers-condition", "or"), out
+
+
 def to_rule(t):
     path = t["paths"][0]
     if not path.startswith("/") or SKIP_PATH.search(path) or len(path) > 90:
@@ -84,15 +136,11 @@ def to_rule(t):
     if base and JUNK_BASENAME.match(base):
         return None
 
-    # Only word matchers are ported. Regexes extracted by a lightweight YAML
-    # reader proved unreliable — adjacent matcher blocks leaked in ("type: status")
-    # and YAML escaping turned \\d into a literal backslash — so a rule must
-    # stand on its word evidence alone or not be ported at all.
+    # A rule still needs at least one specific word; the matchers themselves are
+    # copied from the template by convert_matchers().
     words = clean_words(t["words"])
     if not words:
         return None
-    regexes = []
-
     blob = f"{t['id']} {t['tags']} {path} {t['name']}"
     if not PRIORITY.search(blob):
         return None
@@ -102,39 +150,14 @@ def to_rule(t):
     if "exposed-panels" in t["file"] and sev in ("unknown",):
         sev = "info"
 
-    matchers = []
-    statuses = t["statuses"] or [200]
-    if 200 not in statuses:
-        statuses = sorted(set(statuses + [200]))
-    matchers.append({"type": "status", "status": statuses[:4]})
-
-    # Product/vulnerability evidence. Each of the template's word blocks becomes
-    # its own matcher, keeping the block's own condition, because nuclei ANDs
-    # separate blocks together. Merging them into one OR list (the old behaviour)
-    # let a single generic token satisfy a rule that was written to require
-    # several — by far the biggest source of false positives in the playbook.
-    blocks = []
-    for blk in (t.get("word_blocks") or []):
-        bw = clean_words(blk.get("words") or [])
-        if bw:
-            blocks.append({"type": "word", "part": "all", "words": bw[:8],
-                           "condition": blk.get("condition", "or")})
-    if blocks:
-        matchers += blocks[:3]
-    elif words:
-        matchers.append({"type": "word", "part": "all", "words": words[:8],
-                         "condition": "or"})
-
-    # A rule must rest on at least one specific word; a block of pure web
-    # vocabulary proves nothing. (engine._is_strong_evidence enforces the same
-    # floor at scan time for rules already shipped.)
-    if not any(any(_norm(w) not in GENERIC and len(_norm(w)) >= 4 for w in m["words"])
-               for m in matchers if m["type"] == "word"):
+    conv = convert_matchers(t["file"])
+    if not conv:
         return None
+    cond, matchers = conv
 
     # A raw-file exposure must not be satisfiable by a rendered HTML page.
     if re.search(r'/\.[^/]+$|\.(env|ya?ml|json|ini|conf|cfg|properties|sql|bak|log|pem|key|npmrc|s3cfg|toml)$',
-                 path, re.I):
+                 path, re.I) and cond == "and":
         matchers.append({"type": "dsl", "dsl": ["not_html"]})
 
     return {
@@ -142,7 +165,7 @@ def to_rule(t):
         "name": t["name"][:80],
         "severity": sev,
         "path": path,
-        "matchers_condition": "and",
+        "matchers_condition": cond,
         "description": f"{t['name'][:110]} (ported from nuclei template {t['file']})",
         "matchers": matchers,
         "origin": "nuclei",
